@@ -536,6 +536,18 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
+/// `sub` (a path under a widget's address) as a file in `i`'s own folder: a font, picture,
+/// sound or video, inside the folder (no `..`, no links out of it).
+fn package_file(i: &Instance, sub: &str) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(i.files.as_deref()?).ok()?;
+    let rel = percent_decode(sub);
+    if rel.is_empty() || rel.starts_with('/') || rel.split(['/', '\\']).any(|p| p == "..") {
+        return None;
+    }
+    let path = std::fs::canonicalize(root.join(&rel)).ok()?;
+    (path.starts_with(&root) && path.is_file() && content_type(&path) != "application/octet-stream").then_some(path)
+}
+
 fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("png") => "image/png",
@@ -552,6 +564,7 @@ fn content_type(path: &Path) -> &'static str {
         Some("webm") => "video/webm",
         Some("mov") => "video/quicktime",
         Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
         Some("otf") => "font/otf",
         _ => "application/octet-stream",
@@ -609,6 +622,25 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                 let rest = &p[3..];
                 let (id, sub) = rest.split_once('/').unwrap_or((rest, ""));
                 let instance = shared.instances.lock().get(id).cloned();
+                // a package widget's own files (fonts, pictures, sounds), asked for by relative
+                // path from its page, which doesn't carry the key: only from its folder, read-only,
+                // and only those kinds of file (they're the package's, the same for everyone)
+                if !matches!(sub, "" | "index.html" | "ws" | "file") {
+                    match instance.as_ref().and_then(|i| package_file(i, sub)) {
+                        Some(path) => match std::fs::read(&path) {
+                            Ok(bytes) => http::respond(
+                                &mut stream,
+                                200,
+                                content_type(&path),
+                                &bytes,
+                                &[("Cache-Control", "max-age=3600")],
+                            )?,
+                            Err(_) => http::respond(&mut stream, 404, "text/plain", b"not found", &[])?,
+                        },
+                        None => http::respond(&mut stream, 404, "text/plain", b"not found", &[])?,
+                    }
+                    continue;
+                }
                 let Some(instance) = instance.filter(|i| query(&req.path, "key").as_deref() == Some(i.key.as_str()))
                 else {
                     return http::respond(&mut stream, 404, "text/plain", b"no such widget", &[]);

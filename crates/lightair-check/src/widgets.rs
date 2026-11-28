@@ -44,18 +44,20 @@ pub fn write_pages(path: &Path, out: &Path) -> Result<usize, String> {
         let fields = lightair_widgets::fields::parse(&custom.fields);
         let defaults = lightair_widgets::fields::values(&fields, &Value::Object(Default::default()));
         let buttons: Vec<&str> = fields.iter().filter(|f| f.kind == "button").map(|f| f.key.as_str()).collect();
-        let instance = lightair_widgets::Instance::new("custom", Some(custom));
+        let folder_manifest = lightair_widgets::FolderManifest::read(&folder);
+        let instance = lightair_widgets::Instance::new(folder_manifest.kind(), Some(custom));
         let id = format!("widget{n}");
         let page_dir = out.join("w").join(&id);
         copy_dir(&folder, &page_dir)?;
         std::fs::write(page_dir.join("index.html"), lightair_widgets::page::build(&instance))
             .map_err(|e| e.to_string())?;
-        let size = read_size(&folder).unwrap_or((800, 600));
+        let size = folder_manifest.size.unwrap_or((800, 600));
         widgets.push(json!({
             "id": id,
             "path": content.path,
             "width": size.0,
             "height": size.1,
+            "kind": instance.kind,
             "buttons": buttons,
             "fields": defaults,
         }));
@@ -71,12 +73,6 @@ pub fn write_pages(path: &Path, out: &Path) -> Result<usize, String> {
         let _ = std::fs::remove_dir_all(&temp);
     }
     Ok(manifest["widgets"].as_array().map_or(0, Vec::len))
-}
-
-fn read_size(folder: &Path) -> Option<(u64, u64)> {
-    let m: Value = serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).ok()?).ok()?;
-    let s = m["size"].as_array()?;
-    Some((s.first()?.as_u64()?, s.get(1)?.as_u64()?))
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {

@@ -53,7 +53,7 @@ pub fn page(settings: &Value, store_dir: &Path) -> Option<(String, u32, u32, u32
     );
     let fps = settings["fps"].as_u64().unwrap_or(30).clamp(1, 60) as u32;
     let url = match crate::widgets::instance(settings) {
-        Some(i) if crate::widgets::NATIVE.contains(&i.kind.as_str()) => return None,
+        Some(i) if crate::widgets::is_native(&i) => return None,
         Some(i) => server(store_dir)?.url(&i.id, &i.key),
         None => {
             let u = settings["url"].as_str().filter(|u| !u.is_empty())?;

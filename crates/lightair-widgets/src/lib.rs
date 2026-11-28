@@ -43,6 +43,48 @@ pub struct Instance {
     /// none listed, every one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub platforms: Vec<String>,
+    /// A package widget's own folder: the other files there (fonts, pictures, sounds) are served
+    /// beside its page, by relative path (`fonts/display.woff2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+}
+
+/// A widget folder's `manifest.json`: its name, its page's size, and the built-in widget it's a
+/// skin of (`"skin": "alert-box"`), which makes it that kind with its own code, so Lightair feeds
+/// it what the built-in gets: the alert queue, the now-playing, spectrum, captions and other
+/// feeds, and the state the server keeps for counters, timers, scoreboards and lower thirds.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FolderManifest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub size: Option<(u32, u32)>,
+    #[serde(default)]
+    pub skin: Option<String>,
+}
+
+impl FolderManifest {
+    /// Reads `dir/manifest.json` (none, or unreadable: the defaults).
+    pub fn read(dir: &std::path::Path) -> FolderManifest {
+        std::fs::read(dir.join("manifest.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// The kind its widget is: the built-in it's a skin of, or "custom".
+    pub fn kind(&self) -> &str {
+        match self.skin.as_deref() {
+            Some(k) if catalog::by_kind(k).is_some() => k,
+            _ => "custom",
+        }
+    }
+}
+
+/// A new widget from a package's widget folder: its code, the kind its manifest names, and its
+/// folder for its own files.
+pub fn from_package(dir: &std::path::Path) -> Result<Instance, String> {
+    let custom = import_folder(dir)?;
+    let mut i = Instance::new(FolderManifest::read(dir).kind(), Some(custom));
+    i.files = Some(dir.to_string_lossy().into_owned());
+    Ok(i)
 }
 
 /// An imported widget (StreamElements' custom widget tabs).
@@ -155,6 +197,7 @@ impl Instance {
             fields: Value::Object(Default::default()),
             custom,
             platforms: Vec::new(),
+            files: None,
         }
     }
 

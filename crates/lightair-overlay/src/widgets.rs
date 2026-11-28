@@ -13,15 +13,13 @@ use serde_json::{Map, Value};
 pub const KIND: &str = "lightair_web";
 
 /// The kinds drawn here.
-pub const NATIVE: &[&str] = &[
-    "chat-box",
-    "alert-box",
-    "event-list",
-    "goal",
-    "label",
-    "counter",
-    "subathon",
-];
+pub const NATIVE: &[&str] = &["chat-box", "alert-box", "event-list", "goal", "label", "counter", "subathon"];
+
+/// Whether `i` is drawn natively here: a built-in of the common set with its own look, not one
+/// with code of its own (a package's skin of it, or a built-in made one's own), which is a page.
+pub fn is_native(i: &Instance) -> bool {
+    i.custom.is_none() && NATIVE.contains(&i.kind.as_str())
+}
 
 /// A widget object's instance, if the source is one.
 pub fn instance(settings: &Value) -> Option<Instance> {
@@ -44,12 +42,10 @@ pub fn new_settings(kind: &str) -> Option<(Value, (u32, u32))> {
         fields: Value::Object(Map::new()),
         custom: None,
         platforms: Vec::new(),
+        files: None,
     };
     let (w, h) = b.size;
-    Some((
-        serde_json::json!({ "url": "", "width": w, "height": h, "fps": 30, "widget": instance }),
-        (w, h),
-    ))
+    Some((serde_json::json!({ "url": "", "width": w, "height": h, "fps": 30, "widget": instance }), (w, h)))
 }
 
 /// What a widget shows comes from here.
@@ -67,15 +63,8 @@ pub struct Feed<'a> {
 /// A subathon timer's time left (ms), as the widget server counts it: running to `endAt`,
 /// stopped at `remaining`, or its starting minutes before it was ever started.
 pub fn subathon_left(fields: &Map<String, Value>, stored: &Map<String, Value>, now_ms: i64) -> i64 {
-    let running = stored
-        .get("running")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    match (
-        running,
-        stored.get("endAt").and_then(Value::as_i64),
-        stored.get("remaining").and_then(Value::as_i64),
-    ) {
+    let running = stored.get("running").and_then(Value::as_bool).unwrap_or(false);
+    match (running, stored.get("endAt").and_then(Value::as_i64), stored.get("remaining").and_then(Value::as_i64)) {
         (true, Some(end), _) => (end - now_ms).max(0),
         (_, _, Some(r)) => r.max(0),
         _ => (num(fields, "startMinutes", 60.0).max(1.0) * 60_000.0) as i64,
@@ -86,20 +75,11 @@ pub fn subathon_left(fields: &Map<String, Value>, stored: &Map<String, Value>, n
 fn clock(ms: i64) -> String {
     let s = (ms.max(0) + 999) / 1000;
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
 fn num(v: &Map<String, Value>, k: &str, d: f64) -> f64 {
-    v.get(k)
-        .and_then(|x| {
-            x.as_f64()
-                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
-        })
-        .unwrap_or(d)
+    v.get(k).and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(d)
 }
 
 fn text<'a>(v: &'a Map<String, Value>, k: &str) -> &'a str {
@@ -114,29 +94,13 @@ fn flag(v: &Map<String, Value>, k: &str, d: bool) -> bool {
 pub fn colour(s: &str) -> Option<(u32, f32)> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        let hex = if hex.len() == 3 {
-            hex.chars().flat_map(|c| [c, c]).collect::<String>()
-        } else {
-            hex.to_string()
-        };
-        return u32::from_str_radix(&hex[..6.min(hex.len())], 16)
-            .ok()
-            .map(|c| (c, 1.0));
+        let hex = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect::<String>() } else { hex.to_string() };
+        return u32::from_str_radix(&hex[..6.min(hex.len())], 16).ok().map(|c| (c, 1.0));
     }
-    let inner = s
-        .strip_prefix("rgba(")
-        .or_else(|| s.strip_prefix("rgb("))?
-        .trim_end_matches(')');
-    let p: Vec<f32> = inner
-        .split(',')
-        .filter_map(|x| x.trim().parse().ok())
-        .collect();
-    (p.len() >= 3).then(|| {
-        (
-            ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32,
-            p.get(3).copied().unwrap_or(1.0),
-        )
-    })
+    let inner = s.strip_prefix("rgba(").or_else(|| s.strip_prefix("rgb("))?.trim_end_matches(')');
+    let p: Vec<f32> = inner.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    (p.len() >= 3)
+        .then(|| (((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32, p.get(3).copied().unwrap_or(1.0)))
 }
 
 /// A premultiplied RGBA canvas widgets are drawn on.
@@ -148,11 +112,7 @@ struct Canvas {
 
 impl Canvas {
     fn new(w: u32, h: u32) -> Canvas {
-        Canvas {
-            w,
-            h,
-            px: vec![0; (w * h * 4) as usize],
-        }
+        Canvas { w, h, px: vec![0; (w * h * 4) as usize] }
     }
 
     /// Draws a premultiplied raster with its top-left at (x, y).
@@ -172,9 +132,7 @@ impl Canvas {
                 let d = ((ty as u32 * self.w + tx as u32) * 4) as usize;
                 let a = r.rgba[s + 3] as u32;
                 for c in 0..4 {
-                    self.px[d + c] = (r.rgba[s + c] as u32
-                        + self.px[d + c] as u32 * (255 - a) / 255)
-                        .min(255) as u8;
+                    self.px[d + c] = (r.rgba[s + c] as u32 + self.px[d + c] as u32 * (255 - a) / 255).min(255) as u8;
                 }
             }
         }
@@ -195,14 +153,7 @@ impl Canvas {
     }
 }
 
-fn style(
-    v: &Map<String, Value>,
-    s: String,
-    size: f32,
-    width: f32,
-    align: u8,
-    bold: bool,
-) -> TextStyle {
+fn style(v: &Map<String, Value>, s: String, size: f32, width: f32, align: u8, bold: bool) -> TextStyle {
     TextStyle {
         text: s,
         size,
@@ -233,29 +184,18 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
     let font = num(&v, "fontSize", 24.0) as f32;
     let pad = (font * 0.5) as i32;
     let events = || feed.chat.iter().filter(|e| e.alert_kind().is_some());
-    let latest = |kind: &str| {
-        feed.chat
-            .iter()
-            .rev()
-            .find(|e| e.alert_kind() == Some(kind))
-    };
+    let latest = |kind: &str| feed.chat.iter().rev().find(|e| e.alert_kind() == Some(kind));
     match i.kind.as_str() {
         "chat-box" => {
-            let hidden: Vec<String> = text(&v, "hideUsers")
-                .split(',')
-                .map(|u| u.trim().to_lowercase())
-                .filter(|u| !u.is_empty())
-                .collect();
+            let hidden: Vec<String> =
+                text(&v, "hideUsers").split(',').map(|u| u.trim().to_lowercase()).filter(|u| !u.is_empty()).collect();
             let shown: Vec<&ChatEvent> = feed
                 .chat
                 .iter()
                 .filter(|e| {
-                    e.kind == lightair_live::Kind::Message
-                        || (flag(&v, "showEvents", true) && e.alert_kind().is_some())
+                    e.kind == lightair_live::Kind::Message || (flag(&v, "showEvents", true) && e.alert_kind().is_some())
                 })
-                .filter(|e| {
-                    !e.deleted && !(flag(&v, "hideCommands", true) && e.text.starts_with('!'))
-                })
+                .filter(|e| !e.deleted && !(flag(&v, "hideCommands", true) && e.text.starts_with('!')))
                 .filter(|e| !hidden.contains(&e.name().to_lowercase()))
                 .collect();
             let max = num(&v, "maxMessages", 30.0).max(1.0) as usize;
@@ -264,11 +204,7 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
                 .rev()
                 .take(max)
                 .map(|e| {
-                    let body = if e.text.is_empty() {
-                        e.headline.clone().unwrap_or_default()
-                    } else {
-                        e.text.clone()
-                    };
+                    let body = if e.text.is_empty() { e.headline.clone().unwrap_or_default() } else { e.text.clone() };
                     format!("{}: {body}", e.name())
                 })
                 .collect();
@@ -276,14 +212,7 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
             let from_top = text(&v, "align") == "top";
             let mut y = if from_top { pad } else { h as i32 - pad };
             for line in lines {
-                let r = generate::text(&style(
-                    &v,
-                    line,
-                    font,
-                    (w as i32 - 2 * pad) as f32,
-                    0,
-                    false,
-                ));
+                let r = generate::text(&style(&v, line, font, (w as i32 - 2 * pad) as f32, 0, false));
                 if from_top {
                     if y + r.size.1 as i32 > h as i32 {
                         break;
@@ -302,24 +231,9 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
         }
         "alert-box" => {
             if let Some(a) = feed.alert {
-                let big = generate::text(&style(
-                    &v,
-                    a.title.clone(),
-                    font * 1.8,
-                    w as f32 - 40.0,
-                    1,
-                    true,
-                ));
-                let msg = (flag(&v, "showMessage", true) && !a.message.is_empty()).then(|| {
-                    generate::text(&style(
-                        &v,
-                        a.message.clone(),
-                        font,
-                        w as f32 - 40.0,
-                        1,
-                        false,
-                    ))
-                });
+                let big = generate::text(&style(&v, a.title.clone(), font * 1.8, w as f32 - 40.0, 1, true));
+                let msg = (flag(&v, "showMessage", true) && !a.message.is_empty())
+                    .then(|| generate::text(&style(&v, a.message.clone(), font, w as f32 - 40.0, 1, false)));
                 let total = big.size.1 + msg.as_ref().map_or(0, |m| m.size.1 + pad as u32);
                 let mut y = (h as i32 - total as i32) / 2;
                 c.draw(&big, (w as i32 - big.size.0 as i32) / 2, y);
@@ -335,10 +249,8 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
             }
             let max = num(&v, "maxEvents", 6.0).max(1.0) as usize;
             let mut y = pad;
-            for e in events()
-                .filter(|e| flag(&v, &format!("{}Show", e.alert_kind().unwrap_or("")), true))
-                .rev()
-                .take(max)
+            for e in
+                events().filter(|e| flag(&v, &format!("{}Show", e.alert_kind().unwrap_or("")), true)).rev().take(max)
             {
                 let what = match e.alert_kind() {
                     Some("follow") => "followed".to_string(),
@@ -364,17 +276,8 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
         "goal" => {
             let counts = text(&v, "counts");
             let done: f64 = events()
-                .filter(|e| {
-                    e.alert_kind() == Some(counts)
-                        || (counts == "paid" && e.alert_kind() == Some("paid"))
-                })
-                .map(|e| {
-                    if counts == "paid" {
-                        e.paid.as_ref().map_or(0.0, |p| p.amount)
-                    } else {
-                        1.0
-                    }
-                })
+                .filter(|e| e.alert_kind() == Some(counts) || (counts == "paid" && e.alert_kind() == Some("paid")))
+                .map(|e| if counts == "paid" { e.paid.as_ref().map_or(0.0, |p| p.amount) } else { 1.0 })
                 .sum::<f64>()
                 + num(&v, "start", 0.0);
             let target = num(&v, "target", 50.0).max(1.0);
@@ -386,40 +289,20 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
             c.draw(&r, 0, 0);
             let bar_y = r.size.1 + pad as u32 / 2;
             let bar_h = num(&v, "barHeight", 28.0) as u32;
-            c.rect(
-                0,
-                bar_y,
-                w,
-                bar_h,
-                colour(text(&v, "trackColor")).unwrap_or((0, 0.45)),
-            );
+            c.rect(0, bar_y, w, bar_h, colour(text(&v, "trackColor")).unwrap_or((0, 0.45)));
             let filled = ((done / target).clamp(0.0, 1.0) * w as f64) as u32;
-            c.rect(
-                0,
-                bar_y,
-                filled,
-                bar_h,
-                colour(text(&v, "fillColor")).unwrap_or((0xF5A623, 1.0)),
-            );
+            c.rect(0, bar_y, filled, bar_h, colour(text(&v, "fillColor")).unwrap_or((0xF5A623, 1.0)));
         }
         "label" => {
             let shows = text(&v, "shows");
             let s = match latest(shows) {
-                Some(e) => text(&v, "template").replace("{name}", e.name()).replace(
-                    "{amount}",
-                    e.paid.as_ref().map_or("", |p| p.display.as_str()),
-                ),
+                Some(e) => text(&v, "template")
+                    .replace("{name}", e.name())
+                    .replace("{amount}", e.paid.as_ref().map_or("", |p| p.display.as_str())),
                 None => text(&v, "empty").to_string(),
             };
             if !s.is_empty() {
-                let r = generate::text(&style(
-                    &v,
-                    s,
-                    font,
-                    w as f32,
-                    align_of(&v),
-                    flag(&v, "bold", true),
-                ));
+                let r = generate::text(&style(&v, s, font, w as f32, align_of(&v), flag(&v, "bold", true)));
                 c.draw(&r, 0, (h as i32 - r.size.1 as i32) / 2);
             }
         }
@@ -430,8 +313,7 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
             let title = text(&v, "title");
             let mut y = 0i32;
             if !title.is_empty() {
-                let r =
-                    generate::text(&style(&v, title.to_string(), font * 0.3, w as f32, 1, true));
+                let r = generate::text(&style(&v, title.to_string(), font * 0.3, w as f32, 1, true));
                 c.draw(&r, 0, y);
                 y += r.size.1 as i32;
             }
@@ -445,16 +327,9 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
                 && feed.now_ms - at < 5_000
             {
                 let mut accent = v.clone();
-                accent.insert(
-                    "textColor".into(),
-                    v.get("accentColor").cloned().unwrap_or(Value::Null),
-                );
+                accent.insert("textColor".into(), v.get("accentColor").cloned().unwrap_or(Value::Null));
                 let from = added["from"].as_str().unwrap_or("");
-                let s = if from.is_empty() {
-                    format!("+{}", clock(ms))
-                } else {
-                    format!("+{}  {from}", clock(ms))
-                };
+                let s = if from.is_empty() { format!("+{}", clock(ms)) } else { format!("+{}  {from}", clock(ms)) };
                 let r = generate::text(&style(&accent, s, font * 0.35, w as f32, 1, true));
                 c.draw(&r, 0, y);
             }
@@ -468,17 +343,10 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
             c.draw(&r, 0, (h as i32 - r.size.1 as i32) / 2);
         }
         other => {
-            let name =
-                lightair_widgets::catalog::by_kind(other).map_or("Custom widget", |b| b.name);
+            let name = lightair_widgets::catalog::by_kind(other).map_or("Custom widget", |b| b.name);
             c.rect(0, 0, w, h, (0x202024, 0.6));
-            let r = generate::text(&style(
-                &v,
-                format!("{name}: not shown on phones yet"),
-                24.0,
-                w as f32 - 20.0,
-                1,
-                false,
-            ));
+            let r =
+                generate::text(&style(&v, format!("{name}: not shown on phones yet"), 24.0, w as f32 - 20.0, 1, false));
             c.draw(&r, 10, (h as i32 - r.size.1 as i32) / 2);
         }
     }
@@ -509,43 +377,20 @@ mod tests {
         let (px, size) = draw(
             &instance(&settings).unwrap(),
             (300, 200),
-            &Feed {
-                chat: &chat,
-                alert: None,
-                stored: None,
-                now_ms: 0,
-            },
+            &Feed { chat: &chat, alert: None, stored: None, now_ms: 0 },
         );
         assert_eq!(size, (300, 200));
         assert!(px.chunks(4).any(|p| p[3] > 0), "text drawn");
         let (settings, _) = new_settings("alert-box").unwrap();
-        let empty = draw(
-            &instance(&settings).unwrap(),
-            (300, 200),
-            &Feed {
-                chat: &[],
-                alert: None,
-                stored: None,
-                now_ms: 0,
-            },
-        )
-        .0;
-        assert!(
-            empty.chunks(4).all(|p| p[3] == 0),
-            "nothing without an alert"
-        );
-        let a =
-            crate::alerts::from_event(&crate::alerts::test_event("follow"), &Default::default())
-                .unwrap();
+        let empty =
+            draw(&instance(&settings).unwrap(), (300, 200), &Feed { chat: &[], alert: None, stored: None, now_ms: 0 })
+                .0;
+        assert!(empty.chunks(4).all(|p| p[3] == 0), "nothing without an alert");
+        let a = crate::alerts::from_event(&crate::alerts::test_event("follow"), &Default::default()).unwrap();
         let on = draw(
             &instance(&settings).unwrap(),
             (300, 200),
-            &Feed {
-                chat: &[],
-                alert: Some(&a),
-                stored: None,
-                now_ms: 0,
-            },
+            &Feed { chat: &[], alert: Some(&a), stored: None, now_ms: 0 },
         )
         .0;
         assert!(on.chunks(4).any(|p| p[3] > 0));
@@ -557,33 +402,17 @@ mod tests {
         let i = instance(&settings).unwrap();
         let v = values(&i);
         let never: Map<String, Value> = Map::new();
-        assert_eq!(
-            subathon_left(&v, &never, 0),
-            60 * 60_000,
-            "its starting minutes"
-        );
+        assert_eq!(subathon_left(&v, &never, 0), 60 * 60_000, "its starting minutes");
         let running: Map<String, Value> =
             serde_json::from_value(serde_json::json!({"running": true, "endAt": 100_000})).unwrap();
         assert_eq!(subathon_left(&v, &running, 40_000), 60_000);
         assert_eq!(subathon_left(&v, &running, 200_000), 0, "never below zero");
-        assert_eq!(
-            (clock(3_723_000), clock(65_000)),
-            ("1:02:03".into(), "1:05".into())
-        );
+        assert_eq!((clock(3_723_000), clock(65_000)), ("1:02:03".into(), "1:05".into()));
         let added: Map<String, Value> = serde_json::from_value(
             serde_json::json!({"running": true, "endAt": 400_000, "lastAdded": {"ms": 300_000, "from": "fan", "at": 1_000}}),
         )
         .unwrap();
-        let (px, _) = draw(
-            &i,
-            size,
-            &Feed {
-                chat: &[],
-                alert: None,
-                stored: Some(&added),
-                now_ms: 2_000,
-            },
-        );
+        let (px, _) = draw(&i, size, &Feed { chat: &[], alert: None, stored: Some(&added), now_ms: 2_000 });
         assert!(px.chunks(4).any(|p| p[3] > 0));
     }
 }

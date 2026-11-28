@@ -45,6 +45,7 @@ pub fn run(path: &Path, url: &str) -> Output {
     out.code = code;
     out.checks.push(secret_check(&files));
     out.checks.push(licence_check(&package, &files));
+    out.checks.push(widget_check(&package, &files));
     out
 }
 
@@ -198,6 +199,29 @@ fn file_check(package: &Package, files: &Files) -> Check {
         }
     }
     c.finish("Every file is what its name says, allowed where it is, and readable.")
+}
+
+/// Each widget's `manifest.json`, if it has one: readable, and a `skin` names a built-in widget.
+fn widget_check(package: &Package, files: &Files) -> Check {
+    let mut c = Check::new("widgets");
+    for content in package.manifest.contents.iter().filter(|c| c.kind == Kind::Widget) {
+        let path = format!("{}/manifest.json", content.path.trim_end_matches('/'));
+        let Some(f) = files.items.iter().find(|f| f.path == path) else { continue };
+        match serde_json::from_slice::<lightair_widgets::FolderManifest>(&f.bytes) {
+            Err(e) => c.fail(format!("can't be read: {e}"), Some(&f.path)),
+            Ok(m) => {
+                if let Some(skin) = m.skin.as_deref()
+                    && lightair_widgets::catalog::by_kind(skin).is_none()
+                {
+                    c.fail(
+                        format!("names \"{skin}\" as the widget it's a skin of, and Lightair has no such widget"),
+                        Some(&f.path),
+                    );
+                }
+            }
+        }
+    }
+    c.finish("Every widget's manifest is readable, and any skin names one of Lightair's widgets.")
 }
 
 fn font_ok(bytes: &[u8]) -> Result<(), String> {
