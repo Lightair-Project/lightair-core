@@ -542,6 +542,11 @@ pub struct Clip {
     /// Its animations: coming in, going out, or a combo across it.
     #[serde(default, skip_serializing_if = "crate::motion::Motions::is_none")]
     pub motion: crate::motion::Motions,
+    /// Effects on its sound from the audio engine's catalog ("audio.eq", "audio.compressor",
+    /// …; [`crate::sound::SOUND_EFFECTS`]), run in order after its voice clean-up, before its
+    /// track's. Made offline, as voice clean-up is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_effects: Vec<ClipEffect>,
 }
 
 fn is_uncropped(c: &(f32, f32, f32, f32)) -> bool {
@@ -754,6 +759,7 @@ impl Clip {
             stream: None,
             link: None,
             motion: Default::default(),
+            audio_effects: Vec::new(),
         }
     }
 
@@ -910,6 +916,19 @@ pub struct Track {
     /// The name it was given (none: named for what's on it, as the editors show it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Its fader (dB; 0: as its clips are).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub gain_db: f32,
+    /// −1 left .. 1 right (a balance: the other side turned down).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pan: f32,
+    /// Soloed: while any track is, only soloed tracks sound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solo: bool,
+    /// Effects on its clips' sound (after each clip's own), from the audio engine's catalog.
+    /// Made offline per clip source, so a compressor or limiter here sees each clip alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_effects: Vec<ClipEffect>,
 }
 
 impl Track {
@@ -929,6 +948,10 @@ impl Track {
             captions: false,
             height: None,
             name: None,
+            gain_db: 0.0,
+            pan: 0.0,
+            solo: false,
+            audio_effects: Vec::new(),
         }
     }
 
@@ -939,6 +962,17 @@ impl Track {
 
     pub fn sort(&mut self) {
         self.clips.sort_by_key(|c| c.start_ms);
+    }
+
+    /// Its fader as a factor.
+    pub fn gain(&self) -> f32 {
+        10f32.powf(self.gain_db.clamp(-96.0, 24.0) / 20.0)
+    }
+
+    /// Its pan as gains for the left and the right.
+    pub fn balance(&self) -> (f32, f32) {
+        let p = self.pan.clamp(-1.0, 1.0);
+        ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
     }
 }
 
@@ -971,6 +1005,62 @@ pub struct Sequence {
     /// The guides drawn over the canvas while editing (never in the export); `None`: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_area: Option<SafeArea>,
+    /// The master fader (dB), after every track.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub master_db: f32,
+    /// How the ducked clips (music) go down under the others (voices).
+    #[serde(default, skip_serializing_if = "Ducking::is_default")]
+    pub ducking: Ducking,
+}
+
+/// Ducking: while the unducked clips sound, the ducked ones (music) go down: a compressor keyed
+/// by the voices, from `threshold_db` at `ratio`, moving down in `attack_ms` and back up in
+/// `release_ms`, and never further than `amount_db` (`None`: as far as the compressor takes it).
+/// The defaults are how the Editor always ducked.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Ducking {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_db: Option<f32>,
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+}
+
+impl Default for Ducking {
+    fn default() -> Self {
+        // (a threshold of 0.02, as a level)
+        Ducking { amount_db: None, threshold_db: -33.9794, ratio: 8.0, attack_ms: 20.0, release_ms: 400.0 }
+    }
+}
+
+impl Ducking {
+    pub fn is_default(&self) -> bool {
+        *self == Ducking::default()
+    }
+
+    /// The threshold as a level (0..1).
+    pub fn threshold(&self) -> f32 {
+        10f32.powf(self.threshold_db.clamp(-60.0, 0.0) / 20.0)
+    }
+
+    pub fn ratio(&self) -> f32 {
+        self.ratio.clamp(1.0, 20.0)
+    }
+
+    /// How much of the compressed sound is mixed with the dry: what holds the most it goes down
+    /// to `amount_db` (the dry part stays at `1 − mix`); 1 without a floor.
+    pub fn mix(&self) -> f32 {
+        self.amount_db.map_or(1.0, |a| 1.0 - 10f32.powf(-a.clamp(0.0, 60.0) / 20.0))
+    }
+
+    pub fn attack(&self) -> f32 {
+        self.attack_ms.clamp(0.1, 2000.0)
+    }
+
+    pub fn release(&self) -> f32 {
+        self.release_ms.clamp(1.0, 9000.0)
+    }
 }
 
 /// A sequence's fill behind its pictures, drawn under every track.
@@ -1138,6 +1228,8 @@ impl Sequence {
             export: None,
             background: None,
             safe_area: None,
+            master_db: 0.0,
+            ducking: Ducking::default(),
         }
     }
 
@@ -1783,6 +1875,7 @@ impl SeqMut<'_> {
             v.muted = true;
             v.volume_keys.clear();
             v.voice = None;
+            v.audio_effects.clear();
         }
         Some(id)
     }

@@ -220,6 +220,10 @@ pub struct ExportSettings {
     /// carry it: `ExportSettings::alpha_possible`).
     #[serde(default)]
     pub alpha: bool,
+    /// The sound brought to a loudness (measured first, then turned up or down, its peaks held
+    /// under −1 dBTP); off: as it's mixed.
+    #[serde(default, skip_serializing_if = "crate::loudness::LoudnessTarget::is_off")]
+    pub loudness: crate::loudness::LoudnessTarget,
 }
 
 impl Default for ExportSettings {
@@ -249,6 +253,7 @@ const fn video(
         sample_rate: 48_000,
         channels: 2,
         alpha: false,
+        loudness: crate::loudness::LoudnessTarget::Off,
     }
 }
 

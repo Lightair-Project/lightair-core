@@ -18,6 +18,7 @@ pub mod exporter;
 pub mod fx;
 pub mod generate;
 pub mod keys;
+pub mod loudness;
 pub mod media;
 pub mod mix;
 pub mod motion;

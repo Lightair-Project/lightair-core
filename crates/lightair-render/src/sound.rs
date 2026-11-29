@@ -1,6 +1,8 @@
 //! A sequence's sound (docs/plans/video-editor.md, phase 4): every clip's sound cut, sped,
-//! faded, shaped by its volume keys and mixed (as an FFmpeg filter, for the export and the
-//! player); voices cleaned up offline by the audio engine's Voice Clarity chain; waveforms.
+//! faded, shaped by its volume keys, through its track's fader and pan, and mixed (as an FFmpeg
+//! filter, for the export and the player), music ducked under voices as the sequence's ducking
+//! says, then the master fader; each clip's voice clean-up and effects chain (its own, then its
+//! track's) made offline by the audio engine and cached; loudness measured; waveforms.
 
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
@@ -8,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
+use lightair_audio::dsp::Params;
+
+use crate::loudness::{CEILING_DB, Loudness, Meter, Normalize};
 use crate::media::{self, MediaError};
-use crate::sequence::{Clip, MediaKind, SeqRef, TrackKind, VoiceClean};
+use crate::sequence::{Clip, ClipEffect, MediaKind, SeqRef, Track, TrackKind, VoiceClean};
 
 /// The rate sound is decoded, cleaned and played at.
 pub const RATE: u32 = 48_000;
@@ -167,13 +172,190 @@ pub fn write_wav(out: &Path, stereo: &[f32], rate: u32) -> std::io::Result<()> {
     f.flush()
 }
 
-/// Where `file` cleaned with `v` is kept (named by the file, its size and time, and `v`).
-pub fn cleaned_path(file: &Path, v: VoiceClean) -> PathBuf {
-    cleaned_path_of(file, None, v)
+/// The audio engine's effects a clip or a track can have (all made offline: ducking, which
+/// listens to another track, and hosted plugins can't be).
+pub const SOUND_EFFECTS: &[&str] = &[
+    "audio.voice",
+    "audio.noise",
+    "audio.eq",
+    "audio.compressor",
+    "audio.gate",
+    "audio.deesser",
+    "audio.limiter",
+    "audio.gain",
+    "audio.reverb",
+    "audio.delay",
+    "audio.pitch",
+];
+
+/// An effect's settings as the audio engine's (its kind's defaults where a setting is missing);
+/// `None` for a kind not in [`SOUND_EFFECTS`].
+pub fn effect_params(e: &ClipEffect) -> Option<Params> {
+    use lightair_audio::dsp::*;
+    if !SOUND_EFFECTS.contains(&e.kind.as_str()) {
+        return None;
+    }
+    let mut s = lightair_model::catalog::def(&e.kind)?.defaults();
+    for (k, v) in &e.settings {
+        s.insert(k.clone(), v.clone());
+    }
+    let num = |k: &str, d: f32| s.get(k).and_then(|v| v.as_f64()).map_or(d, |v| v as f32);
+    let flag = |k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+    Some(match e.kind.as_str() {
+        "audio.voice" => Params::Voice(VoiceParams {
+            amount: num("amount", 0.5).clamp(0.0, 1.0),
+            podcast: num("character", 0.0) >= 0.5 || flag("podcast", false),
+            noise: flag("noise", true),
+            gate: flag("gate", true),
+            deess: flag("deess", true),
+            eq: flag("eq", true),
+            compress: flag("compress", true),
+            limit: flag("limit", true),
+        }),
+        "audio.noise" => Params::Noise(NoiseParams {
+            strength: num("strength", 1.0).clamp(0.0, 1.0),
+            vad_threshold: num("vad_threshold", 0.0).clamp(0.0, 0.95),
+        }),
+        "audio.eq" => {
+            let mut p = EqParams::default();
+            for (i, b) in p.bands.iter_mut().enumerate() {
+                let n = i + 1;
+                let slope = (num(&format!("b{n}_slope"), 24.0) as u8).clamp(12, 48);
+                let kind = s.get(&format!("b{n}_type")).and_then(|v| v.as_str()).unwrap_or("bell");
+                *b = Band {
+                    on: flag(&format!("b{n}_on"), false),
+                    kind: match kind {
+                        "hp" => BandKind::HighPass(slope),
+                        "lp" => BandKind::LowPass(slope),
+                        "ls" => BandKind::LowShelf,
+                        "hs" => BandKind::HighShelf,
+                        "notch" => BandKind::Notch,
+                        _ => BandKind::Bell,
+                    },
+                    freq: num(&format!("b{n}_freq"), 1000.0).clamp(20.0, 20_000.0),
+                    gain_db: num(&format!("b{n}_gain"), 0.0).clamp(-24.0, 24.0),
+                    q: num(&format!("b{n}_q"), 0.9).clamp(0.1, 10.0),
+                };
+            }
+            p.output_db = num("output_db", 0.0);
+            Params::Eq(p)
+        }
+        "audio.compressor" => Params::Compressor(CompressorParams {
+            threshold_db: num("threshold_db", -18.0),
+            ratio: num("ratio", 3.0).max(1.0),
+            knee_db: num("knee_db", 6.0),
+            attack_ms: num("attack_ms", 10.0),
+            release_ms: num("release_ms", 120.0),
+            makeup_db: num("makeup_db", 0.0),
+            auto_makeup: flag("auto_makeup", true),
+            mix: num("mix", 1.0).clamp(0.0, 1.0),
+            sidechain_hpf: num("sidechain_hpf", 80.0),
+        }),
+        "audio.gate" => Params::Gate(GateParams {
+            threshold_db: num("threshold_db", -45.0),
+            range_db: num("range_db", 40.0).max(0.0),
+            ratio: num("ratio", 10.0).max(1.0),
+            attack_ms: num("attack_ms", 1.0),
+            hold_ms: num("hold_ms", 80.0),
+            release_ms: num("release_ms", 150.0),
+            hysteresis_db: num("hysteresis_db", 4.0),
+        }),
+        "audio.deesser" => Params::DeEsser(DeEsserParams {
+            freq: num("freq", 6000.0),
+            threshold_db: num("threshold_db", -30.0),
+            range_db: num("range_db", 8.0).max(0.0),
+            split: flag("split", true),
+            listen: flag("listen", false),
+        }),
+        "audio.limiter" => Params::Limiter(LimiterParams {
+            ceiling_db: num("ceiling_db", -1.0),
+            release_ms: num("release_ms", 80.0),
+            input_db: num("input_db", 0.0),
+        }),
+        "audio.gain" => Params::Gain(GainParams {
+            db: num("db", 0.0),
+            invert: flag("invert", false),
+            mono: flag("mono", false),
+            swap: flag("swap", false),
+        }),
+        "audio.reverb" => Params::Reverb(ReverbParams {
+            size: num("size", 0.5),
+            damping: num("damping", 0.5),
+            pre_delay_ms: num("pre_delay_ms", 15.0),
+            width: num("width", 1.0),
+            mix: num("mix", 0.25),
+        }),
+        "audio.delay" => Params::Delay(DelayParams {
+            time_ms: num("time_ms", 350.0),
+            feedback: num("feedback", 0.35).clamp(0.0, 0.95),
+            tone_hz: num("tone_hz", 6000.0),
+            ping_pong: flag("ping_pong", false),
+            mix: num("mix", 0.25),
+        }),
+        "audio.pitch" => Params::Pitch(PitchParams {
+            semitones: num("semitones", 0.0).clamp(-12.0, 12.0),
+            robot: flag("robot", false),
+            mix: num("mix", 1.0).clamp(0.0, 1.0),
+        }),
+        _ => return None,
+    })
 }
 
-/// Where one of a file's audio tracks cleaned with `v` is kept.
-pub fn cleaned_path_of(file: &Path, track: Option<u32>, v: VoiceClean) -> PathBuf {
+/// What's done to a clip's sound before it's mixed, offline: its voice clean-up, then its own
+/// effects, then its track's (those switched on, of the kinds in [`SOUND_EFFECTS`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chain {
+    pub voice: Option<VoiceClean>,
+    pub effects: Vec<ClipEffect>,
+}
+
+impl Chain {
+    pub fn of(track: &Track, c: &Clip) -> Chain {
+        Chain {
+            voice: c.voice,
+            effects: c
+                .audio_effects
+                .iter()
+                .chain(&track.audio_effects)
+                .filter(|e| e.on && effect_params(e).is_some())
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.voice.is_none() && self.effects.is_empty()
+    }
+
+    /// The audio engine's params, in order.
+    pub fn params(&self) -> Vec<Params> {
+        use lightair_audio::dsp::VoiceParams;
+        let voice = self.voice.map(|v| {
+            Params::Voice(VoiceParams {
+                amount: v.amount.clamp(0.0, 1.0),
+                podcast: v.podcast,
+                ..VoiceParams::default()
+            })
+        });
+        voice.into_iter().chain(self.effects.iter().filter_map(effect_params)).collect()
+    }
+
+    /// What names its result: the settings, not the effects' ids (copies share what's made).
+    fn hash_into(&self, h: &mut impl Hasher) {
+        if let Some(v) = self.voice {
+            ((v.amount * 100.0).round() as i32).hash(h);
+            v.podcast.hash(h);
+        }
+        for e in &self.effects {
+            e.kind.hash(h);
+            serde_json::to_string(&e.settings).unwrap_or_default().hash(h);
+        }
+    }
+}
+
+/// Where one of a file's audio tracks run through `chain` is kept (named by the file, its size
+/// and time, and the chain's settings).
+pub fn processed_path(file: &Path, track: Option<u32>, chain: &Chain) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut h);
     track.hash(&mut h);
@@ -181,32 +363,25 @@ pub fn cleaned_path_of(file: &Path, track: Option<u32>, v: VoiceClean) -> PathBu
         m.len().hash(&mut h);
         m.modified().ok().hash(&mut h);
     }
-    ((v.amount * 100.0).round() as i32).hash(&mut h);
-    v.podcast.hash(&mut h);
-    cache().join(format!("voice-{:016x}.wav", h.finish()))
+    chain.hash_into(&mut h);
+    cache().join(format!("sound-{:016x}.wav", h.finish()))
 }
 
-/// Cleans up the voice in `file` into `out`: noise, a gate, de-essing, EQ, compression and a
-/// limiter (the audio engine's Voice Clarity), in time with the original.
-pub fn clean(file: &Path, v: VoiceClean, out: &Path) -> Result<(), MediaError> {
-    clean_track(file, None, v, out)
-}
-
-/// Cleans one of a file's audio tracks.
-pub fn clean_track(file: &Path, track: Option<u32>, v: VoiceClean, out: &Path) -> Result<(), MediaError> {
-    use lightair_audio::dsp::{Ctx, Params, VoiceParams};
+/// Runs one of a file's audio tracks through `chain` into `out` (a WAV), in time with the
+/// original and as long (the effects' delays made up; a reverb's tail past the end cut).
+pub fn process_track(file: &Path, track: Option<u32>, chain: &Chain, out: &Path) -> Result<(), MediaError> {
+    use lightair_audio::dsp::Ctx;
     let mut audio = decode_track(file, track, RATE, 2)?;
-    let params =
-        Params::Voice(VoiceParams { amount: v.amount.clamp(0.0, 1.0), podcast: v.podcast, ..VoiceParams::default() });
-    let mut p = params.make(RATE as f32);
+    let mut chain: Vec<Box<dyn lightair_audio::dsp::Processor>> =
+        chain.params().iter().map(|p| p.make(RATE as f32)).collect();
     let ctx = Ctx { sample_rate: RATE as f32, key: None };
-    let lat = p.latency();
+    let lat: usize = chain.iter().map(|p| p.latency()).sum();
+    let frames_in = audio.len() / 2;
     // its delay made up: silence after, the same length cut from the front
     audio.extend(std::iter::repeat_n(0.0, lat * 2));
     let frames = audio.len() / 2;
     let mut l = vec![0f32; lightair_audio::MAX_BLOCK];
     let mut r = vec![0f32; lightair_audio::MAX_BLOCK];
-    let mut done = Vec::with_capacity(audio.len());
     let mut at = 0;
     while at < frames {
         let n = (frames - at).min(lightair_audio::MAX_BLOCK);
@@ -214,17 +389,39 @@ pub fn clean_track(file: &Path, track: Option<u32>, v: VoiceClean, out: &Path) -
             l[i] = audio[(at + i) * 2];
             r[i] = audio[(at + i) * 2 + 1];
         }
-        p.process(&mut l[..n], &mut r[..n], &ctx);
+        for p in &mut chain {
+            p.process(&mut l[..n], &mut r[..n], &ctx);
+        }
         for i in 0..n {
-            done.push(l[i]);
-            done.push(r[i]);
+            audio[(at + i) * 2] = l[i];
+            audio[(at + i) * 2 + 1] = r[i];
         }
         at += n;
     }
     let part = out.with_extension("part");
-    write_wav(&part, &done[(lat * 2).min(done.len())..], RATE)?;
+    write_wav(&part, &audio[(lat * 2).min(audio.len())..][..frames_in * 2], RATE)?;
     std::fs::rename(&part, out)?;
     Ok(())
+}
+
+/// A source to run through a chain, offline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundJob {
+    pub file: PathBuf,
+    pub track: Option<u32>,
+    pub chain: Chain,
+}
+
+impl SoundJob {
+    /// Where its result goes.
+    pub fn out(&self) -> PathBuf {
+        processed_path(&self.file, self.track, &self.chain)
+    }
+
+    /// Makes it.
+    pub fn make(&self) -> Result<(), MediaError> {
+        process_track(&self.file, self.track, &self.chain, &self.out())
+    }
 }
 
 /// Where a sound comes from: a file, and which of its audio tracks (`None`: its first).
@@ -249,51 +446,59 @@ pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
     }
 }
 
-/// What a clip's sound is played from: its sources, a cleaned voice in place of each when
-/// it's been made.
-pub(crate) fn sound_files(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
-    let files = sources(seq, c, video_track);
-    match c.voice {
-        Some(v) => files
-            .into_iter()
-            .map(|(f, s)| {
-                let cleaned = cleaned_path_of(&f, s, v);
-                if cleaned.is_file() { (cleaned, None) } else { (f, s) }
-            })
-            .collect(),
-        None => files,
+/// What a clip's sound is played from: its sources, each run through its chain in place of it
+/// once that's been made (as it is until then).
+pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip) -> Vec<Source> {
+    let files = sources(seq, c, t.kind == TrackKind::Video);
+    let chain = Chain::of(t, c);
+    if chain.is_empty() {
+        return files;
     }
+    files
+        .into_iter()
+        .map(|(f, s)| {
+            let made = processed_path(&f, s, &chain);
+            if made.is_file() { (made, None) } else { (f, s) }
+        })
+        .collect()
 }
 
-pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Clip, bool)> {
-    // (a video track isn't muted: its sound is on the audio tracks)
-    seq.seq.tracks.iter().filter(|t| !t.muted || t.kind == TrackKind::Video).flat_map(|t| {
-        let video = t.kind == TrackKind::Video;
+/// The clips that sound, with their tracks: unmuted, on an unmuted track (a video track's own
+/// sound isn't muted with it: its sound is on the audio tracks), and while any track is soloed,
+/// only the soloed tracks'.
+pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Track, &'a Clip)> {
+    let solo = seq.seq.tracks.iter().any(|t| t.solo);
+    seq.seq.tracks.iter().filter(move |t| (!t.muted || t.kind == TrackKind::Video) && (!solo || t.solo)).flat_map(|t| {
         t.clips
             .iter()
             .filter(|c| !c.muted && c.content.is_none() && (c.volume > 0.0 || !c.volume_keys.is_empty()))
-            .map(move |c| (c, video))
+            .map(move |c| (t, c))
     })
 }
 
-/// The voices the sequence asks to be cleaned that haven't been yet (file, its track, setting).
-pub fn voices_to_clean(seq: SeqRef<'_>) -> Vec<(PathBuf, Option<u32>, VoiceClean)> {
-    let mut out: Vec<(PathBuf, Option<u32>, VoiceClean)> = Vec::new();
-    for (c, video) in sounding(seq) {
-        let Some(v) = c.voice else { continue };
-        for (f, s) in sources(seq, c, video) {
-            if !cleaned_path_of(&f, s, v).is_file() && !out.iter().any(|(g, t, w)| *g == f && *t == s && *w == v) {
-                out.push((f, s, v));
+/// The sources the sequence asks to be run through a chain (voice clean-up, effects) that
+/// haven't been yet, each once.
+pub fn sounds_to_make(seq: SeqRef<'_>) -> Vec<SoundJob> {
+    let mut out: Vec<SoundJob> = Vec::new();
+    for (t, c) in sounding(seq) {
+        let chain = Chain::of(t, c);
+        if chain.is_empty() {
+            continue;
+        }
+        for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
+            let job = SoundJob { file, track, chain: chain.clone() };
+            if !job.out().is_file() && !out.contains(&job) {
+                out.push(job);
             }
         }
     }
     out
 }
 
-/// Cleans every voice the sequence asks for that isn't yet.
+/// Makes every chained sound the sequence asks for that isn't made yet.
 pub fn prepare(seq: SeqRef<'_>) -> Result<(), MediaError> {
-    for (f, s, v) in voices_to_clean(seq) {
-        clean_track(&f, s, v, &cleaned_path_of(&f, s, v))?;
+    for job in sounds_to_make(seq) {
+        job.make()?;
     }
     Ok(())
 }
@@ -325,8 +530,8 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
     let mut parts = Vec::new();
     // which parts are turned down under the others
     let mut ducked: Vec<bool> = Vec::new();
-    for (c, video) in sounding(seq) {
-        for (f, track) in sound_files(seq, c, video) {
+    for (t, c) in sounding(seq) {
+        for (f, track) in sound_files(seq, t, c) {
             inputs.push(f);
             let i = inputs.len();
             let pick = track.map_or(String::new(), |n| format!(":{n}"));
@@ -340,6 +545,15 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
             if c.fade_out_ms > 0 {
                 let d = (c.fade_out_ms as f64 / 1000.0).min(len);
                 shape.push_str(&format!(",afade=t=out:st={:.3}:d={d:.3}", len - d));
+            }
+            // its track's fader and pan
+            let g = t.gain();
+            if (g - 1.0).abs() > 1e-6 {
+                shape.push_str(&format!(",volume={g:.6}"));
+            }
+            if t.pan != 0.0 {
+                let (l, r) = t.balance();
+                shape.push_str(&format!(",aformat=channel_layouts=stereo,pan=stereo|c0={l:.4}*c0|c1={r:.4}*c1"));
             }
             parts.push(format!(
                 "[{i}:a{pick}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,{tempo},{shape},adelay={}|{}[s{}]",
@@ -361,6 +575,7 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
     };
     let (voices, nv) = labels(&|d| !d);
     let (music, nm) = labels(&|d| d);
+    let d = seq.ducking;
     let f = if nv == 0 || nm == 0 {
         let (all, n) = labels(&|_| true);
         format!("{};{all}amix=inputs={n}:normalize=0:dropout_transition=0[aout]", parts.join(";"))
@@ -368,17 +583,35 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
         // the music pressed down by the voices (their sound as the key, padded so the music
         // carries on after them)
         format!(
-            "{};{voices}amix=inputs={nv}:normalize=0:dropout_transition=0,asplit=2[vmix][vkey];[vkey]apad[vk];{music}amix=inputs={nm}:normalize=0:dropout_transition=0[music];[music][vk]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[ducked];[vmix][ducked]amix=inputs=2:normalize=0:dropout_transition=0[aout]",
-            parts.join(";")
+            "{};{voices}amix=inputs={nv}:normalize=0:dropout_transition=0,asplit=2[vmix][vkey];[vkey]apad[vk];{music}amix=inputs={nm}:normalize=0:dropout_transition=0[music];[music][vk]sidechaincompress=threshold={:.6}:ratio={}:attack={:.2}:release={:.1}:mix={:.5}[ducked];[vmix][ducked]amix=inputs=2:normalize=0:dropout_transition=0[aout]",
+            parts.join(";"),
+            d.threshold().max(0.001),
+            d.ratio(),
+            d.attack(),
+            d.release(),
+            d.mix()
         )
     };
+    // the master fader; then timestamps counted by samples from 0 (a sped part's leave the
+    // ducked branch's off, and a trim or a seek after the mix goes by them)
+    let master = if seq.master_db != 0.0 { format!("volume={:.3}dB,", seq.master_db) } else { String::new() };
+    let f = format!("{}[premaster];[premaster]{master}asetpts=N/SR/TB[aout]", f.strip_suffix("[aout]").unwrap_or(&f));
     (inputs, Some(f))
 }
 
 /// FFmpeg reading the sequence's sound, its mix at `[aout]`; `None` if it has none.
 fn mixing(seq: SeqRef<'_>) -> Result<Option<Command>, MediaError> {
+    mixing_with(seq, None)
+}
+
+/// As [`mixing`], brought to a loudness by `n`.
+fn mixing_with(seq: SeqRef<'_>, n: Option<Normalize>) -> Result<Option<Command>, MediaError> {
     let (inputs, mix) = mix_of(seq);
     let Some(mix) = mix else { return Ok(None) };
+    let mix = match n {
+        Some(n) => normalized(&mix, n),
+        None => mix,
+    };
     let mut cmd = media::command(media::ffmpeg()?);
     cmd.args(["-v", "error", "-y"]);
     for i in &inputs {
@@ -418,6 +651,88 @@ pub fn stream(seq: SeqRef<'_>, from_ms: u64, rate: u32) -> Result<Option<Child>,
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
     Ok(Some(cmd.spawn()?))
+}
+
+/// A mix (ending in `[aout]`) turned up or down by `n`, a limiter holding its peaks under the
+/// ceiling when it needs one.
+pub fn normalized(mix: &str, n: Normalize) -> String {
+    let body = mix.strip_suffix("[aout]").unwrap_or(mix);
+    let limit = if n.limit {
+        format!(",alimiter=limit={:.5}:level=0:attack=5:release=50:latency=1", 10f32.powf(CEILING_DB / 20.0))
+    } else {
+        String::new()
+    };
+    format!("{body}[loud];[loud]volume={:.3}dB{limit}[aout]", n.gain_db)
+}
+
+/// The sequence's loudness over `from_ms..to_ms` as it's mixed (FFmpeg mixing, the meter here);
+/// `None` when nothing in it makes a sound. Sounds whose chain isn't made yet are measured as
+/// they play until then.
+pub fn loudness(seq: SeqRef<'_>, range: (u64, u64)) -> Result<Option<Loudness>, MediaError> {
+    loudness_with(seq, range, None)
+}
+
+/// How the sequence's sound over `range` is brought to `target` LUFS: what it measured, and the
+/// gain (`None`: it's silent). When a limiter has to hold the peaks, the limited result is
+/// measured too and the gain raised by what the limiter took (once), so it lands near the
+/// target.
+pub fn normalize_plan(
+    seq: SeqRef<'_>,
+    range: (u64, u64),
+    target: f32,
+) -> Result<Option<(Loudness, Normalize)>, MediaError> {
+    let Some(l) = loudness(seq, range)? else { return Ok(None) };
+    let Some(mut n) = l.normalize_to(target) else { return Ok(None) };
+    if n.limit
+        && let Some(after) = loudness_with(seq, range, Some(n))?.and_then(|a| a.integrated)
+        && (target - after).abs() > 1.0
+    {
+        n.gain_db = (n.gain_db + target - after).clamp(-40.0, 40.0);
+    }
+    Ok(Some((l, n)))
+}
+
+fn loudness_with(
+    seq: SeqRef<'_>,
+    (from_ms, to_ms): (u64, u64),
+    n: Option<Normalize>,
+) -> Result<Option<Loudness>, MediaError> {
+    let Some(mut cmd) = mixing_with(seq, n)? else { return Ok(None) };
+    let to_ms = to_ms.min(seq.duration_ms()).max(from_ms);
+    cmd.args([
+        "-ss",
+        &format!("{:.3}", from_ms as f64 / 1000.0),
+        "-t",
+        &format!("{:.3}", (to_ms - from_ms) as f64 / 1000.0),
+        "-f",
+        "f32le",
+        "-ac",
+        "2",
+        "-ar",
+        &RATE.to_string(),
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let mut out = child.stdout.take().ok_or_else(|| MediaError::Failed("no sound".into()))?;
+    let mut meter = Meter::new(RATE);
+    let mut buf = vec![0u8; 1 << 16];
+    let mut left: Vec<u8> = Vec::new();
+    loop {
+        let n = out.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        left.extend_from_slice(&buf[..n]);
+        let whole = left.len() / 8 * 8;
+        let samples: Vec<f32> = left[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        meter.push(&samples);
+        left.drain(..whole);
+    }
+    child.wait()?;
+    Ok(Some(meter.loudness()))
 }
 
 #[cfg(test)]

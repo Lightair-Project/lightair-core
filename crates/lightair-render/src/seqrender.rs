@@ -953,6 +953,16 @@ impl SequenceRenderer {
                 end as f64 / 1000.0
             )
         });
+        // brought to a loudness: the same stretch measured first
+        let mix = match (mix, settings.loudness.lufs()) {
+            (Some(m), Some(target)) if settings.audio.is_some() && settings.container.has_audio() => {
+                match crate::sound::normalize_plan(self.seq(), (start, end), target)? {
+                    Some((_, n)) => Some(crate::sound::normalized(&m, n)),
+                    None => Some(m),
+                }
+            }
+            (m, _) => m,
+        };
         let result = (|| {
             let mut enc = Encoder::start_export(out, self.seq.size, fps, settings, &inputs, mix.as_deref())?;
             let mut failed = None;

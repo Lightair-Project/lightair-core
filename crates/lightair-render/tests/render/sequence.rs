@@ -266,9 +266,9 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
 
     // a cleaned voice is made once, as long as the original, and then mixed instead
     seq.clip_mut(sound_clip).unwrap().voice = Some(VoiceClean::default());
-    assert_eq!(sound::voices_to_clean(seq.view()).len(), 1);
+    assert_eq!(sound::sounds_to_make(seq.view()).len(), 1);
     sound::prepare(seq.view()).unwrap();
-    assert!(sound::voices_to_clean(seq.view()).is_empty());
+    assert!(sound::sounds_to_make(seq.view()).is_empty());
     let (inputs, _) = sound::mix_of(seq.view());
     // (the cache is set once a run: whichever test set it first)
     assert!(inputs[0].starts_with(sound::cache()), "{inputs:?}");
