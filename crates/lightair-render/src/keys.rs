@@ -405,6 +405,87 @@ impl Clip {
     }
 }
 
+/// The slowest and fastest a clip plays (pictures and sound alike).
+pub const SPEED_MIN: f32 = 0.1;
+pub const SPEED_MAX: f32 = 16.0;
+
+impl Clip {
+    /// Whether its speed changes along it (keys on `speed`, timeline ms from its start, eased
+    /// as any key): a speed ramp. Its length then follows from the curve.
+    pub fn speed_ramped(&self) -> bool {
+        !self.keys_of("speed").is_empty()
+    }
+
+    /// Its speed `rel` ms into it.
+    pub fn speed_at_rel(&self, rel: f64) -> f64 {
+        let keys = self.keys_of("speed");
+        let clamp = |v: f32| v.clamp(SPEED_MIN, SPEED_MAX) as f64;
+        match (keys.first(), keys.last()) {
+            (None, _) | (_, None) => clamp(self.speed),
+            (Some(f), _) if rel <= f.at_ms as f64 => clamp(f.v),
+            (_, Some(l)) if rel >= l.at_ms as f64 => clamp(l.v),
+            _ => {
+                let i = keys.partition_point(|k| (k.at_ms as f64) <= rel);
+                let (a, b) = (&keys[i - 1], &keys[i]);
+                let k = a.ease.apply(((rel - a.at_ms as f64) / (b.at_ms - a.at_ms).max(1) as f64) as f32);
+                clamp(a.v + (b.v - a.v) * k)
+            }
+        }
+    }
+
+    /// How far its medium has played (ms) `rel` ms into it.
+    pub fn advance(&self, rel: f64) -> f64 {
+        let rel = rel.max(0.0);
+        if !self.speed_ramped() {
+            return rel * self.speed.max(0.05) as f64;
+        }
+        let keys = self.keys_of("speed");
+        // constant before the first key and after the last; between keys, Simpson's rule
+        let mut edges: Vec<f64> = vec![0.0];
+        edges.extend(keys.iter().map(|k| k.at_ms as f64).filter(|t| *t > 0.0 && *t < rel));
+        edges.push(rel);
+        edges
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                const N: usize = 16;
+                let h = (b - a) / N as f64;
+                (0..=N)
+                    .map(|i| {
+                        let wgt = if i == 0 || i == N {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        wgt * self.speed_at_rel(a + h * i as f64)
+                    })
+                    .sum::<f64>()
+                    * h
+                    / 3.0
+            })
+            .sum()
+    }
+
+    /// How far into it (ms) its medium has played `src` ms (the inverse of [`Clip::advance`]).
+    pub fn rel_of(&self, src: f64) -> f64 {
+        if !self.speed_ramped() {
+            return src / self.speed.max(0.05) as f64;
+        }
+        let (mut lo, mut hi) = (0.0f64, src.max(0.0) / SPEED_MIN as f64 + 1.0);
+        for _ in 0..48 {
+            let mid = (lo + hi) / 2.0;
+            if self.advance(mid) < src {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.0
+    }
+}
+
 /// A transform's field by its place in [`TRANSFORM`].
 pub fn transform_field(t: &Transform, i: usize) -> f32 {
     match i {

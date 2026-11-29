@@ -410,18 +410,64 @@ pub struct SoundJob {
     pub file: PathBuf,
     pub track: Option<u32>,
     pub chain: Chain,
+    /// A ramped clip's piece of the source (through its chain, made first), stretched along its
+    /// speed curve with its pitch kept, for the FFmpeg graph (which can't vary its tempo). The
+    /// Rust mix stretches as it plays and needs none.
+    pub ramp: Option<Clip>,
 }
 
 impl SoundJob {
     /// Where its result goes.
     pub fn out(&self) -> PathBuf {
-        processed_path(&self.file, self.track, &self.chain)
+        match &self.ramp {
+            Some(c) => ramp_path(&self.file, self.track, &self.chain, c),
+            None => processed_path(&self.file, self.track, &self.chain),
+        }
     }
 
     /// Makes it.
     pub fn make(&self) -> Result<(), MediaError> {
-        process_track(&self.file, self.track, &self.chain, &self.out())
+        let Some(c) = &self.ramp else { return process_track(&self.file, self.track, &self.chain, &self.out()) };
+        // from the chain's result when there is one
+        let (file, track) = if self.chain.is_empty() {
+            (self.file.clone(), self.track)
+        } else {
+            let made = processed_path(&self.file, self.track, &self.chain);
+            if !made.is_file() {
+                process_track(&self.file, self.track, &self.chain, &made)?;
+            }
+            (made, None)
+        };
+        let source = decode_track(&file, track, RATE, 2)?;
+        let out = self.out();
+        let part = out.with_extension("part");
+        write_wav(&part, &crate::mix::stretch_clip(&source, c, RATE), RATE)?;
+        std::fs::rename(&part, out)?;
+        Ok(())
     }
+}
+
+/// Where a ramped clip's sound from one of a file's audio tracks (through `chain`) is kept:
+/// named by the file, the chain and the clip's piece and speed curve.
+pub fn ramp_path(file: &Path, track: Option<u32>, chain: &Chain, c: &Clip) -> PathBuf {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    processed_path(file, track, chain).hash(&mut h);
+    (c.in_ms, c.out_ms, c.speed.to_bits()).hash(&mut h);
+    serde_json::to_string(c.keys_of("speed")).unwrap_or_default().hash(&mut h);
+    cache().join(format!("ramp-{:016x}.wav", h.finish()))
+}
+
+/// FFmpeg's `atempo` stages for `speed` (each takes 0.5..100): halves until what's left is in
+/// range.
+fn tempo_chain(speed: f64) -> String {
+    let mut s = speed.clamp(crate::keys::SPEED_MIN as f64, crate::keys::SPEED_MAX as f64);
+    let mut out = Vec::new();
+    while s < 0.5 {
+        out.push("atempo=0.5".to_string());
+        s /= 0.5;
+    }
+    out.push(format!("atempo={s:.6}"));
+    out.join(",")
 }
 
 /// Where a sound comes from: a file, and which of its audio tracks (`None`: its first).
@@ -447,18 +493,27 @@ pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
 }
 
 /// What a clip's sound is played from: its sources, each run through its chain in place of it
-/// once that's been made (as it is until then).
-pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip) -> Vec<Source> {
+/// once that's been made (as it is until then). With `ramps`, a ramped clip's stretched sound
+/// in place of each once made (true beside it: it's the clip's whole sound, from its start).
+pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip, ramps: bool) -> Vec<(Source, bool)> {
     let files = sources(seq, c, t.kind == TrackKind::Video);
     let chain = Chain::of(t, c);
-    if chain.is_empty() {
-        return files;
-    }
     files
         .into_iter()
         .map(|(f, s)| {
-            let made = processed_path(&f, s, &chain);
-            if made.is_file() { (made, None) } else { (f, s) }
+            if ramps && c.speed_ramped() {
+                let made = ramp_path(&f, s, &chain, c);
+                if made.is_file() {
+                    return ((made, None), true);
+                }
+            }
+            if !chain.is_empty() {
+                let made = processed_path(&f, s, &chain);
+                if made.is_file() {
+                    return ((made, None), false);
+                }
+            }
+            ((f, s), false)
         })
         .collect()
 }
@@ -486,7 +541,17 @@ pub fn sounds_to_make(seq: SeqRef<'_>) -> Vec<SoundJob> {
             continue;
         }
         for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
-            let job = SoundJob { file, track, chain: chain.clone() };
+            let job = SoundJob { file, track, chain: chain.clone(), ramp: None };
+            if !job.out().is_file() && !out.contains(&job) {
+                out.push(job);
+            }
+        }
+    }
+    // ramped clips' stretched sound, after the chains they're made from
+    for (t, c) in sounding(seq).filter(|(_, c)| c.speed_ramped()) {
+        let chain = Chain::of(t, c);
+        for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
+            let job = SoundJob { file, track, chain: chain.clone(), ramp: Some(c.clone()) };
             if !job.out().is_file() && !out.contains(&job) {
                 out.push(job);
             }
@@ -531,13 +596,21 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
     // which parts are turned down under the others
     let mut ducked: Vec<bool> = Vec::new();
     for (t, c) in sounding(seq) {
-        for (f, track) in sound_files(seq, t, c) {
+        for ((f, track), ramped) in sound_files(seq, t, c, true) {
             inputs.push(f);
             let i = inputs.len();
             let pick = track.map_or(String::new(), |n| format!(":{n}"));
-            let s = c.speed.clamp(0.25, 16.0);
-            let tempo = if s < 0.5 { format!("atempo={},atempo=0.5", s / 0.5) } else { format!("atempo={s}") };
             let len = c.len_ms() as f64 / 1000.0;
+            // a ramp made: the clip's sound from its start, as it plays; not made yet: at its
+            // average speed, so it fits
+            let (from, to, tempo) = if ramped {
+                (0.0, len, "anull".to_string())
+            } else if c.speed_ramped() {
+                let avg = (c.out_ms - c.in_ms) as f64 / c.len_ms().max(1) as f64;
+                (c.in_ms as f64 / 1000.0, c.out_ms as f64 / 1000.0, tempo_chain(avg))
+            } else {
+                (c.in_ms as f64 / 1000.0, c.out_ms as f64 / 1000.0, tempo_chain(c.speed as f64))
+            };
             let mut shape = format!("volume='{}':eval=frame", volume_expr(c));
             if c.fade_in_ms > 0 {
                 shape.push_str(&format!(",afade=t=in:st=0:d={:.3}", c.fade_in_ms as f64 / 1000.0));
@@ -556,9 +629,7 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
                 shape.push_str(&format!(",aformat=channel_layouts=stereo,pan=stereo|c0={l:.4}*c0|c1={r:.4}*c1"));
             }
             parts.push(format!(
-                "[{i}:a{pick}]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,{tempo},{shape},adelay={}|{}[s{}]",
-                c.in_ms as f64 / 1000.0,
-                c.out_ms as f64 / 1000.0,
+                "[{i}:a{pick}]atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,{tempo},{shape},adelay={}|{}[s{}]",
                 c.start_ms,
                 c.start_ms,
                 parts.len()

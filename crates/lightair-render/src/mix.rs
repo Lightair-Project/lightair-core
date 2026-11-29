@@ -124,7 +124,7 @@ impl Mix {
         let mut read: HashMap<sound::Source, Arc<Source>> = HashMap::new();
         let mut parts = Vec::new();
         for (t, c) in sound::sounding(seq) {
-            for source in sound::sound_files(seq, t, c) {
+            for (source, _) in sound::sound_files(seq, t, c, false) {
                 let s = match read.get(&source) {
                     Some(s) => s.clone(),
                     None => {
@@ -318,7 +318,6 @@ impl Mix {
         let rate = self.rate as f64;
         let c = &p.clip;
         let (start, end) = (c.start_ms, c.end_ms());
-        let speed = c.speed.clamp(0.25, 16.0) as f64;
         let frames = out.len() / CHANNELS;
         let first = from_ms as f64 / 1000.0 * rate;
         // the clip's stretch of this render (frames into the clip), and the source it reads
@@ -330,8 +329,11 @@ impl Mix {
         }
         let source_at = c.in_ms as f64 / 1000.0 * rate;
         let grain = (GRAIN_MS / 1000.0 * rate).max(4.0);
-        let lo = (source_at + (u0 - grain).max(0.0) * speed - grain).max(0.0).floor() as u64;
-        let hi = (source_at + (u1 + grain) * speed + grain).ceil() as u64 + 2;
+        let plain = c.speed == 1.0 && !c.speed_ramped();
+        // where each grain starts in the source (frames from the clip's in point)
+        let (g0, starts) = grain_starts(c, u0, u1, rate);
+        let lo = (source_at + advance_frames(c, (u0 - grain).max(0.0), rate) - grain).max(0.0).floor() as u64;
+        let hi = (source_at + advance_frames(c, u1 + grain, rate) + grain).ceil() as u64 + 2;
         let view = p.source.view(lo, hi);
         let base = lo as f64;
         for i in 0..frames {
@@ -346,10 +348,10 @@ impl Mix {
             }
             // time into the clip (frames), and where that is in its source (in the view)
             let u = at - clip_from;
-            let (l, r) = if speed == 1.0 {
+            let (l, r) = if plain {
                 frame(&view, source_at + u - base)
             } else {
-                stretched(&view, source_at - base, u, speed, rate)
+                stretched(&view, source_at - base, u, g0, &starts, rate)
             };
             out[i * 2] += l * gain * p.pan.0;
             out[i * 2 + 1] += r * gain * p.pan.1;
@@ -415,11 +417,26 @@ fn frame(s: &[f32], at: f64) -> (f32, f32) {
 /// Grains of the stretch: 40 ms, half overlapping.
 const GRAIN_MS: f64 = 40.0;
 
-/// A sped-up or slowed-down source with its pitch kept, at output position `u` (frames into the
-/// clip): overlapping grains, each read at the source's own rate from where the speed puts it,
-/// faded in and out (Hann windows summing to one). Any position computes on its own, so any
-/// stretch of time renders the same alone or in a run.
-fn stretched(s: &[f32], source_at: f64, u: f64, speed: f64, rate: f64) -> (f32, f32) {
+/// How far a clip's source has played (frames) `u` frames into it: its speed, or its ramp.
+fn advance_frames(c: &Clip, u: f64, rate: f64) -> f64 {
+    c.advance(u / rate * 1000.0) / 1000.0 * rate
+}
+
+/// Where the grains covering `u0..u1` (frames into the clip) start in its source (frames from its
+/// in point): the first grain's number, and each one's start.
+fn grain_starts(c: &Clip, u0: f64, u1: f64, rate: f64) -> (i64, Vec<f64>) {
+    let hop = (GRAIN_MS / 1000.0 * rate).max(4.0) / 2.0;
+    let g0 = ((u0 / hop).floor() as i64 - 1).max(0);
+    let g1 = (u1 / hop).ceil() as i64 + 1;
+    (g0, (g0..=g1).map(|g| advance_frames(c, g as f64 * hop, rate)).collect())
+}
+
+/// A sped-up, slowed-down or ramped source with its pitch kept, at output position `u` (frames
+/// into the clip): overlapping grains, each read at the source's own rate from where the speed
+/// has got to when it starts (`starts`, from grain `g0`), faded in and out (Hann windows summing
+/// to one). Any position computes on its own, so any stretch of time renders the same alone or
+/// in a run.
+fn stretched(s: &[f32], source_at: f64, u: f64, g0: i64, starts: &[f64], rate: f64) -> (f32, f32) {
     let n = (GRAIN_MS / 1000.0 * rate).max(4.0);
     let hop = n / 2.0;
     let k = (u / hop).floor();
@@ -433,10 +450,27 @@ fn stretched(s: &[f32], source_at: f64, u: f64, speed: f64, rate: f64) -> (f32, 
         if !(0.0..n).contains(&into) {
             continue;
         }
+        let Some(start) = starts.get((g as i64 - g0).max(0) as usize) else { continue };
         let w = 0.5 - 0.5 * (std::f64::consts::TAU * into / n).cos();
-        let (l, r) = frame(s, source_at + g * hop * speed + into);
+        let (l, r) = frame(s, source_at + start + into);
         out.0 += l * w as f32;
         out.1 += r * w as f32;
+    }
+    out
+}
+
+/// A whole clip's sound stretched along its speed (or ramp), pitch kept: `source` is its source
+/// decoded from the start (interleaved stereo at `rate`). As long as the clip.
+pub(crate) fn stretch_clip(source: &[f32], c: &Clip, rate: u32) -> Vec<f32> {
+    let rate = rate as f64;
+    let len = (c.len_ms() as f64 / 1000.0 * rate).round() as usize;
+    let source_at = c.in_ms as f64 / 1000.0 * rate;
+    let (g0, starts) = grain_starts(c, 0.0, len as f64, rate);
+    let mut out = Vec::with_capacity(len * CHANNELS);
+    for i in 0..len {
+        let (l, r) = stretched(source, source_at, i as f64, g0, &starts, rate);
+        out.push(l);
+        out.push(r);
     }
     out
 }

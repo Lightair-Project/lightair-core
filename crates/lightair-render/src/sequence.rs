@@ -1044,7 +1044,7 @@ impl Clip {
 
     /// Its length on the timeline.
     pub fn len_ms(&self) -> u64 {
-        ((self.out_ms.saturating_sub(self.in_ms)) as f64 / self.speed.max(0.05) as f64).round() as u64
+        self.rel_of(self.out_ms.saturating_sub(self.in_ms) as f64).round() as u64
     }
 
     pub fn end_ms(&self) -> u64 {
@@ -1053,10 +1053,8 @@ impl Clip {
 
     /// The medium's time at timeline time `t` (`None` outside the clip).
     pub fn source_at(&self, t: u64) -> Option<u64> {
-        (t >= self.start_ms && t < self.end_ms()).then(|| {
-            (self.in_ms + ((t - self.start_ms) as f64 * self.speed.max(0.05) as f64) as u64)
-                .min(self.out_ms.saturating_sub(1))
-        })
+        (t >= self.start_ms && t < self.end_ms())
+            .then(|| (self.in_ms + self.advance((t - self.start_ms) as f64) as u64).min(self.out_ms.saturating_sub(1)))
     }
 }
 
@@ -1571,8 +1569,7 @@ impl Sequence {
             if b <= a {
                 continue;
             }
-            let speed = piece.speed.max(0.05) as f64;
-            let at = |s: u64| piece.start_ms + ((s - piece.in_ms) as f64 / speed).round() as u64;
+            let at = |s: u64| piece.start_ms + piece.rel_of((s - piece.in_ms) as f64).round() as u64;
             let (ta, tb) = (at(a), at(b).min(piece.end_ms()));
             // split out the middle and drop it
             let middle = if ta > piece.start_ms { self.split(clip, ta) } else { Some(clip) };
@@ -1682,10 +1679,16 @@ impl Sequence {
             cl.in_ms = 0;
             cl.out_ms = ((end - at) as f64 * speed).round() as u64;
         } else {
-            // the earliest the edge can go: the medium's start, the clip before
-            let earliest = cl.start_ms.saturating_sub((cl.in_ms as f64 / speed) as u64).max(prev_end);
+            // the earliest the edge can go: the medium's start, the clip before (left of its
+            // start a ramped clip plays at its first speed)
+            let first = cl.speed_at_rel(0.0);
+            let earliest = cl.start_ms.saturating_sub((cl.in_ms as f64 / first) as u64).max(prev_end);
             let at = at.clamp(earliest, end.saturating_sub(100));
-            let in_ms = cl.in_ms as i64 + ((at as i64 - cl.start_ms as i64) as f64 * speed) as i64;
+            let in_ms = if at >= cl.start_ms {
+                cl.in_ms as i64 + cl.advance((at - cl.start_ms) as f64) as i64
+            } else {
+                cl.in_ms as i64 - ((cl.start_ms - at) as f64 * first) as i64
+            };
             cl.in_ms = in_ms.max(0) as u64;
             cl.start_ms = at;
         }
@@ -2064,9 +2067,8 @@ impl SeqMut<'_> {
         let (limit, image) =
             self.media(media).map_or((u64::MAX, false), |m| (m.duration_ms, m.kind == MediaKind::Image));
         let cl = &mut self.tracks[t].clips[c];
-        let speed = cl.speed.max(0.05) as f64;
         let at = at.clamp(cl.start_ms + 100, next_start);
-        let out = cl.in_ms + ((at - cl.start_ms) as f64 * speed) as u64;
+        let out = cl.in_ms + cl.advance((at - cl.start_ms) as f64) as u64;
         cl.out_ms = if image { out } else { out.min(limit) };
     }
 
@@ -2107,13 +2109,12 @@ impl SeqMut<'_> {
                 .cloned()
                 .collect();
             for c in &clips {
-                let speed = c.speed.max(0.05) as f64;
                 for z in &own {
                     let (s0, s1) = (z.start_ms.max(c.in_ms), z.end_ms.min(c.out_ms));
                     if s1 <= s0 {
                         continue;
                     }
-                    let at = |s: u64| c.start_ms + ((s - c.in_ms) as f64 / speed) as u64;
+                    let at = |s: u64| c.start_ms + c.rel_of((s - c.in_ms) as f64) as u64;
                     let (a, b) = (at(s0), at(s1));
                     if self.zooms.iter().any(|o| a < o.end_ms && o.start_ms < b) {
                         continue;

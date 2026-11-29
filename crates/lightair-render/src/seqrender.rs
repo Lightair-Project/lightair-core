@@ -75,8 +75,8 @@ struct TakePointer {
     from: u64,
     to: u64,
     start: u64,
-    in_ms: u64,
-    speed: f32,
+    /// The take's clip (where in the take it is, at its speed).
+    clip: Clip,
     track: crate::pointer::Track,
     screen: (f32, f32, f32, f32),
 }
@@ -84,7 +84,7 @@ struct TakePointer {
 impl TakePointer {
     /// The pointer at timeline time `t`, as fractions of the frame.
     fn at(&self, t: u64) -> Option<(f32, f32)> {
-        let s = self.in_ms + ((t.saturating_sub(self.start)) as f64 * self.speed as f64) as u64;
+        let s = self.clip.in_ms + self.clip.advance(t.saturating_sub(self.start) as f64) as u64;
         let p = self.track.at(s, 1.0)?;
         Some((self.screen.0 + p.x * self.screen.2, self.screen.1 + p.y * self.screen.3))
     }
@@ -636,8 +636,7 @@ impl SequenceRenderer {
                     from: c.start_ms,
                     to: c.end_ms(),
                     start: c.start_ms,
-                    in_ms: c.in_ms,
-                    speed: c.speed.max(0.05),
+                    clip: c.clone(),
                     track,
                     screen: ((bx + sb.0 * kx) / fw, (by + sb.1 * ky) / fh, sb.2 * kx / fw, sb.3 * ky / fh),
                 });
