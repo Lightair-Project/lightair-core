@@ -263,7 +263,7 @@ fn status_of(e: ApiError) -> Status {
         ErrorKind::Unknown => UNKNOWN_REQUEST,
         ErrorKind::Invalid => INVALID_FIELD,
         ErrorKind::NotFound => NOT_FOUND,
-        ErrorKind::State => ACTION_FAILED,
+        ErrorKind::State | ErrorKind::Confirm => ACTION_FAILED,
         ErrorKind::Failed => ACTION_FAILED,
     };
     (code, e.message)
@@ -353,7 +353,10 @@ impl Session {
 
     /// The destination an output request names (`outputName`: its name or id).
     fn destination(&self, d: &Value) -> Result<Value, Status> {
-        let key = d.get("outputName").and_then(Value::as_str).ok_or((MISSING_FIELD, "Your request is missing the `outputName` field.".into()))?;
+        let key = d
+            .get("outputName")
+            .and_then(Value::as_str)
+            .ok_or((MISSING_FIELD, "Your request is missing the `outputName` field.".into()))?;
         destinations(&self.state()?)
             .into_iter()
             .find(|x| x["name"] == key || x["id"] == key)

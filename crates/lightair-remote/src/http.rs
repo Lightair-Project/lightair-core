@@ -92,6 +92,7 @@ pub(crate) fn respond(
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -111,6 +112,31 @@ pub(crate) fn respond(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
+    stream.flush()
+}
+
+/// Starts a stream of server-sent events (the connection closes when it ends).
+pub(crate) fn start_events(stream: &mut impl Write, extra: &[(&str, &str)]) -> io::Result<()> {
+    let mut head = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+    );
+    for (n, v) in extra {
+        head.push_str(&format!("{n}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
+}
+
+/// One server-sent event carrying a JSON message.
+pub(crate) fn event(stream: &mut impl Write, message: &str) -> io::Result<()> {
+    stream.write_all(format!("event: message\ndata: {message}\n\n").as_bytes())?;
+    stream.flush()
+}
+
+/// A comment line, so a quiet stream isn't taken for a dead one.
+pub(crate) fn keep_alive(stream: &mut impl Write) -> io::Result<()> {
+    stream.write_all(b": ping\n\n")?;
     stream.flush()
 }
 

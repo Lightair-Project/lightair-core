@@ -64,6 +64,29 @@ pub struct Call {
     /// The paired device that asked, on the phones' TLS port (`None` elsewhere): transfers and
     /// checkouts are tied to it.
     pub device: Option<String>,
+    /// For an on-air action the app wants the person to confirm: whether the caller can ask them
+    /// itself (MCP's elicitation) or has already.
+    pub confirm: Confirm,
+}
+
+impl Call {
+    /// A call from `client` that can't ask the person anything itself.
+    pub fn new(client: &'static str, method: impl Into<String>, params: Value) -> Self {
+        Call { method: method.into(), params, client, device: None, confirm: Confirm::Cannot }
+    }
+}
+
+/// How an action the person should confirm first (going live, ending the stream, …) is confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Confirm {
+    /// The caller has no way to ask the person: the app asks in its own window, or refuses.
+    #[default]
+    Cannot,
+    /// The caller can ask the person itself: the app answers [`ErrorKind::Confirm`] with the
+    /// question instead of doing it, and the caller calls again with [`Confirm::Given`].
+    Can,
+    /// The person said yes, through the caller.
+    Given,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +101,9 @@ pub enum ErrorKind {
     State,
     /// It was tried and didn't work.
     Failed,
+    /// The person must confirm it first; the message is the question to ask them (answered only
+    /// to a call made with [`Confirm::Can`]).
+    Confirm,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +127,10 @@ impl ApiError {
     }
     pub fn failed(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Failed, message)
+    }
+    /// The person must say yes first: `question` is what to ask them.
+    pub fn confirm(question: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Confirm, question)
     }
 }
 
@@ -153,16 +183,39 @@ pub(crate) struct Shared {
     clients: Mutex<Vec<Client>>,
     next: AtomicU64,
     transfers: Arc<Transfers>,
+    /// MCP clients' sessions (`Mcp-Session-Id`).
+    mcp: mcp::Sessions,
 }
 
 impl Shared {
+    fn new(config: Config, handler: Handler) -> Self {
+        Shared {
+            config,
+            handler,
+            stop: AtomicBool::new(false),
+            clients: Mutex::new(vec![]),
+            next: AtomicU64::new(1),
+            transfers: Arc::new(Transfers::default()),
+            mcp: mcp::Sessions::default(),
+        }
+    }
+
     pub(crate) fn call(&self, client: &'static str, method: &str, params: Value) -> Reply {
-        (self.handler)(Call { method: method.to_string(), params, client, device: None })
+        (self.handler)(Call::new(client, method, params))
+    }
+
+    /// A call whose on-air actions are confirmed as `confirm` says.
+    pub(crate) fn call_confirm(&self, client: &'static str, method: &str, params: Value, confirm: Confirm) -> Reply {
+        (self.handler)(Call { confirm, ..Call::new(client, method, params) })
+    }
+
+    pub(crate) fn mcp_sessions(&self) -> &mcp::Sessions {
+        &self.mcp
     }
 
     /// A call from a paired device.
     pub(crate) fn call_from(&self, client: &'static str, device: &str, method: &str, params: Value) -> Reply {
-        (self.handler)(Call { method: method.to_string(), params, client, device: Some(device.to_owned()) })
+        (self.handler)(Call { device: Some(device.to_owned()), ..Call::new(client, method, params) })
     }
 
     pub(crate) fn transfers(&self) -> &Arc<Transfers> {
@@ -246,14 +299,7 @@ impl Server {
         let host = if config.lan { "0.0.0.0" } else { "127.0.0.1" };
         let listener = TcpListener::bind((host, config.port))?;
         let addr = listener.local_addr()?;
-        let shared = Arc::new(Shared {
-            config,
-            handler,
-            stop: AtomicBool::new(false),
-            clients: Mutex::new(vec![]),
-            next: AtomicU64::new(1),
-            transfers: Arc::new(Transfers::default()),
-        });
+        let shared = Arc::new(Shared::new(config, handler));
         let s = shared.clone();
         std::thread::Builder::new().name("lightair-remote".into()).spawn(move || {
             for stream in listener.incoming() {
@@ -338,7 +384,7 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
         match (req.method.as_str(), path) {
             ("GET", "/") if upgrade => return obs::run(stream, &req, shared, peer),
             ("GET", "/rpc") if upgrade => return rpc::run(stream, &req, shared, peer),
-            ("POST", "/mcp") => {
+            (_, "/mcp") => {
                 if !mcp::authorized(&req, shared) {
                     let body = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Lightair's remote API password is missing or wrong (Settings > Remote API)"}}"#;
                     return http::respond(
@@ -349,16 +395,11 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                         &[("WWW-Authenticate", "Bearer")],
                     );
                 }
-                match mcp::handle(&req.body, shared) {
-                    Some(body) => http::respond(&mut stream, 200, "application/json", body.as_bytes(), &[])?,
-                    None => http::respond(&mut stream, 202, "application/json", b"", &[])?,
-                }
-                if !req.keep_alive() {
+                // POST answers (as JSON, or as a stream when it must ask the person first); GET
+                // is a session's stream of notifications; DELETE ends a session
+                if !mcp::serve(&mut stream, &req, shared, &peer)? || !req.keep_alive() {
                     return Ok(());
                 }
-            }
-            (_, "/mcp") => {
-                return http::respond(&mut stream, 405, "text/plain", b"POST only", &[("Allow", "POST")]);
             }
             ("GET", "/") => {
                 let body = serde_json::json!({

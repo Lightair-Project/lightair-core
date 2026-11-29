@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod clipboard;
 pub mod command;
+pub mod command_list;
 pub mod diff;
 pub mod document;
 pub mod hierarchy;

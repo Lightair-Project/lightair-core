@@ -28,7 +28,7 @@ pub(crate) fn code(kind: ErrorKind) -> i64 {
         ErrorKind::Unknown => NO_METHOD,
         ErrorKind::Invalid => INVALID_PARAMS,
         ErrorKind::NotFound => NOT_FOUND,
-        ErrorKind::State => STATE,
+        ErrorKind::State | ErrorKind::Confirm => STATE,
         ErrorKind::Failed => FAILED,
     }
 }
