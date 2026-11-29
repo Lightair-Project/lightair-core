@@ -12,7 +12,9 @@ use crate::error::{Error, Problem, Result};
 use crate::paths::clean_path;
 
 /// The package API this Lightair implements. A package's `lightair` range must match it.
-pub const PACKAGE_API: &str = "1.0.0";
+/// 1.1: a widget's own files are served beside its page, and a widget may be a skin of a built-in
+/// (`"skin"` in its `manifest.json`); a package that needs either asks for `>=1.1`.
+pub const PACKAGE_API: &str = "1.1.0";
 
 /// [`PACKAGE_API`] as a version.
 pub fn package_api() -> Version {
