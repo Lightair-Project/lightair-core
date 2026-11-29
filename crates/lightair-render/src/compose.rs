@@ -22,10 +22,11 @@ pub const BACKDROPS: &[([u32; 3], f32)] = &[
 ];
 
 /// Floats in the shader's uniform block (`U`).
-const U_LEN: usize = 80;
+const U_LEN: usize = 96;
 
-/// One draw: its uniforms, the texture it samples, and its mask (by [`crate::mask::MaskImage::id`]).
-type Draw = ([f32; U_LEN], Tex, Option<u64>);
+/// One draw: its uniforms, the texture it samples, its mask (by [`crate::mask::MaskImage::id`])
+/// and its curves (by [`crate::grade::CurveTable::id`]).
+type Draw = ([f32; U_LEN], Tex, Option<u64>, Option<u64>);
 
 const SHADER: &str = r#"
 struct U {
@@ -53,6 +54,11 @@ struct U {
     key_b: vec4<f32>,
     // x: the picture comes premultiplied
     spare: vec4<f32>,
+    // the grade's wheels (each channel's amount) and x: graded, y: through curves
+    g_lift: vec4<f32>,
+    g_gamma: vec4<f32>,
+    g_gain: vec4<f32>,
+    g_info: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -60,6 +66,8 @@ struct U {
 // what's been drawn so far (a layer with a blend mode reads it), and the layer's mask
 @group(0) @binding(3) var backdrop: texture_2d<f32>;
 @group(0) @binding(4) var mask: texture_2d<f32>;
+// the grade's curves: 256 steps, each channel's
+@group(0) @binding(5) var curves: texture_2d<f32>;
 
 struct V { @builtin(position) pos: vec4<f32>, @location(0) local: vec2<f32>, @location(1) px: vec2<f32> };
 
@@ -307,6 +315,20 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         rgb += vec3(u.c0.w * 0.08, 0.0, -u.c0.w * 0.08);
         let edge = distance(v.local, vec2(0.5, 0.5)) * 1.414;
         rgb *= 1.0 - u.c1.x * smoothstep(0.3, 1.0, edge);
+        // the grade: lift, gain, gamma, then the curves
+        if (u.g_info.x > 0.5) {
+            let g = clamp(rgb, vec3(0.0), vec3(1.0));
+            let lifted = g * (vec3(1.0) + u.g_gain.xyz) + u.g_lift.xyz * (vec3(1.0) - g);
+            rgb = pow(max(lifted, vec3(0.0)), vec3(1.0) / max(vec3(1.0) + u.g_gamma.xyz, vec3(0.1)));
+        }
+        if (u.g_info.y > 0.5) {
+            let at = (clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5)) / 256.0;
+            rgb = vec3(
+                textureSampleLevel(curves, samp, vec2(at.r, 0.5), 0.0).r,
+                textureSampleLevel(curves, samp, vec2(at.g, 0.5), 0.0).g,
+                textureSampleLevel(curves, samp, vec2(at.b, 0.5), 0.0).b,
+            );
+        }
         rgb = clamp(rgb, vec3(0.0), vec3(1.0));
         let linear = u.out_size.z > 0.5;
         if (linear) {
@@ -468,6 +490,9 @@ pub struct Layer<'a> {
     /// The picture comes premultiplied (a frame drawn by another compositor) and is drawn as a
     /// picture (filter, key, masks).
     pub unpremultiply: bool,
+    /// Its grade (picture layers): the wheels, and its curves baked ([`crate::grade::table`]).
+    pub grade: Option<&'a crate::grade::Grade>,
+    pub curves: Option<&'a crate::grade::CurveTable>,
 }
 
 /// A cut-out of a layer's picture, as Lightair's libobs shape mask makes it: a rounded box in
@@ -508,6 +533,8 @@ pub struct Compositor {
     work: Option<(wgpu::Texture, wgpu::Texture)>,
     /// Layers' masks, by what they were drawn from.
     mask_tex: HashMap<u64, wgpu::Texture>,
+    /// Layers' curve tables, by what they were made from.
+    curve_tex: HashMap<u64, wgpu::Texture>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     target: wgpu::Texture,
@@ -842,6 +869,16 @@ impl Compositor {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
@@ -918,6 +955,7 @@ impl Compositor {
             pipeline_replace,
             work: None,
             mask_tex: HashMap::new(),
+            curve_tex: HashMap::new(),
             layout,
             sampler,
             target,
@@ -1040,7 +1078,7 @@ impl Compositor {
         back[28..32].copy_from_slice(&rgb(colours[2]));
         back[32..36].copy_from_slice(&[a.cos(), a.sin(), oh * 0.035, self.look.shadow]);
         back[36..40].copy_from_slice(&[bx.0, bx.1, bx.2, bx.3]);
-        draws.push((back, Tex::Blank, None));
+        draws.push((back, Tex::Blank, None, None));
         let (vx, vy, vw, vh) = f.view.rect();
         let mut screen = base([bx.0, bx.1, bx.2, bx.3]);
         screen[8..12].copy_from_slice(&[vx, vy, vw, vh]);
@@ -1056,7 +1094,7 @@ impl Compositor {
         for (k, m) in masks.iter().enumerate() {
             screen[44 + k * 4..48 + k * 4].copy_from_slice(&[m.0, m.1, m.2, m.3]);
         }
-        draws.push((screen, Tex::Screen, None));
+        draws.push((screen, Tex::Screen, None, None));
         // screen fractions → result pixels, through the view
         let place = |x: f32, y: f32| (bx.0 + (x - vx) / vw * bx.2, bx.1 + (y - vy) / vh * bx.3);
         let inside = |p: (f32, f32)| p.0 >= bx.0 && p.0 <= bx.0 + bx.2 && p.1 >= bx.1 && p.1 <= bx.1 + bx.3;
@@ -1065,7 +1103,7 @@ impl Compositor {
             let mut u = base([at.0 - hot.0 * px, at.1 - hot.1 * px, px, px]);
             u[12..16].copy_from_slice(&[2.0, 0.0, opacity, angle.to_radians()]);
             u[16..20].copy_from_slice(&[at.0, at.1, 0.0, 0.0]);
-            (u, Tex::Sprite(s), None)
+            (u, Tex::Sprite(s), None, None)
         };
         for &(x, y, k) in &f.clicks {
             let at = place(x, y);
@@ -1244,6 +1282,15 @@ impl Compositor {
         }
         let used: Vec<u64> = layers.iter().filter_map(|l| l.mask.map(|m| m.id)).collect();
         self.mask_tex.retain(|id, _| used.contains(id));
+        // curve tables likewise: 256 steps of RGBA
+        for c in layers.iter().filter_map(|l| l.curves) {
+            if !self.curve_tex.contains_key(&c.id) {
+                let t = Self::texture_of(&self.device, &self.queue, &c.rgba, (256, 1));
+                self.curve_tex.insert(c.id, t);
+            }
+        }
+        let used: Vec<u64> = layers.iter().filter_map(|l| l.curves.map(|c| c.id)).collect();
+        self.curve_tex.retain(|id, _| used.contains(id));
         let draws = layers
             .iter()
             .enumerate()
@@ -1285,6 +1332,15 @@ impl Compositor {
                 }
                 u[64..66].copy_from_slice(&[l.blend.index() as f32, if l.mask.is_some() { 1.0 } else { 0.0 }]);
                 u[76] = if l.unpremultiply { 1.0 } else { 0.0 };
+                if let Some(g) = l.grade.filter(|_| !l.premultiplied) {
+                    u[80..83].copy_from_slice(&g.lift.channels());
+                    u[84..87].copy_from_slice(&g.gamma.channels());
+                    u[88..91].copy_from_slice(&g.gain.channels());
+                    u[92] = 1.0;
+                }
+                if l.curves.is_some() && !l.premultiplied {
+                    u[93] = 1.0;
+                }
                 match l.key {
                     Some(crate::sequence::Keyer::Chroma { color, similarity, smoothness, spill })
                         if !l.premultiplied =>
@@ -1306,7 +1362,7 @@ impl Compositor {
                 } else {
                     Tex::Slot(i)
                 };
-                (u, tex, l.mask.map(|m| m.id))
+                (u, tex, l.mask.map(|m| m.id), l.curves.filter(|_| !l.premultiplied).map(|c| c.id))
             })
             .collect();
         self.draw(draws)
@@ -1465,6 +1521,7 @@ impl Compositor {
         tex: &wgpu::Texture,
         back: &wgpu::Texture,
         mask: &wgpu::Texture,
+        curves: &wgpu::Texture,
     ) -> wgpu::BindGroup {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -1474,10 +1531,11 @@ impl Compositor {
         });
         let bytes: Vec<u8> = u.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.queue.write_buffer(&buffer, 0, &bytes);
-        let (tv, bv, mv) = (
+        let (tv, bv, mv, cv) = (
             tex.create_view(&Default::default()),
             back.create_view(&Default::default()),
             mask.create_view(&Default::default()),
+            curves.create_view(&Default::default()),
         );
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -1488,6 +1546,7 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&bv) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mv) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&cv) },
             ],
         })
     }
@@ -1533,7 +1592,7 @@ impl Compositor {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // a layer with a blend mode reads what's under it: the frame is drawn apart (`work`),
         // copied before each such layer (`back`), then put on the target
-        let blends = draws.iter().any(|(u, t, _)| u[64] > 0.5 || matches!(t, Tex::Backdrop));
+        let blends = draws.iter().any(|(u, t, _, _)| u[64] > 0.5 || matches!(t, Tex::Backdrop));
         if blends && self.work.as_ref().is_none_or(|(w, _)| (w.width(), w.height()) != self.size) {
             let make = || {
                 self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1556,7 +1615,7 @@ impl Compositor {
         // (an adjustment layer's group is made as it's drawn: its picture is what's under it)
         let groups: Vec<Option<(wgpu::BindGroup, bool)>> = draws
             .iter()
-            .map(|(u, t, m)| {
+            .map(|(u, t, m, cv)| {
                 let tex = match t {
                     Tex::Sprite(s) => &self.sprites[s].0,
                     Tex::Screen => self.screen.as_ref().map_or(&self.blank, |(t, _)| t),
@@ -1566,8 +1625,9 @@ impl Compositor {
                     Tex::Backdrop => return None,
                 };
                 let mask = m.and_then(|id| self.mask_tex.get(&id)).unwrap_or(&self.blank);
+                let curves = cv.and_then(|id| self.curve_tex.get(&id)).unwrap_or(&self.blank);
                 let blended = u[64] > 0.5;
-                Some((self.bind(u, tex, if blended { &back } else { &self.blank }, mask), blended))
+                Some((self.bind(u, tex, if blended { &back } else { &self.blank }, mask, curves), blended))
             })
             .collect();
         let clear = if self.transparent { wgpu::Color::TRANSPARENT } else { wgpu::Color::BLACK };
@@ -1612,7 +1672,7 @@ impl Compositor {
                             load = wgpu::LoadOp::Load;
                         }
                         encoder.copy_texture_to_texture(work.as_image_copy(), back.as_image_copy(), extent);
-                        let (u, _, m) = &draws[at];
+                        let (u, _, m, cv) = &draws[at];
                         let made;
                         let group = match &groups[at] {
                             Some((g, _)) => g,
@@ -1633,7 +1693,8 @@ impl Compositor {
                                     }
                                 }
                                 let mask = m.and_then(|id| self.mask_tex.get(&id)).unwrap_or(&self.blank);
-                                made = self.bind(u, &picture, &back, mask);
+                                let curves = cv.and_then(|id| self.curve_tex.get(&id)).unwrap_or(&self.blank);
+                                made = self.bind(u, &picture, &back, mask, curves);
                                 &made
                             }
                         };
@@ -1661,7 +1722,7 @@ impl Compositor {
                 u[4..8].copy_from_slice(&[0.0, 0.0, ow, oh]);
                 u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
                 u[12..16].copy_from_slice(&[5.0, 0.0, 1.0, 0.0]);
-                let copy = self.bind(&u, &work, &self.blank, &self.blank);
+                let copy = self.bind(&u, &work, &self.blank, &self.blank, &self.blank);
                 let mut p = pass(&mut encoder, &view, wgpu::LoadOp::Clear(clear));
                 p.set_pipeline(&self.pipeline_replace);
                 p.set_bind_group(0, &copy, &[]);

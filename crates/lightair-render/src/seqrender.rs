@@ -40,6 +40,9 @@ struct Pic {
     tilt: (f32, f32),
     /// An adjustment layer: drawn from what's under it.
     adjust: bool,
+    /// Its grade, and its curves baked (by their id, in `SequenceRenderer::curve_tables`).
+    grade: Option<crate::grade::Grade>,
+    curves: Option<u64>,
 }
 
 /// How a transition draws one of its two clips: faded, moved (frame widths and heights),
@@ -124,6 +127,8 @@ pub struct SequenceRenderer {
     proxies: HashMap<Id, Option<PathBuf>>,
     /// Clips' masks drawn, by what they were drawn from (those off screen let go each frame).
     mask_images: HashMap<u64, crate::mask::MaskImage>,
+    /// Clips' grade curves baked, likewise.
+    curve_tables: HashMap<u64, crate::grade::CurveTable>,
     placed: Vec<Placed>,
     /// The canvas camera (the zoom track's), with the zooms it was made for.
     canvas: Option<(Vec<crate::edit::Zoom>, crate::zoom::Camera)>,
@@ -188,6 +193,7 @@ impl SequenceRenderer {
             out,
             proxies: HashMap::new(),
             mask_images: HashMap::new(),
+            curve_tables: HashMap::new(),
             placed: Vec::new(),
             canvas: None,
             zero_copy: false,
@@ -532,6 +538,8 @@ impl SequenceRenderer {
             unpremultiply: false,
             tilt: (0.0, 0.0),
             adjust: false,
+            grade: None,
+            curves: None,
         }
     }
 
@@ -561,6 +569,8 @@ impl SequenceRenderer {
             unpremultiply: false,
             tilt: (0.0, 0.0),
             adjust: false,
+            grade: None,
+            curves: None,
         };
         let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
         match &self.seq.background {
@@ -610,6 +620,8 @@ impl SequenceRenderer {
                     unpremultiply: false,
                     tilt: (0.0, 0.0),
                     adjust: false,
+                    grade: None,
+                    curves: None,
                 }]
             }
         }
@@ -742,6 +754,7 @@ impl SequenceRenderer {
             effects.extend(tr.effects.iter().cloned());
         }
         filter.blur = (filter.blur + m.blur + sh.blur).min(1.0);
+        let grade = clip.grade_at(t);
         // its masks, drawn once while they stay as they are
         let masks = clip.masks_at(t);
         let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, size));
@@ -772,6 +785,8 @@ impl SequenceRenderer {
             unpremultiply: clip.compound.is_some(),
             tilt: clip.tilt_at(t),
             adjust: false,
+            curves: self.curves_of(grade.as_ref()),
+            grade,
         });
     }
 
@@ -792,6 +807,7 @@ impl SequenceRenderer {
             filter = filter.then(&tr.filter);
             effects.extend(tr.effects.iter().cloned());
         }
+        let grade = clip.grade_at(t);
         let masks = clip.masks_at(t);
         let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, self.out));
         if let Some(id) = mask
@@ -822,6 +838,8 @@ impl SequenceRenderer {
             unpremultiply: true,
             tilt: (0.0, 0.0),
             adjust: true,
+            curves: self.curves_of(grade.as_ref()),
+            grade,
         });
     }
 
@@ -861,6 +879,14 @@ impl SequenceRenderer {
         }
         child.draw_frame(clip.source_held(t));
         Some((Picture::Texture(child.compositor.target().clone()), child.out, false))
+    }
+
+    /// A grade's curves baked once while they stay the same; their id.
+    fn curves_of(&mut self, grade: Option<&crate::grade::Grade>) -> Option<u64> {
+        let table = crate::grade::table(&grade?.curves)?;
+        let id = table.id;
+        self.curve_tables.entry(id).or_insert(table);
+        Some(id)
     }
 
     /// Where each clip's picture landed in the last frame.
@@ -1018,11 +1044,15 @@ impl SequenceRenderer {
                 key: p.key,
                 mask: p.mask.and_then(|id| self.mask_images.get(&id)),
                 unpremultiply: p.unpremultiply,
+                grade: p.grade.as_ref(),
+                curves: p.curves.and_then(|id| self.curve_tables.get(&id)),
             })
             .collect();
         let out = self.compositor.layers(&layers);
         let used: Vec<u64> = pics.iter().filter_map(|p| p.mask).collect();
         self.mask_images.retain(|id, _| used.contains(id));
+        let used: Vec<u64> = pics.iter().filter_map(|p| p.curves).collect();
+        self.curve_tables.retain(|id, _| used.contains(id));
         out
     }
 

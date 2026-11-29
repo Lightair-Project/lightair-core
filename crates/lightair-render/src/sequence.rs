@@ -592,6 +592,9 @@ pub struct Clip {
     /// opacity apply to everything under it (the tracks below, as drawn so far).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adjustment: bool,
+    /// Its colour grade: wheels (lift, gamma, gain), then curves; after its filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::grade::Grade>,
 }
 
 fn is_untilted(t: &(f32, f32)) -> bool {
@@ -975,6 +978,7 @@ impl Clip {
             compound: None,
             tilt: (0.0, 0.0),
             adjustment: false,
+            grade: None,
         }
     }
 
@@ -2185,6 +2189,7 @@ impl SeqMut<'_> {
             key: None,
             masks: Vec::new(),
             tilt: (0.0, 0.0),
+            grade: None,
             ..cl
         };
         let id = sound.id;

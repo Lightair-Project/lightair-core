@@ -7,7 +7,8 @@
 //! "fx.<id>.<setting>" (the clip's effect with that id); "key.similarity", "key.smoothness",
 //! "key.spill", "key.low", "key.high", "key.softness" (its key); "mask.<id>.x", ".y", ".w",
 //! ".h", ".rotation", ".feather", ".opacity" (its mask with that id); "tilt.x", "tilt.y" (its 3D
-//! tilt); "speed" (a speed ramp); text and shape properties
+//! tilt); "speed" (a speed ramp); "grade.lift|gamma|gain.r|g|b|master" (its grade's wheels);
+//! text and shape properties
 //! ([`Clip::content_at`]). Each key says how the value moves on to the next ([`Ease`]).
 
 use std::collections::BTreeMap;
@@ -290,6 +291,18 @@ impl Clip {
             self.prop_at("crop.r", t, c.2),
             self.prop_at("crop.b", t, c.3),
         )
+    }
+
+    /// Its grade at `t` (the wheels keyed at their values there).
+    pub fn grade_at(&self, t: u64) -> Option<crate::grade::Grade> {
+        let mut g = self.grade.clone()?;
+        for (name, w) in [("lift", &mut g.lift), ("gamma", &mut g.gamma), ("gain", &mut g.gain)] {
+            w.r = self.prop_at(&format!("grade.{name}.r"), t, w.r);
+            w.g = self.prop_at(&format!("grade.{name}.g"), t, w.g);
+            w.b = self.prop_at(&format!("grade.{name}.b"), t, w.b);
+            w.master = self.prop_at(&format!("grade.{name}.master"), t, w.master);
+        }
+        Some(g)
     }
 
     /// Its 3D tilt at `t` (degrees).

@@ -17,6 +17,7 @@ pub mod export;
 pub mod exporter;
 pub mod fx;
 pub mod generate;
+pub mod grade;
 pub mod keys;
 pub mod loudness;
 pub mod mask;

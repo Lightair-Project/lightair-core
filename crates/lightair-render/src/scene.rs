@@ -339,6 +339,8 @@ impl SceneRenderer {
                 key: None,
                 mask: None,
                 unpremultiply: false,
+                grade: None,
+                curves: None,
             })
             .collect();
         self.compositor.layers(&layers)
