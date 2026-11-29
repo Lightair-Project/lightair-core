@@ -801,7 +801,8 @@ pub fn can_encode(encoder: &str) -> bool {
 impl Encoder {
     /// Starts an export made with `settings` into `out` (PNG frames: a folder beside it): frames
     /// come `source` big at `fps` (none for a sound-only export); the sound is `mix` (an FFmpeg
-    /// filter over inputs 1.., ending in `[aout]`) over `audio`.
+    /// filter over inputs 1.., ending in `[aout]`) over `audio`; `subtitles`, a SubRip file,
+    /// becomes a subtitle track where the container takes one.
     pub fn start_export(
         out: &Path,
         source: (u32, u32),
@@ -809,6 +810,7 @@ impl Encoder {
         settings: &crate::exporter::ExportSettings,
         audio: &[PathBuf],
         mix: Option<&str>,
+        subtitles: Option<&Path>,
     ) -> Result<Encoder, MediaError> {
         let target = settings.target(out);
         if let Some(d) = target.parent() {
@@ -831,6 +833,10 @@ impl Encoder {
                 cmd.arg("-i").arg(a);
             }
         }
+        let subs = subtitles.zip(settings.container.subtitle_codec());
+        if let Some((file, _)) = subs {
+            cmd.arg("-i").arg(file);
+        }
         let has = |e: &str| can_encode(e);
         let (vfilter, vargs) = if video { settings.video_args(source, fps, &has) } else { (None, Vec::new()) };
         // the inputs are numbered from 1 when frames come first, from 0 when they don't
@@ -850,6 +856,10 @@ impl Encoder {
         }
         if mix.is_some() {
             cmd.args(["-map", "[aout]"]);
+        }
+        if let Some((_, codec)) = subs {
+            let at = usize::from(video) + if sound { audio.len() } else { 0 };
+            cmd.args(["-map", &format!("{at}:0"), "-c:s", codec]);
         }
         cmd.args(&vargs);
         cmd.args(if sound { settings.audio_args(&has) } else { vec!["-an".to_string()] });

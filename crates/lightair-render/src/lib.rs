@@ -30,6 +30,7 @@ pub mod sequence;
 pub mod shapes;
 pub mod sound;
 pub mod speech;
+pub mod subtitles;
 #[cfg(target_os = "macos")]
 pub mod surface;
 #[cfg(any(target_os = "macos", target_os = "ios"))]

@@ -996,8 +996,20 @@ impl SequenceRenderer {
             }
             (m, _) => m,
         };
+        // the captions as subtitles: in the file (through a SubRip file in the cache), beside it
+        let cues =
+            if settings.subtitles.is_off() { Vec::new() } else { crate::subtitles::cues(&self.seq, (start, end)) };
+        let embedded = (settings.subtitles.embed && !cues.is_empty() && settings.container.subtitle_codec().is_some())
+            .then(|| {
+                let path = crate::sound::cache().join(format!("subtitles-{}.srt", lightair_model::Id::new()));
+                std::fs::create_dir_all(crate::sound::cache())
+                    .and_then(|_| std::fs::write(&path, crate::subtitles::srt(&cues)))
+                    .map(|_| path)
+            })
+            .transpose()?;
         let result = (|| {
-            let mut enc = Encoder::start_export(out, self.seq.size, fps, settings, &inputs, mix.as_deref())?;
+            let mut enc =
+                Encoder::start_export(out, self.seq.size, fps, settings, &inputs, mix.as_deref(), embedded.as_deref())?;
             let mut failed = None;
             let mut stopped = false;
             if settings.container.has_video() {
@@ -1027,15 +1039,26 @@ impl SequenceRenderer {
         })();
         self.fps = project_fps;
         self.compositor.set_transparent(false);
+        if let Some(p) = &embedded {
+            let _ = std::fs::remove_file(p);
+        }
         let target = settings.target(out);
+        let beside = settings.subtitles.file.filter(|_| !cues.is_empty()).map(|f| (target.with_extension(f.ext()), f));
         let written = if settings.container == crate::exporter::Container::Png {
             target.parent().map(Path::to_path_buf).unwrap_or(target)
         } else {
             target
         };
+        let result = result.and_then(|()| match &beside {
+            Some((path, f)) => std::fs::write(path, crate::subtitles::write(&cues, *f)).map_err(MediaError::from),
+            None => Ok(()),
+        });
         match result {
             Ok(()) => Ok(written),
             Err(e) => {
+                if let Some((path, _)) = &beside {
+                    let _ = std::fs::remove_file(path);
+                }
                 // nothing half made stays
                 if written.is_dir() {
                     let _ = std::fs::remove_dir_all(&written);

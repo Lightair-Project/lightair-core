@@ -66,6 +66,16 @@ impl Container {
         }
     }
 
+    /// The codec a subtitle track takes in it (`None`: it carries none).
+    pub fn subtitle_codec(self) -> Option<&'static str> {
+        match self {
+            Container::Mp4 | Container::Mov => Some("mov_text"),
+            Container::Mkv => Some("srt"),
+            Container::WebM => Some("webvtt"),
+            _ => None,
+        }
+    }
+
     pub fn has_video(self) -> bool {
         !matches!(self, Container::Wav | Container::M4a | Container::Mp3 | Container::Flac)
     }
@@ -224,6 +234,9 @@ pub struct ExportSettings {
     /// under −1 dBTP); off: as it's mixed.
     #[serde(default, skip_serializing_if = "crate::loudness::LoudnessTarget::is_off")]
     pub loudness: crate::loudness::LoudnessTarget,
+    /// The canvas's captions as subtitles: in the file, beside it, or neither.
+    #[serde(default, skip_serializing_if = "crate::subtitles::SubtitleOut::is_off")]
+    pub subtitles: crate::subtitles::SubtitleOut,
 }
 
 impl Default for ExportSettings {
@@ -254,6 +267,7 @@ const fn video(
         channels: 2,
         alpha: false,
         loudness: crate::loudness::LoudnessTarget::Off,
+        subtitles: crate::subtitles::SubtitleOut { embed: false, file: None },
     }
 }
 
