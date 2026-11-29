@@ -29,6 +29,16 @@ pub fn set_cache(dir: PathBuf) {
     let _ = CACHE.set(dir);
 }
 
+/// A name for a file being written beside `path`, unique to this process and this write, so
+/// two threads making the same file can't write into one another's (each then renames its own
+/// into place, whole).
+pub(crate) fn part_beside(path: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!(".{name}.{}-{n}.part", std::process::id()))
+}
+
 /// The cache folder (cleaned voices, proxies).
 pub fn cache() -> PathBuf {
     CACHE.get().cloned().unwrap_or_else(|| std::env::temp_dir().join("lightair-sound"))
@@ -398,7 +408,7 @@ pub fn process_track(file: &Path, track: Option<u32>, chain: &Chain, out: &Path)
         }
         at += n;
     }
-    let part = out.with_extension("part");
+    let part = part_beside(out);
     write_wav(&part, &audio[(lat * 2).min(audio.len())..][..frames_in * 2], RATE)?;
     std::fs::rename(&part, out)?;
     Ok(())
@@ -440,7 +450,7 @@ impl SoundJob {
         };
         let source = decode_track(&file, track, RATE, 2)?;
         let out = self.out();
-        let part = out.with_extension("part");
+        let part = part_beside(&out);
         write_wav(&part, &crate::mix::stretch_clip(&source, c, RATE), RATE)?;
         std::fs::rename(&part, out)?;
         Ok(())
@@ -477,8 +487,9 @@ pub type Source = (PathBuf, Option<u32>);
 /// track the clip plays (every track, for a video clip whose sound isn't apart).
 pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
     let Some(m) = seq.media(c.media) else { return Vec::new() };
-    // a picture track's clips play their own sound; stills have none
-    if m.kind == MediaKind::Image || (video_track && m.audio.is_empty()) {
+    // a picture track's clips play their own sound (a video's, or a sound file's: a multicam's
+    // sound angle); stills, and videos without sound, have none
+    if m.kind == MediaKind::Image || (video_track && m.kind == MediaKind::Video && m.audio.is_empty()) {
         return Vec::new();
     }
     // a take's stems: files of their own
@@ -540,7 +551,8 @@ pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Track, 
 }
 
 /// The sources the sequence asks to be run through a chain (voice clean-up, effects) that
-/// haven't been yet, each once.
+/// haven't been yet, each once (alike when what they make is: the same file through the same
+/// settings, whichever effects' ids).
 pub fn sounds_to_make(seq: SeqRef<'_>) -> Vec<SoundJob> {
     let mut out = Vec::new();
     sounds_to_make_at(seq, 0, &mut out);
@@ -563,7 +575,7 @@ fn sounds_to_make_at(seq: SeqRef<'_>, depth: u8, out: &mut Vec<SoundJob>) {
         }
         for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
             let job = SoundJob { file, track, chain: chain.clone(), ramp: None };
-            if !job.out().is_file() && !out.contains(&job) {
+            if !job.out().is_file() && !out.iter().any(|j| j.out() == job.out()) {
                 out.push(job);
             }
         }
@@ -574,7 +586,7 @@ fn sounds_to_make_at(seq: SeqRef<'_>, depth: u8, out: &mut Vec<SoundJob>) {
         let chain = Chain::of(t, c);
         for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
             let job = SoundJob { file, track, chain: chain.clone(), ramp: Some(c.clone()) };
-            if !job.out().is_file() && !out.contains(&job) {
+            if !job.out().is_file() && !out.iter().any(|j| j.out() == job.out()) {
                 out.push(job);
             }
         }

@@ -156,8 +156,9 @@ fn keyed(c: vec4<f32>) -> vec4<f32> {
     if (k == 2u) {
         let y = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         let soft = max(u.key_b.z, 0.0001);
-        let lo = smoothstep(u.key_b.x - soft, u.key_b.x + soft, y);
-        let hi = 1.0 - smoothstep(u.key_b.y - soft, u.key_b.y + soft, y);
+        // (a bound at the end of the range cuts nothing: white stays when it's kept up to 1)
+        let lo = select(smoothstep(u.key_b.x - soft, u.key_b.x + soft, y), 1.0, u.key_b.x <= 0.0);
+        let hi = select(1.0 - smoothstep(u.key_b.y - soft, u.key_b.y + soft, y), 1.0, u.key_b.y >= 1.0);
         return vec4(c.rgb, c.a * lo * hi);
     }
     return c;
@@ -699,8 +700,7 @@ fn gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
         #[cfg(windows)]
         {
             desc.memory_hints = wgpu::MemoryHints::MemoryUsage;
-            desc.required_limits.max_non_sampler_bindings =
-                desc.required_limits.max_non_sampler_bindings.min(100_000);
+            desc.required_limits.max_non_sampler_bindings = desc.required_limits.max_non_sampler_bindings.min(100_000);
         }
         pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no graphics device: {e}"))
     })
@@ -1806,15 +1806,29 @@ impl Compositor {
 /// gone): an error caught here, not wgpu's panic.
 #[cfg(any(target_os = "ios", target_os = "macos", windows))]
 fn configure(surface: &wgpu::Surface<'static>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> bool {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    surface.configure(device, config);
-    match pollster::block_on(scope.pop()) {
-        None => true,
-        Some(e) => {
-            tracing::warn!(%e, "the player's surface couldn't be configured");
-            false
+    // a GPU busy with other work (an export drawing) can time out the wait a configure makes:
+    // what's queued is let finish, and it's tried again, a little longer each time
+    const PAUSES_MS: [u64; 5] = [10, 25, 50, 100, 200];
+    let mut last = None;
+    for attempt in 0..=PAUSES_MS.len() {
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        surface.configure(device, config);
+        let errors = (pollster::block_on(internal.pop()), pollster::block_on(validation.pop()));
+        match errors {
+            (None, None) => return true,
+            (Some(e), _) | (None, Some(e)) => last = Some(e),
+        }
+        if let Some(&ms) = PAUSES_MS.get(attempt) {
+            let pause = std::time::Duration::from_millis(ms);
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(pause) });
+            std::thread::sleep(pause);
         }
     }
+    if let Some(e) = last {
+        tracing::warn!(%e, "the player's surface couldn't be configured (tried {} times)", PAUSES_MS.len() + 1);
+    }
+    false
 }
 
 /// A texture to draw a frame into from a layer's or visual's surface. A frame mustn't be lost

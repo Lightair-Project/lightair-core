@@ -105,32 +105,40 @@ impl Ease {
 
 /// A cubic bezier from (0, 0) to (1, 1) through (x1, y1), (x2, y2): its y where its x is `x`.
 fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
-    let at = |a: f32, b: f32, t: f32| {
+    let t = bezier_t(x1 as f64, x2 as f64, x as f64);
+    cubic(y1 as f64, y2 as f64, t) as f32
+}
+
+/// One coordinate of the curve at `t` (its ends at 0 and 1, its handles at `a` and `b`).
+fn cubic(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t;
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+/// The curve's t where its x (handles `x1`, `x2`) is `x`: Newton's steps, then halving if they
+/// wander.
+fn bezier_t(x1: f64, x2: f64, x: f64) -> f64 {
+    let slope = |t: f64| {
         let u = 1.0 - t;
-        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+        3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
     };
-    let slope = |a: f32, b: f32, t: f32| {
-        let u = 1.0 - t;
-        3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
-    };
-    // the curve's t for this x: Newton's steps, then halving if they wander
     let mut t = x;
-    for _ in 0..8 {
-        let d = at(x1, x2, t) - x;
-        if d.abs() < 1e-5 {
-            return at(y1, y2, t);
+    for _ in 0..12 {
+        let d = cubic(x1, x2, t) - x;
+        if d.abs() < 1e-9 {
+            return t;
         }
-        let s = slope(x1, x2, t);
-        if s.abs() < 1e-6 {
+        let s = slope(t);
+        if s.abs() < 1e-9 {
             break;
         }
         t = (t - d / s).clamp(0.0, 1.0);
     }
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
     t = x;
-    for _ in 0..30 {
-        let v = at(x1, x2, t);
-        if (v - x).abs() < 1e-5 {
+    for _ in 0..60 {
+        let v = cubic(x1, x2, t);
+        if (v - x).abs() < 1e-10 {
             break;
         }
         if v < x {
@@ -140,7 +148,53 @@ fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
         }
         t = (lo + hi) / 2.0;
     }
-    at(y1, y2, t)
+    t
+}
+
+impl Ease {
+    /// It as a bezier's handles, exactly (`Smooth` is the cubic 3k² − 2k³: handles at a third
+    /// and two thirds, level then level); `None` for `Linear` and `Hold`, which split as they are.
+    fn exact_bezier(self) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            Ease::Linear | Ease::Hold => None,
+            Ease::Smooth => Some((1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0)),
+            Ease::In => Some((0.42, 0.0, 1.0, 1.0)),
+            Ease::Out => Some((0.0, 0.0, 0.58, 1.0)),
+            Ease::InOut => Some((0.42, 0.0, 0.58, 1.0)),
+            Ease::Bezier { x1, y1, x2, y2 } => {
+                Some((x1.clamp(0.0, 1.0) as f64, y1 as f64, x2.clamp(0.0, 1.0) as f64, y2 as f64))
+            }
+        }
+    }
+
+    /// The move cut at time share `at` (0..1): the eases of its two halves, each over its own
+    /// span and values, that together trace exactly what it did (the curve split in two where it
+    /// passes `at`, each half scaled to its own box).
+    pub fn split(self, at: f32) -> (Ease, Ease) {
+        let Some((x1, y1, x2, y2)) = self.exact_bezier() else { return (self, self) };
+        let u = (at as f64).clamp(1e-6, 1.0 - 1e-6);
+        let t = bezier_t(x1, x2, u);
+        let lerp = |a: (f64, f64), b: (f64, f64)| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let (p0, p1, p2, p3) = ((0.0, 0.0), (x1, y1), (x2, y2), (1.0, 1.0));
+        let (p01, p12, p23) = (lerp(p0, p1), lerp(p1, p2), lerp(p2, p3));
+        let (p012, p123) = (lerp(p01, p12), lerp(p12, p23));
+        let mid = lerp(p012, p123);
+        // each half in its own box: x over its span, y over the values it moves between
+        let boxed = |a: (f64, f64), b: (f64, f64), from: (f64, f64), to: (f64, f64)| -> Ease {
+            let (w, h) = (to.0 - from.0, to.1 - from.1);
+            if w.abs() < 1e-9 || h.abs() < 1e-6 {
+                // (a half that ends where it starts: its own shape can't be scaled to a box)
+                return Ease::Linear;
+            }
+            Ease::Bezier {
+                x1: ((a.0 - from.0) / w) as f32,
+                y1: ((a.1 - from.1) / h) as f32,
+                x2: ((b.0 - from.0) / w) as f32,
+                y2: ((b.1 - from.1) / h) as f32,
+            }
+        };
+        (boxed(p01, p012, p0, mid), boxed(p123, p23, mid, p3))
+    }
 }
 
 /// Keys by property.
@@ -412,10 +466,19 @@ impl Clip {
         for (p, keys) in &self.anim {
             let here = value(keys, cut).unwrap_or(0.0);
             let mut b: Vec<Key> = keys.iter().filter(|k| k.at_ms < cut).copied().collect();
+            // the move the cut falls in, split so both halves trace it exactly
+            let next = keys.iter().find(|k| k.at_ms > cut);
+            let (left, right) = match (b.last(), next) {
+                (Some(a), Some(n)) => a.ease.split((cut - a.at_ms) as f32 / (n.at_ms - a.at_ms) as f32),
+                _ => (Ease::Smooth, keys.iter().find(|k| k.at_ms == cut).map_or(Ease::Smooth, |k| k.ease)),
+            };
+            if let (Some(last), Some(_)) = (b.last_mut(), next) {
+                last.ease = left;
+            }
+            // a key on the cut itself carries on as it did
+            let right = keys.iter().find(|k| k.at_ms == cut).map_or(right, |k| k.ease);
             b.push(Key::new(cut, here));
-            // the rest of the move goes on as the key before the cut said
-            let ease = b.iter().rev().nth(1).map_or(Ease::Smooth, |k| k.ease);
-            let mut a = vec![Key { at_ms: 0, v: here, ease }];
+            let mut a = vec![Key { at_ms: 0, v: here, ease: right }];
             a.extend(keys.iter().filter(|k| k.at_ms > cut).map(|k| Key { at_ms: k.at_ms - cut, ..*k }));
             before.insert(p.clone(), b);
             after.insert(p.clone(), a);
@@ -467,7 +530,7 @@ impl Clip {
             .windows(2)
             .map(|w| {
                 let (a, b) = (w[0], w[1]);
-                const N: usize = 16;
+                const N: usize = 64;
                 let h = (b - a) / N as f64;
                 (0..=N)
                     .map(|i| {

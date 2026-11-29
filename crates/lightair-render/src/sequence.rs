@@ -698,7 +698,8 @@ pub enum Keyer {
     /// within `similarity`, opaque past `similarity + smoothness` (distances 0..1); the key's
     /// colour taken out of the edges within `spill`.
     Chroma { color: u32, similarity: f32, smoothness: f32, spill: f32 },
-    /// Kept between `low` and `high` brightness (0..1), soft over `softness`.
+    /// Kept between `low` and `high` brightness (0..1), soft over `softness`; a `low` of 0 or a
+    /// `high` of 1 cuts nothing on that side (the default takes dark tones away, white stays).
     Luma { low: f32, high: f32, softness: f32 },
 }
 
@@ -2756,35 +2757,53 @@ impl Project {
     pub fn break_apart(&mut self, canvas: Id, clip: Id) -> Vec<Id> {
         let Some(s) = self.seq(canvas) else { return Vec::new() };
         let Some(c) = s.clip(clip).cloned() else { return Vec::new() };
-        let Some(nested) = c.compound.and_then(|id| s.compound(id)).map(|n| n.sequence.clone()) else {
+        let Some(mut nested) = c.compound.and_then(|id| s.compound(id)).map(|n| n.sequence.clone()) else {
             return Vec::new();
         };
         if c.speed != 1.0 || c.speed_ramped() {
             return Vec::new();
         }
+        // first cut its contents to what the compound clip shows (in the compound's own time, so
+        // a clip of it starting before the canvas's 0 is cut, not moved), then put them back
+        let (from, to) = (c.in_ms, c.out_ms);
+        let mut media = self.media.clone();
+        let shown: Vec<(TrackKind, Clip)> = {
+            let mut inner = SeqMut::new(&mut media, &mut nested);
+            for t in 0..inner.tracks.len() {
+                let ids: Vec<Id> = inner.tracks[t]
+                    .clips
+                    .iter()
+                    .filter(|k| k.start_ms < to && k.end_ms() > from)
+                    .map(|k| k.id)
+                    .collect();
+                for id in ids {
+                    if inner.clip(id).is_some_and(|k| k.start_ms < from) {
+                        inner.trim_start(id, from);
+                    }
+                    if inner.clip(id).is_some_and(|k| k.end_ms() > to) {
+                        inner.trim_end(id, to);
+                    }
+                }
+            }
+            inner
+                .tracks
+                .iter()
+                .flat_map(|t| {
+                    t.clips.iter().filter(|k| k.start_ms < to && k.end_ms() > from).map(move |k| (t.kind, k.clone()))
+                })
+                .collect()
+        };
         let Some(mut s) = self.seq_mut(canvas) else { return Vec::new() };
         s.remove(clip);
-        let (from, to) = (c.in_ms, c.out_ms);
         let mut out = Vec::new();
-        for track in &nested.tracks {
-            for inner in track.clips.iter().filter(|k| k.start_ms < to && k.end_ms() > from) {
-                let mut k = inner.clone();
-                k.id = Id::new();
-                let id = k.id;
-                k.start_ms = (c.start_ms + k.start_ms).saturating_sub(from);
-                let (a, b) = (k.start_ms, k.end_ms());
-                let t = s.free_track(track.kind, None, a, b);
-                s.tracks[t].clips.push(k);
-                s.tracks[t].sort();
-                // cut to the compound clip's stretch
-                if inner.start_ms < from {
-                    s.trim_start(id, c.start_ms);
-                }
-                if inner.end_ms() > to {
-                    s.trim_end(id, c.end_ms());
-                }
-                out.push(id);
-            }
+        for (kind, mut k) in shown {
+            k.id = Id::new();
+            k.start_ms = c.start_ms + (k.start_ms - from);
+            let (a, b) = (k.start_ms, k.end_ms());
+            let t = s.free_track(kind, None, a, b);
+            out.push(k.id);
+            s.tracks[t].clips.push(k);
+            s.tracks[t].sort();
         }
         out
     }

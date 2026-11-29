@@ -189,7 +189,7 @@ pub fn levels(file: &Path, track: Option<u32>) -> Result<Vec<f32>, MediaError> {
         })
         .collect();
     std::fs::create_dir_all(crate::sound::cache())?;
-    let part = kept.with_extension("part");
+    let part = crate::sound::part_beside(&kept);
     std::fs::write(&part, out.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
     std::fs::rename(part, kept)?;
     Ok(out)
@@ -211,7 +211,7 @@ pub fn gain_track(curve: &DuckCurve, until_ms: u64) -> Result<PathBuf, MediaErro
     std::fs::create_dir_all(crate::sound::cache())?;
     let n = (until_ms * GAIN_RATE as u64 / 1000) as usize + 1;
     let samples: Vec<f32> = (0..n).map(|i| curve.gain_at(i as f64 * 1000.0 / GAIN_RATE as f64)).collect();
-    let part = path.with_extension("part");
+    let part = crate::sound::part_beside(&path);
     let mut f = std::io::BufWriter::new(std::fs::File::create(&part)?);
     let data = (samples.len() * 4) as u32;
     f.write_all(b"RIFF")?;
