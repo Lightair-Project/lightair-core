@@ -18,7 +18,7 @@ use lightair_model::Id;
 
 use crate::loudness::{Loudness, Meter, Normalize};
 use crate::media::MediaError;
-use crate::sequence::{Clip, Ducking, SeqRef};
+use crate::sequence::{Clip, SeqRef};
 use crate::sound;
 
 /// Stereo.
@@ -114,7 +114,8 @@ pub struct TrackLevel {
 pub struct Mix {
     rate: u32,
     parts: Vec<Part>,
-    ducking: Ducking,
+    /// What the ducked clips are turned down by while someone speaks (`None`: nothing ducks).
+    duck: Option<crate::duck::DuckCurve>,
     /// The master fader (a factor).
     master: f32,
     normalize: Option<Normalize>,
@@ -192,7 +193,7 @@ impl Mix {
         Ok((!parts.is_empty()).then_some(Mix {
             rate,
             parts,
-            ducking: seq.ducking,
+            duck: crate::duck::curve(seq),
             master: 10f32.powf(seq.master_db.clamp(-96.0, 24.0) / 20.0),
             normalize: None,
         }))
@@ -280,12 +281,11 @@ impl Mix {
     fn mixed(&self, first: f64, frames: usize, levels: Option<&mut Vec<TrackLevel>>) -> Vec<f32> {
         let mut voices = vec![0f32; frames * CHANNELS];
         let mut music = vec![0f32; frames * CHANNELS];
-        let any_music = self.parts.iter().any(|p| p.ducked);
-        let any_voice = self.parts.iter().any(|p| !p.ducked);
+        let ducking = self.duck.is_some();
         let mut tracks: Vec<(Id, Vec<f32>)> = Vec::new();
         for p in &self.parts {
-            // music only ducks under voices; without either, everything is one plain mix
-            let into = if p.ducked && any_voice { &mut music } else { &mut voices };
+            // music ducks while someone speaks; without a curve, everything is one plain mix
+            let into = if p.ducked && ducking { &mut music } else { &mut voices };
             if levels.is_none() {
                 self.add(p, first, into);
                 continue;
@@ -300,8 +300,8 @@ impl Mix {
                 None => tracks.push((p.track, own)),
             }
         }
-        if any_music && any_voice {
-            self.duck(first, &voices, &mut music);
+        if ducking {
+            self.duck(first, &mut music);
             for (v, m) in voices.iter_mut().zip(&music) {
                 *v += m;
             }
@@ -383,47 +383,16 @@ impl Mix {
         }
     }
 
-    /// The music pressed down by the voices: a compressor keyed by the voices' level, with the
-    /// sequence's ducking (as the graph's: threshold, ratio, attack, release, and the dry part
-    /// that holds how far it goes down). Its envelope starts settled half a
-    /// second before `from_ms`, so a stretch sounds the same rendered alone or in a run.
-    fn duck(&self, first: f64, voices: &[f32], music: &mut [f32]) {
-        let rate = self.rate as f32;
-        let d = self.ducking;
-        let (threshold, ratio, mix) = (d.threshold().max(0.001), d.ratio(), d.mix());
-        let attack = (-1.0 / (d.attack() / 1000.0 * rate)).exp();
-        let release = (-1.0 / (d.release() / 1000.0 * rate)).exp();
-        let mut env = 0f32;
-        let mut follow = |level: f32| {
-            let k = if level > env { attack } else { release };
-            env = level + k * (env - level);
-            env
-        };
-        // the voices just before, to settle the envelope
-        let lead = (rate as f64 / 2.0).min(first).floor() as usize;
-        if lead > 0 {
-            let before = self.voices_only(first - lead as f64, lead);
-            for f in before.as_chunks::<CHANNELS>().0 {
-                follow(f[0].abs().max(f[1].abs()));
-            }
+    /// The music turned down by the ducking curve, frame by frame (the same curve the graph's
+    /// gain track is made from).
+    fn duck(&self, first: f64, music: &mut [f32]) {
+        let Some(curve) = &self.duck else { return };
+        let ms = 1000.0 / self.rate as f64;
+        for (i, m) in music.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+            let g = curve.gain_at((first + i as f64) * ms);
+            m[0] *= g;
+            m[1] *= g;
         }
-        for (v, m) in voices.as_chunks::<CHANNELS>().0.iter().zip(music.as_chunks_mut::<CHANNELS>().0) {
-            let e = follow(v[0].abs().max(v[1].abs()));
-            if e > threshold {
-                let g = (threshold + (e - threshold) / ratio) / e;
-                let g = g * mix + (1.0 - mix);
-                m[0] *= g;
-                m[1] *= g;
-            }
-        }
-    }
-
-    fn voices_only(&self, first: f64, frames: usize) -> Vec<f32> {
-        let mut out = vec![0f32; frames * CHANNELS];
-        for p in self.parts.iter().filter(|p| !p.ducked) {
-            self.add(p, first, &mut out);
-        }
-        out
     }
 }
 

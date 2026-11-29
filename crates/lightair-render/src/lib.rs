@@ -11,6 +11,7 @@
 //!   them (springs, evaluated deterministically).
 
 pub mod compose;
+pub mod duck;
 pub use compose::{SharedGpu, set_backends, shared_gpu};
 pub mod edit;
 pub mod export;

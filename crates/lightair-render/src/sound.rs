@@ -718,22 +718,29 @@ fn mix_of_at(seq: SeqRef<'_>, depth: u8) -> (Vec<PathBuf>, Option<String>) {
     };
     let (voices, nv) = labels(&|d| !d);
     let (music, nm) = labels(&|d| d);
-    let d = seq.ducking;
-    let f = if nv == 0 || nm == 0 {
-        let (all, n) = labels(&|_| true);
-        format!("{};{all}amix=inputs={n}:normalize=0:dropout_transition=0[aout]", body)
-    } else {
-        // the music pressed down by the voices (their sound as the key, padded so the music
-        // carries on after them)
-        format!(
-            "{};{voices}amix=inputs={nv}:normalize=0:dropout_transition=0,asplit=2[vmix][vkey];[vkey]apad[vk];{music}amix=inputs={nm}:normalize=0:dropout_transition=0[music];[music][vk]sidechaincompress=threshold={:.6}:ratio={}:attack={:.2}:release={:.1}:mix={:.5}[ducked];[vmix][ducked]amix=inputs=2:normalize=0:dropout_transition=0[aout]",
-            body,
-            d.threshold().max(0.001),
-            d.ratio(),
-            d.attack(),
-            d.release(),
-            d.mix()
-        )
+    // the music down by the ducking curve while someone speaks: multiplied by its gain track
+    let duck =
+        (nv > 0 && nm > 0).then(|| crate::duck::curve(seq)).flatten().and_then(|c| {
+            match crate::duck::gain_track(&c, seq.duration_ms() + 1_000) {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    tracing::warn!("ducking: {e}");
+                    None
+                }
+            }
+        });
+    let f = match duck {
+        Some(track) => {
+            inputs.push(track);
+            let g = inputs.len();
+            format!(
+                "{body};{voices}amix=inputs={nv}:normalize=0:dropout_transition=0[vmix];{music}amix=inputs={nm}:normalize=0:dropout_transition=0,aformat=sample_fmts=fltp:sample_rates={RATE}:channel_layouts=stereo[music];[{g}:a]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=mono,pan=stereo|c0=c0|c1=c0[gain];[music][gain]amultiply[ducked];[vmix][ducked]amix=inputs=2:normalize=0:dropout_transition=0[aout]"
+            )
+        }
+        None => {
+            let (all, n) = labels(&|_| true);
+            format!("{body};{all}amix=inputs={n}:normalize=0:dropout_transition=0[aout]")
+        }
     };
     // the master fader; then timestamps counted by samples from 0 (a sped part's leave the
     // ducked branch's off, and a trim or a seek after the mix goes by them)

@@ -99,11 +99,99 @@ fn clips_are_placed_shaped_sped_and_ducked() {
     let s = sequence(&[("/a/0.4.dc", 0, &duck), ("/a/0.3.dc", 1_000, &|_| {})]);
     let both = Mix::new(s.first(), RATE).unwrap().unwrap().render(0, 3 * RATE as usize);
     assert!((left(&both, 500) - 0.4).abs() < 1e-4, "no voice yet: {}", left(&both, 500));
-    // the voice 0.3 and the music by (0.02 + (0.3 - 0.02) / 8) / 0.3
-    let g = (0.02 + (0.3 - 0.02) / 8.0) / 0.3;
-    assert!((left(&both, 2_500) - (0.3 + 0.4 * g)).abs() < 0.01, "{}", left(&both, 2_500));
+    // the voice 0.3 and the music 12 dB down (the ducking's amount)
+    let down = 0.4 * 10f32.powf(-12.0 / 20.0);
+    assert!((left(&both, 2_500) - (0.3 + down)).abs() < 1e-3, "{}", left(&both, 2_500));
 
     // a muted clip and silence
     let s = sequence(&[("/a/0.5.dc", 0, &|c| c.muted = true)]);
     assert!(Mix::new(s.first(), RATE).unwrap().is_none());
+}
+
+/// Music (ducked, 0.4) under a 0.3 voice that speaks `words` (source ms of its transcript).
+/// Both play for four seconds from 0; the voice's own sound is 0.3 all along, so the music
+/// alone is the mix minus 0.3.
+fn voice_over_music(words: &[(u64, u64)]) -> Project {
+    let mut project = sequence(&[("/a/0.4.dc", 0, &|c| c.duck = true), ("/a/0.3.dc", 0, &|_| {})]);
+    let mut s = project.first_mut();
+    let voice = s.tracks[1].clips[0].media;
+    s.media_mut(voice).unwrap().transcript = Some(lightair_render::speech::Transcript {
+        language: "en".into(),
+        words: words
+            .iter()
+            .map(|&(start_ms, end_ms)| lightair_render::speech::Word { start_ms, end_ms, text: "x".into() })
+            .collect(),
+    });
+    project
+}
+
+fn bed(project: &Project, ms: usize) -> f32 {
+    let mix = Mix::new(project.first(), RATE).unwrap().unwrap().render(0, 4 * RATE as usize);
+    left(&mix, ms) - 0.3
+}
+
+fn db(gain: f32) -> f32 {
+    20.0 * (gain / 0.4).log10()
+}
+
+#[test]
+fn the_bed_is_fully_down_when_the_first_word_starts() {
+    media::set_backend(Arc::new(Dc));
+    let s = voice_over_music(&[(1_500, 2_000)]);
+    assert!((bed(&s, 1_000) - 0.4).abs() < 1e-3, "still up well before the word: {}", bed(&s, 1_000));
+    let at_word = db(bed(&s, 1_500));
+    assert!((at_word + 12.0).abs() < 0.3, "{at_word} dB at the first word");
+    let on_the_way = db(bed(&s, 1_425));
+    assert!(on_the_way < -3.0 && on_the_way > -9.0, "going down before the word: {on_the_way} dB");
+}
+
+#[test]
+fn a_short_gap_between_words_holds_the_bed_down_but_a_long_pause_lets_it_back_up() {
+    media::set_backend(Arc::new(Dc));
+    // 200 ms between the first two words, 1.4 s before the third
+    let s = voice_over_music(&[(500, 1_000), (1_200, 1_600), (3_000, 3_300)]);
+    let gap = db(bed(&s, 1_100));
+    assert!((gap + 12.0).abs() < 0.3, "no swell in a short gap: {gap} dB");
+    let pause = db(bed(&s, 2_600));
+    assert!(pause > -0.3, "back up in a long pause: {pause} dB");
+}
+
+#[test]
+fn the_depth_does_not_depend_on_how_loud_the_voice_is() {
+    media::set_backend(Arc::new(Dc));
+    let depth = |voice_volume: f32| {
+        let mut s =
+            sequence(&[("/a/0.4.dc", 0, &|c| c.duck = true), ("/a/0.3.dc", 0, &move |c| c.volume = voice_volume)]);
+        // found from its level (no transcript)
+        let curve = lightair_render::duck::curve(s.first_mut().view()).expect("a voice over the threshold ducks");
+        curve.db_at(2_000.0)
+    };
+    let (quiet, loud) = (depth(0.1), depth(1.0));
+    assert!((quiet + 12.0).abs() < 0.01 && (loud + 12.0).abs() < 0.01, "{quiet} dB and {loud} dB");
+}
+
+#[test]
+fn ducking_off_for_the_canvas_leaves_the_bed_alone() {
+    media::set_backend(Arc::new(Dc));
+    let mut s = voice_over_music(&[(500, 3_000)]);
+    assert!(bed(&s, 2_000) < 0.2, "ducked while on");
+    s.first_mut().seq.ducking.on = false;
+    assert!(lightair_render::duck::curve(s.first()).is_none());
+    assert!((bed(&s, 2_000) - 0.4).abs() < 1e-3, "{}", bed(&s, 2_000));
+}
+
+#[test]
+fn ducking_written_as_volume_keys_sounds_like_the_live_curve() {
+    media::set_backend(Arc::new(Dc));
+    let mut s = voice_over_music(&[(500, 1_200), (3_000, 3_300)]);
+    let times = [0, 300, 400, 500, 900, 1_400, 1_800, 2_200, 2_800, 3_100, 3_800];
+    let live: Vec<f32> = times.iter().map(|&t| bed(&s, t)).collect();
+    assert!(live.iter().any(|v| *v < 0.2), "the test needs a ducked stretch");
+    let music = s.first().tracks[0].clips[0].id;
+    assert!(s.first_mut().duck_as_keys(music));
+    assert!(!s.first().tracks[0].clips[0].duck, "stops ducking by itself");
+    for (t, want) in times.iter().zip(&live) {
+        let got = bed(&s, *t);
+        assert!((got - want).abs() < 0.01, "at {t} ms: {got} instead of {want}");
+    }
 }

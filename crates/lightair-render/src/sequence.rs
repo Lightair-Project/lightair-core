@@ -1262,53 +1262,31 @@ pub struct Sequence {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Ducking: while the unducked clips sound, the ducked ones (music) go down: a compressor keyed
-/// by the voices, from `threshold_db` at `ratio`, moving down in `attack_ms` and back up in
-/// `release_ms`, and never further than `amount_db` (`None`: as far as the compressor takes it).
-/// The defaults are how the Editor always ducked.
+/// Ducking: while someone speaks (the unducked clips), the ducked clips (music) go down by
+/// `amount_db`, worked out ahead of time ([`crate::duck`]): speech above `threshold_db` (or a
+/// transcript's words), held over gaps of up to `hold_ms`, the bed down `attack_ms` before the
+/// first word and back up over `release_ms` after. `on` switches it off for the whole canvas
+/// (clips stay marked).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Ducking {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub amount_db: Option<f32>,
+    #[serde(default = "yes")]
+    pub on: bool,
+    pub amount_db: f32,
     pub threshold_db: f32,
-    pub ratio: f32,
     pub attack_ms: f32,
+    pub hold_ms: f32,
     pub release_ms: f32,
 }
 
 impl Default for Ducking {
     fn default() -> Self {
-        // (a threshold of 0.02, as a level)
-        Ducking { amount_db: None, threshold_db: -33.9794, ratio: 8.0, attack_ms: 20.0, release_ms: 400.0 }
+        Ducking { on: true, amount_db: 12.0, threshold_db: -40.0, attack_ms: 150.0, hold_ms: 300.0, release_ms: 600.0 }
     }
 }
 
 impl Ducking {
     pub fn is_default(&self) -> bool {
         *self == Ducking::default()
-    }
-
-    /// The threshold as a level (0..1).
-    pub fn threshold(&self) -> f32 {
-        10f32.powf(self.threshold_db.clamp(-60.0, 0.0) / 20.0)
-    }
-
-    pub fn ratio(&self) -> f32 {
-        self.ratio.clamp(1.0, 20.0)
-    }
-
-    /// How much of the compressed sound is mixed with the dry: what holds the most it goes down
-    /// to `amount_db` (the dry part stays at `1 − mix`); 1 without a floor.
-    pub fn mix(&self) -> f32 {
-        self.amount_db.map_or(1.0, |a| 1.0 - 10f32.powf(-a.clamp(0.0, 60.0) / 20.0))
-    }
-
-    pub fn attack(&self) -> f32 {
-        self.attack_ms.clamp(0.1, 2000.0)
-    }
-
-    pub fn release(&self) -> f32 {
-        self.release_ms.clamp(1.0, 9000.0)
     }
 }
 
