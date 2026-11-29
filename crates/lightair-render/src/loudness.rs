@@ -45,6 +45,13 @@ impl LoudnessTarget {
 /// The true peak a normalised export stays under (dBTP).
 pub const CEILING_DB: f32 = -1.0;
 
+/// The ceiling for sound that's then encoded lossily (AAC, MP3, Opus): lower, since encoding
+/// raises peaks a little.
+pub const LOSSY_CEILING_DB: f32 = -1.5;
+
+/// How close to its target a normalised export lands (LU).
+pub const TOLERANCE_LU: f32 = 0.2;
+
 /// What a measurement found. Loudness in LUFS (`None`: silence, or too short to say), peaks in
 /// dB (`f32::NEG_INFINITY`: silence).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,21 +70,115 @@ pub struct Loudness {
     pub sample_peak_db: f32,
 }
 
-/// The gain that brings a measured sound to a target, and whether its peaks then need a limiter.
+/// The gain that brings a measured sound to a target, and whether its peaks then need the
+/// true-peak limiter to hold them under `ceiling_db`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Normalize {
     pub gain_db: f32,
-    /// The peaks would pass the ceiling: a limiter holds them at [`CEILING_DB`].
     pub limit: bool,
+    pub ceiling_db: f32,
+}
+
+impl Normalize {
+    /// The gain as a factor.
+    pub fn gain(&self) -> f32 {
+        10f32.powf(self.gain_db / 20.0)
+    }
 }
 
 impl Loudness {
-    /// The gain to `target` LUFS (`None` for silence).
+    /// The gain to `target` LUFS with peaks under [`CEILING_DB`] (`None` for silence).
     pub fn normalize_to(&self, target: f32) -> Option<Normalize> {
+        self.normalize_under(target, CEILING_DB)
+    }
+
+    /// The gain to `target` LUFS with peaks under `ceiling_db` (`None` for silence). A first
+    /// guess when a limiter is needed: what it takes off is measured and made up after.
+    pub fn normalize_under(&self, target: f32, ceiling_db: f32) -> Option<Normalize> {
         let now = self.integrated?;
         let gain_db = (target - now).clamp(-40.0, 40.0);
-        Some(Normalize { gain_db, limit: self.true_peak_db + gain_db > CEILING_DB })
+        Some(Normalize { gain_db, limit: self.true_peak_db + gain_db > ceiling_db - 0.1, ceiling_db })
     }
+}
+
+/// The limiter's look-ahead (ms): it starts turning down this long before a peak.
+pub const LOOK_MS: f32 = 5.0;
+/// How long it takes to come back up (ms, a time constant).
+pub const RELEASE_MS: f32 = 100.0;
+
+/// Frames after a stretch the limiter needs to see (its look-ahead and the interpolator's).
+pub fn limiter_tail(rate: u32) -> usize {
+    (LOOK_MS / 1000.0 * rate as f32).ceil() as usize + TAPS + 2
+}
+
+/// Turns `stereo` (interleaved) up by `gain` and holds its true peak (four times oversampled)
+/// under `ceiling_db`, returning `frames` frames from frame `lead`. The input runs on at least
+/// [`limiter_tail`] frames past them; what's before `lead` settles the limiter (a few hundred
+/// ms make a stretch come out as it would in a run).
+///
+/// The gain each frame gets is never more than the peaks within the look-ahead allow: the
+/// lowest gain any peak in the window needs, averaged over the window behind (so it moves
+/// smoothly), then let back up slowly. Each frame's averaged gain is an average of minimums of
+/// windows that all hold that frame, so it never passes what the frame itself needs.
+pub fn limit(stereo: &[f32], gain: f32, ceiling_db: f32, rate: u32, lead: usize, frames: usize) -> Vec<f32> {
+    let n = stereo.len() / 2;
+    let ceiling = 10f32.powf((ceiling_db - 0.1) / 20.0);
+    let y: Vec<f32> = stereo.iter().map(|v| v * gain).collect();
+    // each frame's peak, between samples too (the interpolator's phases centre TAPS/2 behind)
+    let phases = phases();
+    let mut peak = vec![0f32; n];
+    let half = TAPS / 2;
+    for c in 0..2 {
+        for k in 0..n {
+            let mut p = y[k * 2 + c].abs();
+            if k + 1 >= TAPS {
+                for phase in &phases {
+                    let v: f32 = (0..TAPS).map(|t| phase[t] * y[(k + 1 - TAPS + t) * 2 + c]).sum();
+                    p = p.max(v.abs());
+                }
+                // (the phases' values lie around TAPS/2 frames back: given to the frames there)
+                let at = k + 1 - half;
+                for q in &mut peak[at.saturating_sub(1)..=(at + 1).min(n - 1)] {
+                    *q = q.max(p);
+                }
+            }
+            peak[k] = peak[k].max(y[k * 2 + c].abs());
+        }
+    }
+    let need: Vec<f32> = peak.iter().map(|p| if *p > ceiling { ceiling / p } else { 1.0 }).collect();
+    let w = ((LOOK_MS / 1000.0 * rate as f32).ceil() as usize).max(1);
+    // the lowest need in each frame's window ahead (a deque of rising minimums)
+    let mut ahead = vec![1f32; n];
+    let mut dq: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for i in (0..n).rev() {
+        while dq.back().is_some_and(|&j| need[j] >= need[i]) {
+            dq.pop_back();
+        }
+        dq.push_back(i);
+        while dq.front().is_some_and(|&j| j > i + w) {
+            dq.pop_front();
+        }
+        ahead[i] = need[*dq.front().expect("one at least")];
+    }
+    // averaged over the window behind, then let back up slowly
+    let k = 1.0 - (-1.0 / (RELEASE_MS / 1000.0 * rate as f32)).exp();
+    let mut sum: f64 = 0.0;
+    let mut g = 1f32;
+    let mut out = Vec::with_capacity(frames * 2);
+    for i in 0..n {
+        sum += ahead[i] as f64;
+        if i > w {
+            sum -= ahead[i - w - 1] as f64;
+        }
+        let avg = (sum / (i.min(w) + 1) as f64) as f32;
+        // (before the window is full, the average of fewer minimums: each still holds frame i)
+        g = if avg < g { avg } else { g + (avg - g) * k };
+        if i >= lead && i < lead + frames {
+            out.push(y[i * 2] * g);
+            out.push(y[i * 2 + 1] * g);
+        }
+    }
+    out
 }
 
 /// A second-order filter in direct form I, in f64 (the K-weighting's high-pass sits at 38 Hz).

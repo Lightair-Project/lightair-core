@@ -1047,15 +1047,19 @@ impl SequenceRenderer {
                 end as f64 / 1000.0
             )
         });
-        // brought to a loudness: the same stretch measured first
-        let mix = match (mix, settings.loudness.lufs()) {
-            (Some(m), Some(target)) if settings.audio.is_some() && settings.container.has_audio() => {
-                match crate::sound::normalize_plan(self.seq(), (start, end), target)? {
-                    Some((_, n)) => Some(crate::sound::normalized(&m, n)),
-                    None => Some(m),
-                }
+        // brought to a loudness: the stretch made exactly into a WAV, which is all the sound
+        let target = settings.loudness.lufs().filter(|_| settings.audio.is_some() && settings.container.has_audio());
+        let loud = match (target, &mix) {
+            (Some(target), Some(_)) => {
+                let lossy = settings.audio.is_some_and(|a| a.lossy());
+                let ceiling = if lossy { crate::loudness::LOSSY_CEILING_DB } else { crate::loudness::CEILING_DB };
+                crate::sound::normalized_mix(self.seq(), (start, end), target, ceiling)?.map(|(wav, _)| wav)
             }
-            (m, _) => m,
+            _ => None,
+        };
+        let (inputs, mix) = match &loud {
+            Some(wav) => (vec![wav.clone()], Some("[1:a]anull[aout]".to_string())),
+            None => (inputs, mix),
         };
         // the captions as subtitles: in the file (through a SubRip file in the cache), beside it
         let cues =
@@ -1101,6 +1105,9 @@ impl SequenceRenderer {
         self.fps = project_fps;
         self.compositor.set_transparent(false);
         if let Some(p) = &embedded {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = &loud {
             let _ = std::fs::remove_file(p);
         }
         let target = settings.target(out);

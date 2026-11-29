@@ -180,6 +180,11 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
+    /// Whether it throws detail away (and can raise peaks as it does).
+    pub fn lossy(self) -> bool {
+        matches!(self, AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Opus)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             AudioCodec::Aac => "AAC",
@@ -280,14 +285,18 @@ pub const PRESETS: &[(&str, &str, ExportSettings)] = &[
     ),
     (
         "YouTube",
-        "H.264, a high bitrate for YouTube's own encode",
-        video(Container::Mp4, VideoCodec::H264, Rate::Quality(85), Some(AudioCodec::Aac), 320),
+        "H.264, a high bitrate for YouTube's own encode, sound at −14 LUFS",
+        ExportSettings {
+            loudness: crate::loudness::LoudnessTarget::Streaming,
+            ..video(Container::Mp4, VideoCodec::H264, Rate::Quality(85), Some(AudioCodec::Aac), 320)
+        },
     ),
     (
         "Social (vertical)",
-        "1080×1920 H.264 for Reels, TikTok and Shorts",
+        "1080×1920 H.264 for Reels, TikTok and Shorts, sound at −14 LUFS",
         ExportSettings {
             size: Some((1080, 1920)),
+            loudness: crate::loudness::LoudnessTarget::Streaming,
             ..video(Container::Mp4, VideoCodec::H264, Rate::Bitrate(12_000), Some(AudioCodec::Aac), 192)
         },
     ),
@@ -374,18 +383,29 @@ pub const PRESETS: &[(&str, &str, ExportSettings)] = &[
     ),
     (
         "Audio (WAV)",
-        "The sound alone, uncompressed",
+        "The sound alone, uncompressed, at −16 LUFS",
         ExportSettings {
             hardware: false,
+            loudness: crate::loudness::LoudnessTarget::Podcast,
             ..video(Container::Wav, VideoCodec::H264, Rate::Quality(70), Some(AudioCodec::Pcm24), 192)
         },
     ),
     (
         "Audio (MP3)",
-        "The sound alone, small",
+        "The sound alone, small, at −16 LUFS",
         ExportSettings {
             hardware: false,
+            loudness: crate::loudness::LoudnessTarget::Podcast,
             ..video(Container::Mp3, VideoCodec::H264, Rate::Quality(70), Some(AudioCodec::Mp3), 320)
+        },
+    ),
+    (
+        "Podcast",
+        "The sound alone, AAC in M4A at −16 LUFS, for podcast apps",
+        ExportSettings {
+            hardware: false,
+            loudness: crate::loudness::LoudnessTarget::Podcast,
+            ..video(Container::M4a, VideoCodec::H264, Rate::Quality(70), Some(AudioCodec::Aac), 128)
         },
     ),
 ];

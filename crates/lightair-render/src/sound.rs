@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use lightair_audio::dsp::Params;
 
-use crate::loudness::{CEILING_DB, Loudness, Meter, Normalize};
+use crate::loudness::{Loudness, Meter, Normalize, TOLERANCE_LU};
 use crate::media::{self, MediaError};
 use crate::sequence::{Clip, ClipEffect, MediaKind, SeqRef, Track, TrackKind, VoiceClean};
 
@@ -732,17 +732,8 @@ fn mix_of_at(seq: SeqRef<'_>, depth: u8) -> (Vec<PathBuf>, Option<String>) {
 
 /// FFmpeg reading the sequence's sound, its mix at `[aout]`; `None` if it has none.
 fn mixing(seq: SeqRef<'_>) -> Result<Option<Command>, MediaError> {
-    mixing_with(seq, None)
-}
-
-/// As [`mixing`], brought to a loudness by `n`.
-fn mixing_with(seq: SeqRef<'_>, n: Option<Normalize>) -> Result<Option<Command>, MediaError> {
     let (inputs, mix) = mix_of(seq);
     let Some(mix) = mix else { return Ok(None) };
-    let mix = match n {
-        Some(n) => normalized(&mix, n),
-        None => mix,
-    };
     let mut cmd = media::command(media::ffmpeg()?);
     cmd.args(["-v", "error", "-y"]);
     for i in &inputs {
@@ -784,51 +775,14 @@ pub fn stream(seq: SeqRef<'_>, from_ms: u64, rate: u32) -> Result<Option<Child>,
     Ok(Some(cmd.spawn()?))
 }
 
-/// A mix (ending in `[aout]`) turned up or down by `n`, a limiter holding its peaks under the
-/// ceiling when it needs one.
-pub fn normalized(mix: &str, n: Normalize) -> String {
-    let body = mix.strip_suffix("[aout]").unwrap_or(mix);
-    let limit = if n.limit {
-        format!(",alimiter=limit={:.5}:level=0:attack=5:release=50:latency=1", 10f32.powf(CEILING_DB / 20.0))
-    } else {
-        String::new()
-    };
-    format!("{body}[loud];[loud]volume={:.3}dB{limit}[aout]", n.gain_db)
-}
-
-/// The sequence's loudness over `from_ms..to_ms` as it's mixed (FFmpeg mixing, the meter here);
-/// `None` when nothing in it makes a sound. Sounds whose chain isn't made yet are measured as
-/// they play until then.
-pub fn loudness(seq: SeqRef<'_>, range: (u64, u64)) -> Result<Option<Loudness>, MediaError> {
-    loudness_with(seq, range, None)
-}
-
-/// How the sequence's sound over `range` is brought to `target` LUFS: what it measured, and the
-/// gain (`None`: it's silent). When a limiter has to hold the peaks, the limited result is
-/// measured too and the gain raised by what the limiter took (once), so it lands near the
-/// target.
-pub fn normalize_plan(
-    seq: SeqRef<'_>,
-    range: (u64, u64),
-    target: f32,
-) -> Result<Option<(Loudness, Normalize)>, MediaError> {
-    let Some(l) = loudness(seq, range)? else { return Ok(None) };
-    let Some(mut n) = l.normalize_to(target) else { return Ok(None) };
-    if n.limit
-        && let Some(after) = loudness_with(seq, range, Some(n))?.and_then(|a| a.integrated)
-        && (target - after).abs() > 1.0
-    {
-        n.gain_db = (n.gain_db + target - after).clamp(-40.0, 40.0);
-    }
-    Ok(Some((l, n)))
-}
-
-fn loudness_with(
+/// The sequence's mix over `from_ms..to_ms`, as FFmpeg makes it: interleaved stereo f32 at
+/// [`RATE`], handed to `each` in pieces. False when nothing in it makes a sound.
+fn read_mix(
     seq: SeqRef<'_>,
     (from_ms, to_ms): (u64, u64),
-    n: Option<Normalize>,
-) -> Result<Option<Loudness>, MediaError> {
-    let Some(mut cmd) = mixing_with(seq, n)? else { return Ok(None) };
+    mut each: impl FnMut(&[f32]) -> Result<(), MediaError>,
+) -> Result<bool, MediaError> {
+    let Some(mut cmd) = mixing(seq)? else { return Ok(false) };
     let to_ms = to_ms.min(seq.duration_ms()).max(from_ms);
     cmd.args([
         "-ss",
@@ -848,7 +802,6 @@ fn loudness_with(
     .stderr(Stdio::null());
     let mut child = cmd.spawn()?;
     let mut out = child.stdout.take().ok_or_else(|| MediaError::Failed("no sound".into()))?;
-    let mut meter = Meter::new(RATE);
     let mut buf = vec![0u8; 1 << 16];
     let mut left: Vec<u8> = Vec::new();
     loop {
@@ -859,11 +812,161 @@ fn loudness_with(
         left.extend_from_slice(&buf[..n]);
         let whole = left.len() / 8 * 8;
         let samples: Vec<f32> = left[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        meter.push(&samples);
+        each(&samples)?;
         left.drain(..whole);
     }
     child.wait()?;
-    Ok(Some(meter.loudness()))
+    Ok(true)
+}
+
+/// The sequence's loudness over `from_ms..to_ms` as it's mixed (FFmpeg mixing, the meter here);
+/// `None` when nothing in it makes a sound. Sounds whose chain isn't made yet are measured as
+/// they play until then.
+pub fn loudness(seq: SeqRef<'_>, range: (u64, u64)) -> Result<Option<Loudness>, MediaError> {
+    let mut meter = Meter::new(RATE);
+    let any = read_mix(seq, range, |s| {
+        meter.push(s);
+        Ok(())
+    })?;
+    Ok(any.then(|| meter.loudness()))
+}
+
+/// A WAV of stereo f32 written as it comes, its sizes filled in at the end.
+struct WavWriter {
+    file: std::io::BufWriter<std::fs::File>,
+    samples: u64,
+}
+
+impl WavWriter {
+    fn create(path: &Path) -> std::io::Result<WavWriter> {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        file.write_all(&[0u8; 44])?;
+        Ok(WavWriter { file, samples: 0 })
+    }
+
+    fn write(&mut self, stereo: &[f32]) -> std::io::Result<()> {
+        for v in stereo {
+            self.file.write_all(&v.to_le_bytes())?;
+        }
+        self.samples += stereo.len() as u64;
+        Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        use std::io::Seek;
+        let data = (self.samples * 4) as u32;
+        let mut f = self.file.into_inner().map_err(|e| e.into_error())?;
+        f.seek(std::io::SeekFrom::Start(0))?;
+        let mut h = Vec::with_capacity(44);
+        h.extend_from_slice(b"RIFF");
+        h.extend_from_slice(&(36 + data).to_le_bytes());
+        h.extend_from_slice(b"WAVEfmt ");
+        h.extend_from_slice(&16u32.to_le_bytes());
+        h.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        h.extend_from_slice(&2u16.to_le_bytes());
+        h.extend_from_slice(&RATE.to_le_bytes());
+        h.extend_from_slice(&(RATE * 8).to_le_bytes());
+        h.extend_from_slice(&8u16.to_le_bytes());
+        h.extend_from_slice(&32u16.to_le_bytes());
+        h.extend_from_slice(b"data");
+        h.extend_from_slice(&data.to_le_bytes());
+        f.write_all(&h)?;
+        f.flush()
+    }
+}
+
+/// The sequence's sound over `range` brought to `target` LUFS with its true peak under
+/// `ceiling_db`, written into a WAV in the cache (stereo f32 at [`RATE`], exactly the range):
+/// what an export with a loudness target encodes. The mix is read once into the cache, then
+/// turned up or down; when its peaks need the true-peak limiter, the result is measured and the
+/// gain made up by what the limiter took, until it lands within [`TOLERANCE_LU`] (at most five
+/// passes). `None` when it's silent. The WAV, and the loudness it ended at.
+pub fn normalized_mix(
+    seq: SeqRef<'_>,
+    range: (u64, u64),
+    target: f32,
+    ceiling_db: f32,
+) -> Result<Option<(PathBuf, Loudness)>, MediaError> {
+    std::fs::create_dir_all(cache())?;
+    let id = lightair_model::Id::new();
+    let raw = cache().join(format!("mix-{id}.f32"));
+    let wav = cache().join(format!("loud-{id}.wav"));
+    let result = (|| {
+        // the mix, once, measured as it's kept
+        let mut meter = Meter::new(RATE);
+        let mut keep = std::io::BufWriter::new(std::fs::File::create(&raw)?);
+        let any = read_mix(seq, range, |s| {
+            meter.push(s);
+            for v in s {
+                keep.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
+        keep.flush()?;
+        drop(keep);
+        let Some(mut n) = meter.loudness().normalize_under(target, ceiling_db).filter(|_| any) else {
+            return Ok(None);
+        };
+        let frames = (std::fs::metadata(&raw)?.len() / 8) as usize;
+        let mut ended = meter.loudness();
+        for _ in 0..5 {
+            ended = write_normalized(&raw, frames, n, &wav)?;
+            let Some(now) = ended.integrated else { break };
+            if !n.limit || (target - now).abs() <= TOLERANCE_LU {
+                break;
+            }
+            n.gain_db = (n.gain_db + target - now).clamp(-40.0, 60.0);
+        }
+        Ok(Some((wav.clone(), ended)))
+    })();
+    let _ = std::fs::remove_file(&raw);
+    if !matches!(result, Ok(Some(_))) {
+        let _ = std::fs::remove_file(&wav);
+    }
+    result
+}
+
+/// `raw` (stereo f32, `frames` long) through `n` into the WAV `out`, measured as it's written.
+fn write_normalized(raw: &Path, frames: usize, n: Normalize, out: &Path) -> Result<Loudness, MediaError> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(raw)?;
+    let mut read = |from: usize, count: usize| -> std::io::Result<Vec<f32>> {
+        file.seek(SeekFrom::Start(from as u64 * 8))?;
+        let mut bytes = vec![0u8; count * 8];
+        let mut got = 0;
+        while got < bytes.len() {
+            let k = file.read(&mut bytes[got..])?;
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        bytes.truncate(got / 8 * 8);
+        Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    };
+    let mut wav = WavWriter::create(out)?;
+    let mut meter = Meter::new(RATE);
+    let chunk = RATE as usize * 10;
+    let (lead_max, tail) = (RATE as usize * 3 / 10, crate::loudness::limiter_tail(RATE));
+    let mut at = 0;
+    while at < frames {
+        let count = chunk.min(frames - at);
+        let piece = if n.limit {
+            // a third of a second before, to settle it; its look-ahead after (silence past the end)
+            let lead = lead_max.min(at);
+            let mut v = read(at - lead, lead + count + tail)?;
+            v.resize((lead + count + tail) * 2, 0.0);
+            crate::loudness::limit(&v, n.gain(), n.ceiling_db, RATE, lead, count)
+        } else {
+            let g = n.gain();
+            read(at, count)?.into_iter().map(|v| v * g).collect()
+        };
+        meter.push(&piece);
+        wav.write(&piece)?;
+        at += count;
+    }
+    wav.finish()?;
+    Ok(meter.loudness())
 }
 
 #[cfg(test)]

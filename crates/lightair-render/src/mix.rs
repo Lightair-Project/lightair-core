@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use lightair_model::Id;
 
-use crate::loudness::{CEILING_DB, Loudness, Meter, Normalize};
+use crate::loudness::{Loudness, Meter, Normalize};
 use crate::media::MediaError;
 use crate::sequence::{Clip, Ducking, SeqRef};
 use crate::sound;
@@ -203,16 +203,20 @@ impl Mix {
     }
 
     /// Measures `from_ms..to_ms` as it's mixed (before any normalising) and brings what it
-    /// renders to `target` LUFS (`None`: as mixed). What it measured.
-    pub fn normalize_to(&mut self, target: Option<f32>, range: (u64, u64)) -> Option<Loudness> {
+    /// renders to `target` LUFS (`None`: as mixed), its true peak under `ceiling_db`
+    /// ([`crate::loudness::CEILING_DB`], or [`crate::loudness::LOSSY_CEILING_DB`] for sound then
+    /// encoded lossily). When the limiter takes loudness away, the result is measured again and
+    /// the gain raised by what it missed, until it lands within
+    /// [`crate::loudness::TOLERANCE_LU`] (at most four times). What it first measured.
+    pub fn normalize_to(&mut self, target: Option<f32>, range: (u64, u64), ceiling_db: f32) -> Option<Loudness> {
         let Some(target) = target else {
             self.normalize = None;
             return None;
         };
         let l = self.loudness(range);
-        self.normalize = l.normalize_to(target);
-        // what a limiter took, made up once (as `sound::normalize_plan` does)
-        if let Some(mut n) = self.normalize.filter(|n| n.limit) {
+        self.normalize = l.normalize_under(target, ceiling_db);
+        for _ in 0..4 {
+            let Some(mut n) = self.normalize.filter(|n| n.limit) else { break };
             let mut meter = Meter::new(self.rate);
             let mut at = range.0;
             while at < range.1 {
@@ -220,12 +224,12 @@ impl Mix {
                 meter.push(&self.normalized(at, (ms * self.rate as u64 / 1000) as usize, n));
                 at += ms;
             }
-            if let Some(after) = meter.loudness().integrated
-                && (target - after).abs() > 1.0
-            {
-                n.gain_db = (n.gain_db + target - after).clamp(-40.0, 40.0);
-                self.normalize = Some(n);
+            let Some(after) = meter.loudness().integrated else { break };
+            if (target - after).abs() <= crate::loudness::TOLERANCE_LU {
+                break;
             }
+            n.gain_db = (n.gain_db + target - after).clamp(-40.0, 60.0);
+            self.normalize = Some(n);
         }
         Some(l)
     }
@@ -317,39 +321,21 @@ impl Mix {
         voices
     }
 
-    /// The mix brought to a loudness: turned up or down, then (when its peaks need it) through a
-    /// limiter, started a fifth of a second before so a stretch sounds the same alone or in a run,
-    /// its delay made up.
+    /// The mix brought to a loudness: turned up or down, then (when its peaks need it) through the
+    /// true-peak limiter, started a third of a second before so a stretch sounds the same alone
+    /// or in a run.
     fn normalized(&self, from_ms: u64, frames: usize, n: Normalize) -> Vec<f32> {
-        use lightair_audio::dsp::{Ctx, LimiterParams, Params};
-        let g = 10f32.powf(n.gain_db / 20.0);
+        let first = self.frames_of(from_ms);
         if !n.limit {
-            let mut v = self.mixed(self.frames_of(from_ms), frames, None);
+            let g = n.gain();
+            let mut v = self.mixed(first, frames, None);
             v.iter_mut().for_each(|s| *s *= g);
             return v;
         }
-        let rate = self.rate as f32;
-        let mut limiter =
-            Params::Limiter(LimiterParams { ceiling_db: CEILING_DB, release_ms: 80.0, input_db: 0.0 }).make(rate);
-        let lat = limiter.latency();
-        let lead_ms = from_ms.min(200);
-        let lead = (lead_ms * self.rate as u64 / 1000) as usize;
-        let mut v = self.mixed(self.frames_of(from_ms - lead_ms), lead + frames + lat, None);
-        let ctx = Ctx { sample_rate: rate, key: None };
-        let (mut l, mut r) = (vec![0f32; lightair_audio::MAX_BLOCK], vec![0f32; lightair_audio::MAX_BLOCK]);
-        for block in v.chunks_mut(lightair_audio::MAX_BLOCK * CHANNELS) {
-            let n = block.len() / CHANNELS;
-            for i in 0..n {
-                l[i] = block[i * 2] * g;
-                r[i] = block[i * 2 + 1] * g;
-            }
-            limiter.process(&mut l[..n], &mut r[..n], &ctx);
-            for i in 0..n {
-                block[i * 2] = l[i];
-                block[i * 2 + 1] = r[i];
-            }
-        }
-        v[(lead + lat) * CHANNELS..(lead + lat + frames) * CHANNELS].to_vec()
+        let lead = (self.rate as f64 * 0.3).min(first).floor() as usize;
+        let tail = crate::loudness::limiter_tail(self.rate);
+        let v = self.mixed(first - lead as f64, lead + frames + tail, None);
+        crate::loudness::limit(&v, n.gain(), n.ceiling_db, self.rate, lead, frames)
     }
 
     /// Adds one part's sound into `out` (frame `first` onwards).
