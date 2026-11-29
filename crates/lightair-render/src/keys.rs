@@ -6,7 +6,8 @@
 //! "saturation", "temperature", "vignette", "blur"; "crop.l", "crop.t", "crop.r", "crop.b";
 //! "fx.<id>.<setting>" (the clip's effect with that id); "key.similarity", "key.smoothness",
 //! "key.spill", "key.low", "key.high", "key.softness" (its key); "mask.<id>.x", ".y", ".w",
-//! ".h", ".rotation", ".feather", ".opacity" (its mask with that id).
+//! ".h", ".rotation", ".feather", ".opacity" (its mask with that id); text and shape properties
+//! ([`Clip::content_at`]). Each key says how the value moves on to the next ([`Ease`]).
 
 use std::collections::BTreeMap;
 
@@ -14,11 +15,130 @@ use serde::{Deserialize, Serialize};
 
 use crate::sequence::{Clip, ClipEffect, Filter, Transform};
 
-/// A property's value at a moment of a clip (ms from its start, timeline time).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// A property's value at a moment of a clip (ms from its start, timeline time), and how it
+/// moves from there to the next key.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Key {
     pub at_ms: u64,
     pub v: f32,
+    #[serde(default, skip_serializing_if = "Ease::is_smooth")]
+    pub ease: Ease,
+}
+
+impl Key {
+    pub fn new(at_ms: u64, v: f32) -> Key {
+        Key { at_ms, v, ease: Ease::Smooth }
+    }
+}
+
+/// How a value moves from one key to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ease {
+    /// Slow out of the key and slow into the next (what every key did before).
+    #[default]
+    Smooth,
+    /// At an even pace.
+    Linear,
+    /// Holds its value, then jumps to the next key's.
+    Hold,
+    /// Slow out of the key, fast into the next.
+    In,
+    /// Fast out, slow into the next.
+    Out,
+    /// Slow out and slow in, more than `Smooth`.
+    InOut,
+    /// A curve through two handles, as CSS's `cubic-bezier`: time `x1`, `x2` in 0..1, the value's
+    /// share `y1`, `y2` free (past 0..1 it overshoots).
+    Bezier { x1: f32, y1: f32, x2: f32, y2: f32 },
+}
+
+impl Ease {
+    pub const ALL: [(&'static str, Ease); 6] = [
+        ("Smooth", Ease::Smooth),
+        ("Linear", Ease::Linear),
+        ("Hold", Ease::Hold),
+        ("Ease in", Ease::In),
+        ("Ease out", Ease::Out),
+        ("Ease in and out", Ease::InOut),
+    ];
+
+    pub fn is_smooth(&self) -> bool {
+        *self == Ease::Smooth
+    }
+
+    /// The value's share at time share `k` (both 0 at this key, 1 at the next).
+    pub fn apply(self, k: f32) -> f32 {
+        let k = k.clamp(0.0, 1.0);
+        match self {
+            Ease::Smooth => ease(k),
+            Ease::Linear => k,
+            Ease::Hold => {
+                if k >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Ease::In => bezier(0.42, 0.0, 1.0, 1.0, k),
+            Ease::Out => bezier(0.0, 0.0, 0.58, 1.0, k),
+            Ease::InOut => bezier(0.42, 0.0, 0.58, 1.0, k),
+            Ease::Bezier { x1, y1, x2, y2 } => bezier(x1.clamp(0.0, 1.0), y1, x2.clamp(0.0, 1.0), y2, k),
+        }
+    }
+
+    /// Its two handles, as a bezier (what an editor draws; `Hold` has none).
+    pub fn handles(self) -> Option<(f32, f32, f32, f32)> {
+        match self {
+            Ease::Smooth => Some((0.333, 0.0, 0.667, 1.0)),
+            Ease::Linear => Some((0.0, 0.0, 1.0, 1.0)),
+            Ease::Hold => None,
+            Ease::In => Some((0.42, 0.0, 1.0, 1.0)),
+            Ease::Out => Some((0.0, 0.0, 0.58, 1.0)),
+            Ease::InOut => Some((0.42, 0.0, 0.58, 1.0)),
+            Ease::Bezier { x1, y1, x2, y2 } => Some((x1, y1, x2, y2)),
+        }
+    }
+}
+
+/// A cubic bezier from (0, 0) to (1, 1) through (x1, y1), (x2, y2): its y where its x is `x`.
+fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    let at = |a: f32, b: f32, t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    };
+    let slope = |a: f32, b: f32, t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
+    };
+    // the curve's t for this x: Newton's steps, then halving if they wander
+    let mut t = x;
+    for _ in 0..8 {
+        let d = at(x1, x2, t) - x;
+        if d.abs() < 1e-5 {
+            return at(y1, y2, t);
+        }
+        let s = slope(x1, x2, t);
+        if s.abs() < 1e-6 {
+            break;
+        }
+        t = (t - d / s).clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    t = x;
+    for _ in 0..30 {
+        let v = at(x1, x2, t);
+        if (v - x).abs() < 1e-5 {
+            break;
+        }
+        if v < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+        t = (lo + hi) / 2.0;
+    }
+    at(y1, y2, t)
 }
 
 /// Keys by property.
@@ -37,7 +157,7 @@ fn ease(k: f32) -> f32 {
 }
 
 /// The value of `keys` at `at` (ms from the clip's start): held before the first and after the
-/// last, eased between.
+/// last, between two keys by the first one's ease.
 pub fn value(keys: &[Key], at: u64) -> Option<f32> {
     let (first, last) = (keys.first()?, keys.last()?);
     if at <= first.at_ms {
@@ -48,7 +168,7 @@ pub fn value(keys: &[Key], at: u64) -> Option<f32> {
     }
     let i = keys.partition_point(|k| k.at_ms <= at);
     let (a, b) = (&keys[i - 1], &keys[i]);
-    let k = ease((at - a.at_ms) as f32 / (b.at_ms - a.at_ms).max(1) as f32);
+    let k = a.ease.apply((at - a.at_ms) as f32 / (b.at_ms - a.at_ms).max(1) as f32);
     Some(a.v + (b.v - a.v) * k)
 }
 
@@ -82,11 +202,23 @@ impl Clip {
         match keys.iter_mut().find(|k| k.at_ms.abs_diff(at) < NEAR) {
             Some(k) => k.v = v,
             None => {
-                keys.push(Key { at_ms: at, v });
+                keys.push(Key::new(at, v));
                 keys.sort_by_key(|k| k.at_ms);
             }
         }
         true
+    }
+
+    /// How property `p` moves on from its key at `t`; false when it has no key there.
+    pub fn set_ease(&mut self, p: &str, t: u64, ease: Ease) -> bool {
+        let at = self.rel(t);
+        match self.anim.get_mut(p).and_then(|keys| keys.iter_mut().find(|k| k.at_ms.abs_diff(at) < NEAR)) {
+            Some(k) => {
+                k.ease = ease;
+                true
+            }
+            None => false,
+        }
     }
 
     /// A key for property `p` at `t` (its value there), or the one there taken away. Its value
@@ -105,7 +237,7 @@ impl Clip {
                 }
             }
             None => {
-                keys.push(Key { at_ms: at, v: now });
+                keys.push(Key::new(at, now));
                 keys.sort_by_key(|k| k.at_ms);
             }
         }
@@ -126,8 +258,7 @@ impl Clip {
             return;
         }
         for (i, p) in TRANSFORM.iter().enumerate() {
-            let keys =
-                self.keyframes.iter().map(|k| Key { at_ms: k.at_ms, v: transform_field(&k.transform, i) }).collect();
+            let keys = self.keyframes.iter().map(|k| Key::new(k.at_ms, transform_field(&k.transform, i))).collect();
             self.anim.insert(p.to_string(), keys);
         }
         if let Some(first) = self.keyframes.first() {
@@ -194,6 +325,43 @@ impl Clip {
         out
     }
 
+    /// What it draws at `t` (text and shape properties keyed at their values there): a text's
+    /// `text.size`, `text.width`, `text.color.r|g|b` (0..255), `text.background` (the box's
+    /// opacity); a shape's `shape.width`, `shape.height`, `shape.radius`, `shape.fill` (its
+    /// opacity), `shape.fill.r|g|b`, `shape.stroke` (its width), `shape.stroke.r|g|b`.
+    pub fn content_at(&self, t: u64) -> Option<crate::sequence::Content> {
+        use crate::sequence::Content;
+        let colour = |name: &str, c: u32| -> u32 {
+            let ch = |k: &str, shift: u32| {
+                self.prop_at(&format!("{name}.{k}"), t, ((c >> shift) & 255) as f32).round().clamp(0.0, 255.0) as u32
+            };
+            (ch("r", 16) << 16) | (ch("g", 8) << 8) | ch("b", 0)
+        };
+        Some(match self.content.clone()? {
+            Content::Text(mut s) => {
+                s.size = self.prop_at("text.size", t, s.size).max(1.0);
+                s.width = self.prop_at("text.width", t, s.width).max(1.0);
+                s.color = colour("text.color", s.color);
+                if let Some((c, a)) = s.background {
+                    s.background = Some((c, self.prop_at("text.background", t, a).clamp(0.0, 1.0)));
+                }
+                Content::Text(s)
+            }
+            Content::Shape(mut s) => {
+                s.width = self.prop_at("shape.width", t, s.width).max(1.0);
+                s.height = self.prop_at("shape.height", t, s.height).max(1.0);
+                s.radius = self.prop_at("shape.radius", t, s.radius).max(0.0);
+                if let Some((c, a)) = s.fill {
+                    s.fill = Some((colour("shape.fill", c), self.prop_at("shape.fill", t, a).clamp(0.0, 1.0)));
+                }
+                if let Some((c, w)) = s.stroke {
+                    s.stroke = Some((colour("shape.stroke", c), self.prop_at("shape.stroke", t, w).max(0.0)));
+                }
+                Content::Shape(s)
+            }
+        })
+    }
+
     /// Its effects at `t` (keyed settings at their values there).
     pub fn effects_at(&self, t: u64) -> Vec<ClipEffect> {
         let mut out = self.effects.clone();
@@ -225,9 +393,11 @@ impl Clip {
         for (p, keys) in &self.anim {
             let here = value(keys, cut).unwrap_or(0.0);
             let mut b: Vec<Key> = keys.iter().filter(|k| k.at_ms < cut).copied().collect();
-            b.push(Key { at_ms: cut, v: here });
-            let mut a = vec![Key { at_ms: 0, v: here }];
-            a.extend(keys.iter().filter(|k| k.at_ms > cut).map(|k| Key { at_ms: k.at_ms - cut, v: k.v }));
+            b.push(Key::new(cut, here));
+            // the rest of the move goes on as the key before the cut said
+            let ease = b.iter().rev().nth(1).map_or(Ease::Smooth, |k| k.ease);
+            let mut a = vec![Key { at_ms: 0, v: here, ease }];
+            a.extend(keys.iter().filter(|k| k.at_ms > cut).map(|k| Key { at_ms: k.at_ms - cut, ..*k }));
             before.insert(p.clone(), b);
             after.insert(p.clone(), a);
         }
@@ -308,7 +478,7 @@ mod tests {
         // keys from before effects had ids ("fx.<place>.…") are named for theirs
         let mut old = Clip::new(Id::nil(), 0, 4_000);
         old.effects = c.effects.clone();
-        old.anim.insert("fx.0.amount".into(), vec![Key { at_ms: 0, v: 0.5 }]);
+        old.anim.insert("fx.0.amount".into(), vec![Key { at_ms: 0, v: 0.5, ease: Default::default() }]);
         let mut seq_project = Project::new("", (640, 360), 30);
         let mut seq = seq_project.first_mut();
         seq.tracks = vec![Track { clips: vec![old], ..Track::empty(TrackKind::Video) }];

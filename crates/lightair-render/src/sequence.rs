@@ -2343,7 +2343,17 @@ impl Sequence {
                 for f in &mut c.keyframes {
                     move_tr(&mut f.transform);
                 }
-                for (p, by) in [("x", kx), ("y", ky), ("scale", grow)] {
+                for (p, by) in [
+                    ("x", kx),
+                    ("y", ky),
+                    ("scale", grow),
+                    ("text.size", k),
+                    ("text.width", kx),
+                    ("shape.width", k),
+                    ("shape.height", k),
+                    ("shape.radius", k),
+                    ("shape.stroke", k),
+                ] {
                     for key in c.anim.get_mut(p).into_iter().flatten() {
                         key.v *= by;
                     }

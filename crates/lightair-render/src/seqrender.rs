@@ -423,8 +423,8 @@ impl SequenceRenderer {
     /// The picture of one clip at timeline time `t` (held at its edge frame outside it):
     /// its pixels, its size, and whether it's premultiplied (made pictures).
     fn picture(&mut self, clip: &Clip, t: u64) -> Option<(Picture, (u32, u32), bool)> {
-        if let Some(content) = &clip.content {
-            let r = self.made.get(content);
+        if let Some(content) = clip.content_at(t) {
+            let r = self.made.get(&content);
             return Some((Picture::Rgba(r.rgba), r.size, true));
         }
         let media = media_of(&self.media, clip.media)?.clone();
