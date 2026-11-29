@@ -27,7 +27,6 @@ fn each_ease_moves_the_value_its_own_way_and_arrives_on_the_next_key() {
 }
 
 #[test]
-#[ignore = "split_keys restarts the ease at the cut: a smooth or bezier move changes shape on both sides"]
 fn splitting_a_clip_leaves_its_animation_as_it_was() {
     for ease in [Ease::Linear, Ease::Smooth, Ease::Bezier { x1: 0.2, y1: 0.0, x2: 0.3, y2: 1.0 }] {
         let mut p = project();

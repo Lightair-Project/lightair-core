@@ -71,7 +71,6 @@ fn every_cut_sounds_as_the_chosen_sound_angle_from_where_that_angle_starts() {
 }
 
 #[test]
-#[ignore = "sound::sources: an audio-only angle chosen as a multicam's sound is silent (its cuts sit on a video track)"]
 fn a_microphone_chosen_as_the_sound_angle_is_heard() {
     const RATE: u32 = 1_000;
     let mut p = project();

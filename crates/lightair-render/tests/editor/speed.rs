@@ -37,7 +37,6 @@ fn a_ramped_clip_is_as_long_as_its_curve_takes_to_play_its_medium() {
 }
 
 #[test]
-#[ignore = "split_keys restarts the speed curve's ease at the cut: a smooth ramp's second half plays other frames"]
 fn splitting_a_ramped_clip_keeps_every_frame_where_it_was() {
     for ease in [Ease::Linear, Ease::Smooth] {
         let mut p = project();

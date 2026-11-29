@@ -39,7 +39,6 @@ fn a_compound_clip_takes_its_clips_place_and_breaking_it_apart_puts_them_back() 
 }
 
 #[test]
-#[ignore = "break_apart: a compound clip starting earlier on the timeline than its in point puts its clips back from the wrong place in their media"]
 fn breaking_apart_a_trimmed_compound_clip_puts_back_only_what_it_showed() {
     let mut p = project();
     let canvas = p.canvases[0].id;

@@ -97,7 +97,6 @@ fn copies_of_an_effect_share_the_sound_made_for_one() {
 }
 
 #[test]
-#[ignore = "sound::sounds_to_make compares effects with their ids: copies of one effect are listed (and made) once each"]
 fn a_sound_shared_by_copies_of_an_effect_is_listed_to_make_once() {
     let mut p = project();
     three_copies(&mut p, "/listed/0.5.dc");

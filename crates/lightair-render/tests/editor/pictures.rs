@@ -47,7 +47,6 @@ fn a_green_screen_keys_out_to_what_is_under_it() {
 }
 
 #[test]
-#[ignore = "compose.rs keyed(): the default luma key (high 1.0) leaves pure white half see-through"]
 fn a_luma_key_takes_the_black_away() {
     let Some(f) = frame(&over("/m/0000ff.solid", "/m/blackwhite.key", |c| c.key = Some(Keyer::luma()))) else {
         return;
@@ -193,4 +192,51 @@ fn a_picture_tilted_back_at_the_bottom_is_narrower_there_than_at_the_top() {
     let f = tilted(40.0).unwrap();
     let (top, bottom) = (red_width(&f, 70), red_width(&f, 110));
     assert!(top > bottom + 4, "tilted: {top} pixels wide near the top, {bottom} near the bottom");
+}
+
+/// Whether (x, y) is inside a polygon, and how far it is from its nearest edge.
+fn inside(poly: &[(f32, f32)], (x, y): (f32, f32)) -> (bool, f32) {
+    let mut odd = false;
+    let mut nearest = f32::MAX;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+            odd = !odd;
+        }
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let k = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+        nearest = nearest.min(((a.0 + dx * k - x).powi(2) + (a.1 + dy * k - y).powi(2)).sqrt());
+    }
+    (odd, nearest)
+}
+
+#[test]
+fn a_tilted_pictures_outline_is_where_its_pixels_are_drawn() {
+    let mut p = project();
+    let mut s = p.first_mut();
+    let m = medium(&mut s, "/m/ff0000.solid");
+    let c = clip_on_new_track(&mut s, TrackKind::Video, m, 0, |c| {
+        c.transform.scale = 0.6;
+        c.transform.rotation = 15.0;
+        c.transform.x = 20.0;
+        c.tilt = (35.0, -25.0);
+    });
+    let Some(mut r) = renderer(p.first()) else { return };
+    let f = r.frame(1_000);
+    let outline = r.placed().iter().find(|pl| pl.clip == c).expect("placed").outline();
+    assert!(outline.len() >= 4, "{outline:?}");
+    // every pixel more than two pixels from the outline: red inside it, black outside
+    let mut checked = 0;
+    for y in 0..180 {
+        for x in 0..W {
+            let (is_in, d) = inside(&outline, (x as f32 + 0.5, y as f32 + 0.5));
+            if d < 2.0 {
+                continue;
+            }
+            let want = if is_in { [255, 0, 0] } else { [0, 0, 0] };
+            assert!(near(px(&f, W, x, y), want, 40), "({x}, {y}) inside {is_in}: {:?}", px(&f, W, x, y));
+            checked += is_in as usize;
+        }
+    }
+    assert!(checked > 2_000, "the test needs a picture to look at: {checked} pixels inside");
 }
