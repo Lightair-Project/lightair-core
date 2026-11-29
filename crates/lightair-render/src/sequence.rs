@@ -53,6 +53,12 @@ pub struct Media {
     /// ([`Sequence::absorb_take_zooms`]), which zooms the whole canvas, and left empty here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zooms: Option<Vec<crate::edit::Zoom>>,
+    /// The bin (folder) it's in, in the media panel; `None`: the top.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    /// Its tags, for search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl Media {
@@ -85,6 +91,8 @@ impl Media {
                 Vec::new()
             },
             zooms: None,
+            bin: None,
+            tags: Vec::new(),
         })
     }
 
@@ -253,6 +261,8 @@ impl Media {
             transcript: None,
             tracks: Vec::new(),
             zooms: None,
+            bin: None,
+            tags: Vec::new(),
         })
     }
 }
@@ -1159,9 +1169,12 @@ pub struct Sequence {
     /// Frames a second (23.976, 29.97… too; projects from before wrote a whole number).
     pub fps: f64,
     pub tracks: Vec<Track>,
-    /// Markers on the timeline (ms, in order).
+    /// Markers on the timeline, in time order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub markers: Vec<u64>,
+    pub markers: Vec<Marker>,
+    /// Its in and out marks (timeline ms): what "export between in and out" exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<(u64, u64)>,
     /// The zoom track (timeline time, in order, not overlapping): each zoom magnifies the whole
     /// canvas (every layer, as the frame is composed) around where it looks: a region (a point and
     /// its scale, fractions of the frame) or the pointer of the take under it.
@@ -1235,6 +1248,31 @@ impl Ducking {
 
     pub fn release(&self) -> f32 {
         self.release_ms.clamp(1.0, 9000.0)
+    }
+}
+
+/// A marker on a timeline: a moment (or, with a length, a stretch), named and coloured.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// 0xRRGGBB; `None`: the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u32>,
+    /// 0: a point.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub len_ms: u64,
+}
+
+impl Marker {
+    /// A point marker at `at_ms`, unnamed.
+    pub fn at(at_ms: u64) -> Marker {
+        Marker { at_ms, name: String::new(), colour: None, len_ms: 0 }
+    }
+
+    pub fn end_ms(&self) -> u64 {
+        self.at_ms + self.len_ms
     }
 }
 
@@ -1326,6 +1364,8 @@ impl Media {
             transcript: None,
             tracks: Vec::new(),
             zooms: None,
+            bin: None,
+            tags: Vec::new(),
         }
     }
 
@@ -1418,6 +1458,7 @@ impl Sequence {
             fps: fps as f64,
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             markers: Vec::new(),
+            range: None,
             zooms: Vec::new(),
             zooms_hidden: false,
             export: None,
@@ -1568,16 +1609,37 @@ impl Sequence {
         self.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.link == Some(link)).map(|c| c.id).collect()
     }
 
-    /// A marker at `at`, or the one there taken away.
+    /// A point marker at `at`, or the one starting within `near` of it taken away.
     pub fn toggle_marker(&mut self, at: u64, near: u64) {
-        match self.markers.iter().position(|m| m.abs_diff(at) <= near) {
+        match self.markers.iter().position(|m| m.at_ms.abs_diff(at) <= near) {
             Some(i) => {
                 self.markers.remove(i);
             }
-            None => {
-                self.markers.push(at);
-                self.markers.sort();
-            }
+            None => self.add_marker(Marker::at(at)),
+        }
+    }
+
+    /// Adds a marker, kept in time order.
+    pub fn add_marker(&mut self, m: Marker) {
+        let i = self.markers.partition_point(|o| o.at_ms <= m.at_ms);
+        self.markers.insert(i, m);
+    }
+
+    /// The markers at or after `from` moved by `by` ms (a ripple: time taken out or put in
+    /// there); those inside time taken out end up where it was taken from.
+    pub fn shift_markers(&mut self, from: u64, by: i64) {
+        for m in self.markers.iter_mut().filter(|m| m.at_ms >= from) {
+            m.at_ms = (m.at_ms as i64 + by).max(from as i64) as u64;
+        }
+        self.markers.sort_by_key(|m| m.at_ms);
+    }
+
+    /// What "export between in and out" exports: its in and out marks (within it), or all of it.
+    pub fn export_range(&self) -> (u64, u64) {
+        let end = self.duration_ms();
+        match self.range {
+            Some((a, b)) if b.min(end) > a => (a, b.min(end)),
+            _ => (0, end),
         }
     }
 
@@ -1603,10 +1665,11 @@ impl Sequence {
                 self.split(middle, tb);
             }
             self.remove(middle);
-            // what follows moves up
+            // what follows moves up, the markers with it
             for c in self.tracks[t].clips.iter_mut().filter(|c| c.start_ms >= tb) {
                 c.start_ms -= tb - ta;
             }
+            self.shift_markers(ta, -((tb - ta) as i64));
             removed += tb - ta;
             if middle == clip {
                 break;
@@ -2853,6 +2916,8 @@ mod tests {
             transcript: None,
             tracks: Vec::new(),
             zooms: None,
+            bin: None,
+            tags: Vec::new(),
         }
     }
 
@@ -2932,6 +2997,8 @@ mod tests {
             transcript: None,
             tracks: Vec::new(),
             zooms: None,
+            bin: None,
+            tags: Vec::new(),
         })
     }
 
@@ -3073,9 +3140,9 @@ mod tests {
         let mut s = s_project.first_mut();
         s.toggle_marker(2_000, 50);
         s.toggle_marker(500, 50);
-        assert_eq!(s.markers, vec![500, 2_000], "in time order");
+        assert_eq!(s.markers.iter().map(|m| m.at_ms).collect::<Vec<_>>(), vec![500, 2_000], "in time order");
         s.toggle_marker(2_020, 50);
-        assert_eq!(s.markers, vec![500], "one near is taken away");
+        assert_eq!(s.markers.iter().map(|m| m.at_ms).collect::<Vec<_>>(), vec![500], "one near is taken away");
     }
 
     #[test]
