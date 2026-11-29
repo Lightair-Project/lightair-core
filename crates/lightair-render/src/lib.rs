@@ -38,4 +38,5 @@ pub mod surface;
 pub mod texture;
 pub mod thumbs;
 pub mod timeline;
+pub mod tracking;
 pub mod zoom;
