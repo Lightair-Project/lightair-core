@@ -200,7 +200,7 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
     use lightair_render::sequence::{VoiceClean, VolumeKey};
     use lightair_render::sound;
     let dir = tempfile::tempdir().unwrap();
-    sound::set_cache(dir.path().join("cache"));
+    crate::sound_cache();
     let Some(video) = lavfi(dir.path(), "v.mp4", "color=c=red:s=320x180:r=30:d=4") else {
         eprintln!("FFmpeg isn't installed; skipping");
         return;
@@ -282,7 +282,7 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
 #[test]
 fn proxies_and_filmstrips() {
     let dir = tempfile::tempdir().unwrap();
-    lightair_render::sound::set_cache(dir.path().join("cache"));
+    crate::sound_cache();
     let Some(big) = lavfi(dir.path(), "big.mp4", "testsrc2=s=2560x1440:r=30:d=3") else {
         eprintln!("FFmpeg isn't installed; skipping");
         return;
@@ -367,6 +367,7 @@ fn music_ducks_under_voices() {
         );
         p
     };
+    crate::sound_cache();
     let (voice, music) = (tone("voice.wav", 300, 2), tone("music.wav", 800, 6));
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();

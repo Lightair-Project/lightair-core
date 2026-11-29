@@ -1,5 +1,7 @@
 //! macOS: previews presented into a `CAMetalLayer` (what a phone's player shows, and a window's
 //! could): drawn there, nothing read back, the layer's drawable the preview's size. Needs a GPU.
+//! Its own test program, so no other test loads the GPU meanwhile: under load, configuring the
+//! layer's surface can time out waiting for the GPU, and the layer is then refused.
 
 #![cfg(target_os = "macos")]
 
