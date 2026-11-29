@@ -2703,8 +2703,9 @@ impl Project {
     /// Makes the clips `clips` of a canvas (or a compound) one compound clip: they move, as
     /// they were placed and on tracks as theirs were, into a new compound named `name` (the
     /// canvas's size, rate and background), and a clip playing it takes their place, from the
-    /// first one's start to the last one's end, on the lowest video track they were on (or a
-    /// free one). The compound's id and the new clip's.
+    /// first one's start to the last one's end: on the lowest video track they were on (or a
+    /// free one) when any of them is a picture, else, sound alone, on the highest audio track
+    /// they were on (or a free one, or a new one below). The compound's id and the new clip's.
     pub fn make_compound(&mut self, canvas: Id, clips: &[Id], name: &str) -> Option<(Id, Id)> {
         let mut s = self.seq_mut(canvas)?;
         let mut picked: Vec<(usize, Clip)> = Vec::new();
@@ -2738,11 +2739,21 @@ impl Project {
         for (_, c) in &picked {
             s.remove(c.id);
         }
-        let lowest_video = used.iter().rev().copied().find(|t| s.tracks[*t].kind == TrackKind::Video);
+        // with a picture among them it goes on the lowest video track they were on; sound alone, on
+        // the highest audio track they were on (a free one, else a new one), where it sounds
+        let kind = if used.iter().any(|t| s.tracks[*t].kind == TrackKind::Video) {
+            TrackKind::Video
+        } else {
+            TrackKind::Audio
+        };
+        let preferred = match kind {
+            TrackKind::Video => used.iter().rev().copied().find(|t| s.tracks[*t].kind == TrackKind::Video),
+            TrackKind::Audio => used.iter().copied().find(|t| s.tracks[*t].kind == TrackKind::Audio),
+        };
         let mut clip = Clip::new(Id::nil(), start, end - start);
         let compound = Canvas { id: Id::new(), name: name.into(), sequence: nested, extra: Default::default() };
         clip.compound = Some(compound.id);
-        let t = s.free_track(TrackKind::Video, lowest_video, start, end);
+        let t = s.free_track(kind, preferred, start, end);
         let clip_id = clip.id;
         s.tracks[t].clips.push(clip);
         s.tracks[t].sort();
