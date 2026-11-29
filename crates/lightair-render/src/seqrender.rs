@@ -36,6 +36,10 @@ struct Pic {
     mask: Option<u64>,
     /// A picture that comes premultiplied, drawn as pictures are (a compound's frame).
     unpremultiply: bool,
+    /// Its 3D tilt (degrees).
+    tilt: (f32, f32),
+    /// An adjustment layer: drawn from what's under it.
+    adjust: bool,
 }
 
 /// How a transition draws one of its two clips: faded, moved (frame widths and heights),
@@ -526,6 +530,8 @@ impl SequenceRenderer {
             key: None,
             mask: None,
             unpremultiply: false,
+            tilt: (0.0, 0.0),
+            adjust: false,
         }
     }
 
@@ -553,6 +559,8 @@ impl SequenceRenderer {
             key: None,
             mask: None,
             unpremultiply: false,
+            tilt: (0.0, 0.0),
+            adjust: false,
         };
         let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
         match &self.seq.background {
@@ -600,6 +608,8 @@ impl SequenceRenderer {
                     key: None,
                     mask: None,
                     unpremultiply: false,
+                    tilt: (0.0, 0.0),
+                    adjust: false,
                 }]
             }
         }
@@ -665,6 +675,10 @@ impl SequenceRenderer {
 
     /// One clip as a layer at `t`, with its animations, shifted by a transition.
     fn layer_of(&mut self, clip: &Clip, t: u64, sh: Shift, out: &mut Vec<Pic>) {
+        let track = self.seq.find(clip.id).map(|(i, _)| self.seq.tracks[i].clone());
+        if clip.adjustment {
+            return self.adjustment_of(clip, track.as_ref(), t, sh, out);
+        }
         let Some((picture, size, premultiplied)) = self.picture(clip, t) else { return };
         let media = match clip.compound.and_then(|id| self.compounds.iter().find(|c| c.id == id)) {
             Some(c) => Some(Media::sized(c.sequence.size)),
@@ -720,7 +734,13 @@ impl SequenceRenderer {
         let rotation = tr.rotation + m.rotation + sh.spin;
         let k = self.k();
         self.placed.push(Placed { clip: clip.id, center, size: (draw.0 * grow, draw.1 * grow), rotation });
+        // the clip's filter and effects, then its track's
         let mut filter = clip.filter_at(t);
+        let mut effects = clip.effects_at(t);
+        if let Some(tr) = &track {
+            filter = filter.then(&tr.filter);
+            effects.extend(tr.effects.iter().cloned());
+        }
         filter.blur = (filter.blur + m.blur + sh.blur).min(1.0);
         // its masks, drawn once while they stay as they are
         let masks = clip.masks_at(t);
@@ -742,7 +762,7 @@ impl SequenceRenderer {
             premultiplied,
             filter,
             masks: clip.hidden.clone(),
-            effects: clip.effects_at(t),
+            effects,
             time: t.saturating_sub(clip.start_ms) as f32 / 1000.0,
             uv,
             cut,
@@ -750,6 +770,58 @@ impl SequenceRenderer {
             key: clip.key_at(t),
             mask,
             unpremultiply: clip.compound.is_some(),
+            tilt: clip.tilt_at(t),
+            adjust: false,
+        });
+    }
+
+    /// An adjustment layer at `t`: the whole frame drawn so far, through its filter, effects,
+    /// masks, blend mode and opacity (faded in and out, and by a transition, as clips are).
+    fn adjustment_of(
+        &mut self,
+        clip: &Clip,
+        track: Option<&crate::sequence::Track>,
+        t: u64,
+        sh: Shift,
+        out: &mut Vec<Pic>,
+    ) {
+        let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
+        let mut filter = clip.filter_at(t);
+        let mut effects = clip.effects_at(t);
+        if let Some(tr) = track {
+            filter = filter.then(&tr.filter);
+            effects.extend(tr.effects.iter().cloned());
+        }
+        let masks = clip.masks_at(t);
+        let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, self.out));
+        if let Some(id) = mask
+            && !self.mask_images.contains_key(&id)
+            && let Some(img) = crate::mask::draw(&masks, self.out)
+        {
+            self.mask_images.insert(id, img);
+        }
+        let m = clip.motion_at(t);
+        out.push(Pic {
+            picture: Picture::Rgba(Vec::new()),
+            size: self.out,
+            center: (ow / 2.0, oh / 2.0),
+            draw: (ow, oh),
+            rotation: 0.0,
+            opacity: clip.transform_at(t).opacity * sh.opacity * m.opacity * clip.fade_at(t),
+            premultiplied: false,
+            filter,
+            masks: Vec::new(),
+            effects,
+            time: t.saturating_sub(clip.start_ms) as f32 / 1000.0,
+            uv: (0.0, 0.0, 1.0, 1.0),
+            cut: None,
+            blend: clip.blend,
+            key: None,
+            mask,
+            // what's under it comes premultiplied
+            unpremultiply: true,
+            tilt: (0.0, 0.0),
+            adjust: true,
         });
     }
 
@@ -907,7 +979,7 @@ impl SequenceRenderer {
         if let Some(v) = self.canvas_view(t).filter(|v| v.scale > 1.0001) {
             let (rx, ry, _, _) = v.rect();
             let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
-            for p in &mut pics {
+            for p in pics.iter_mut().filter(|p| !p.adjust) {
                 p.center = ((p.center.0 - rx * ow) * v.scale, (p.center.1 - ry * oh) * v.scale);
                 p.draw = (p.draw.0 * v.scale, p.draw.1 * v.scale);
             }
@@ -921,6 +993,7 @@ impl SequenceRenderer {
             .iter()
             .map(|p| Layer {
                 pixels: match &p.picture {
+                    _ if p.adjust => Pixels::Backdrop,
                     Picture::Rgba(b) => Pixels::Rgba(b),
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
                     Picture::Buffer(b) => Pixels::Buffer(b),
@@ -938,7 +1011,7 @@ impl SequenceRenderer {
                 time: p.time,
                 uv: p.uv,
                 cut: p.cut,
-                tilt: (0.0, 0.0),
+                tilt: p.tilt,
                 keep: None,
                 bounds: None,
                 blend: p.blend,

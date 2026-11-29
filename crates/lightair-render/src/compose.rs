@@ -76,10 +76,10 @@ fn vs(@builtin(vertex_index) i: u32) -> V {
     out.pos = vec4(p.x / u.out_size.x * 2.0 - 1.0, 1.0 - p.y / u.out_size.y * 2.0, 0.0, 1.0);
     out.local = local;
     out.px = p;
-    // a picture layer tilted in 3D, with perspective (as Lightair's libobs transform filter):
+    // a picture or made layer tilted in 3D, with perspective (as Lightair's libobs transform filter):
     // around the horizontal axis, then the vertical, the eye two picture-sizes away
     let tilt = u.dir_shadow.xy;
-    if (u.mode.x > 2.5 && abs(tilt.x) + abs(tilt.y) > 0.0001) {
+    if (u.mode.x > 1.5 && u.mode.x < 4.5 && abs(tilt.x) + abs(tilt.y) > 0.0001) {
         let q = (local - vec2(0.5, 0.5)) * u.rect.zw;
         let y1 = q.y * cos(tilt.x);
         let z1 = q.y * sin(tilt.x);
@@ -425,6 +425,9 @@ pub enum Pixels<'a> {
     /// `Bgra8Unorm` holding sRGB-encoded colours (as uploaded bytes are), with
     /// `TEXTURE_BINDING`. A phone's camera frames converted on the GPU, pictures made once.
     Texture(&'a wgpu::Texture),
+    /// What's been drawn under it so far: an adjustment layer, its filter, effects, masks and
+    /// opacity applied to everything below.
+    Backdrop,
 }
 
 pub struct Layer<'a> {
@@ -490,6 +493,8 @@ enum Tex {
     Slot(usize),
     /// A slot's picture through its effects.
     Fx(usize),
+    /// What's been drawn so far (an adjustment layer).
+    Backdrop,
 }
 
 pub struct Compositor {
@@ -526,6 +531,9 @@ pub struct Compositor {
     /// Clip effects, made when first used, and each slot's picture through its effects.
     fx: Option<crate::fx::Fx>,
     fx_out: Vec<Option<wgpu::Texture>>,
+    /// Adjustment layers' effects and time, by layer, run on what's drawn under them as the frame
+    /// is drawn.
+    adjust: Vec<Option<(Vec<crate::sequence::ClipEffect>, f32)>>,
     /// macOS: frames drawn into an IOSurface for the window (no read back).
     #[cfg(target_os = "macos")]
     surface: Option<crate::surface::Target>,
@@ -925,6 +933,7 @@ impl Compositor {
             keep: false,
             fx: None,
             fx_out: Vec::new(),
+            adjust: Vec::new(),
             #[cfg(target_os = "macos")]
             surface: None,
             #[cfg(target_os = "macos")]
@@ -1167,6 +1176,14 @@ impl Compositor {
                     self.imported.insert(i);
                     continue;
                 }
+                Pixels::Backdrop => {
+                    // no picture of its own: its slot keeps its place
+                    if i >= self.slots.len() {
+                        self.slots.push((self.blank.clone(), (1, 1)));
+                        self.imported.insert(i);
+                    }
+                    continue;
+                }
             };
             let imported = self.imported.remove(&i);
             if !imported && self.slots.get(i).is_some_and(|(_, s)| *s == l.size) {
@@ -1182,14 +1199,17 @@ impl Compositor {
         }
         // effects, on the GPU, before they're drawn
         self.fx_out.clear();
+        self.adjust.clear();
         for (i, l) in layers.iter().enumerate() {
-            let out = if l.effects.iter().any(|e| e.on) {
+            let backdrop = matches!(l.pixels, Pixels::Backdrop);
+            let out = if !backdrop && l.effects.iter().any(|e| e.on) {
                 let fx = self.fx.get_or_insert_with(|| crate::fx::Fx::new(&self.device, &self.queue));
-                fx.run(&self.slots[i].0, l.size, l.effects, l.time)
+                fx.run(&self.slots[i].0, l.size, l.effects, l.time, i)
             } else {
                 None
             };
             self.fx_out.push(out);
+            self.adjust.push((backdrop && l.effects.iter().any(|e| e.on)).then(|| (l.effects.to_vec(), l.time)));
         }
         // masks, uploaded once each (those no layer uses any more let go)
         for m in layers.iter().filter_map(|l| l.mask) {
@@ -1279,7 +1299,14 @@ impl Compositor {
                     }
                     _ => {}
                 }
-                (u, if self.fx_out[i].is_some() { Tex::Fx(i) } else { Tex::Slot(i) }, l.mask.map(|m| m.id))
+                let tex = if matches!(l.pixels, Pixels::Backdrop) {
+                    Tex::Backdrop
+                } else if self.fx_out[i].is_some() {
+                    Tex::Fx(i)
+                } else {
+                    Tex::Slot(i)
+                };
+                (u, tex, l.mask.map(|m| m.id))
             })
             .collect();
         self.draw(draws)
@@ -1431,6 +1458,40 @@ impl Compositor {
 
     /// Draws, then reads the frame back: RGBA (BGRA for a BGRA compositor), top row first;
     /// nothing when it draws into an IOSurface.
+    /// A draw's bind group: its uniforms, its picture, what's under it, its mask.
+    fn bind(
+        &self,
+        u: &[f32; U_LEN],
+        tex: &wgpu::Texture,
+        back: &wgpu::Texture,
+        mask: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (u.len() * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bytes: Vec<u8> = u.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.queue.write_buffer(&buffer, 0, &bytes);
+        let (tv, bv, mv) = (
+            tex.create_view(&Default::default()),
+            back.create_view(&Default::default()),
+            mask.create_view(&Default::default()),
+        );
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tv) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&bv) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mv) },
+            ],
+        })
+    }
+
     fn draw(&mut self, draws: Vec<Draw>) -> Vec<u8> {
         // a layer's drawable, when frames are presented into one
         #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -1472,7 +1533,7 @@ impl Compositor {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // a layer with a blend mode reads what's under it: the frame is drawn apart (`work`),
         // copied before each such layer (`back`), then put on the target
-        let blends = draws.iter().any(|(u, _, _)| u[64] > 0.5);
+        let blends = draws.iter().any(|(u, t, _)| u[64] > 0.5 || matches!(t, Tex::Backdrop));
         if blends && self.work.as_ref().is_none_or(|(w, _)| (w.width(), w.height()) != self.size) {
             let make = || {
                 self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1491,34 +1552,9 @@ impl Compositor {
             };
             self.work = Some((make(), make()));
         }
-        let group = |u: &[f32; U_LEN], tex: &wgpu::Texture, back: &wgpu::Texture, mask: &wgpu::Texture| {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: (u.len() * 4) as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bytes: Vec<u8> = u.iter().flat_map(|v| v.to_le_bytes()).collect();
-            self.queue.write_buffer(&buffer, 0, &bytes);
-            let (tv, bv, mv) = (
-                tex.create_view(&Default::default()),
-                back.create_view(&Default::default()),
-                mask.create_view(&Default::default()),
-            );
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tv) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&bv) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mv) },
-                ],
-            })
-        };
-        let back = self.work.as_ref().filter(|_| blends).map_or(&self.blank, |(_, b)| b);
-        let groups: Vec<(wgpu::BindGroup, bool)> = draws
+        let back = self.work.as_ref().filter(|_| blends).map_or(&self.blank, |(_, b)| b).clone();
+        // (an adjustment layer's group is made as it's drawn: its picture is what's under it)
+        let groups: Vec<Option<(wgpu::BindGroup, bool)>> = draws
             .iter()
             .map(|(u, t, m)| {
                 let tex = match t {
@@ -1527,10 +1563,11 @@ impl Compositor {
                     Tex::Slot(i) => self.slots.get(*i).map_or(&self.blank, |(t, _)| t),
                     Tex::Fx(i) => self.fx_out.get(*i).and_then(Option::as_ref).unwrap_or(&self.blank),
                     Tex::Blank => &self.blank,
+                    Tex::Backdrop => return None,
                 };
                 let mask = m.and_then(|id| self.mask_tex.get(&id)).unwrap_or(&self.blank);
                 let blended = u[64] > 0.5;
-                (group(u, tex, if blended { back } else { &self.blank }, mask), blended)
+                Some((self.bind(u, tex, if blended { &back } else { &self.blank }, mask), blended))
             })
             .collect();
         let clear = if self.transparent { wgpu::Color::TRANSPARENT } else { wgpu::Color::BLACK };
@@ -1552,44 +1589,67 @@ impl Compositor {
                     })
                     .forget_lifetime()
             };
-        match self.work.as_ref().filter(|_| blends) {
+        match self.work.clone().filter(|_| blends) {
             None => {
                 let mut p = pass(&mut encoder, &view, wgpu::LoadOp::Clear(clear));
                 p.set_pipeline(&self.pipeline);
-                for (g, _) in &groups {
+                for (g, _) in groups.iter().flatten() {
                     p.set_bind_group(0, g, &[]);
                     p.draw(0..6, 0..1);
                 }
             }
             Some((work, back)) => {
                 let wv = work.create_view(&Default::default());
+                let extent = wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 };
                 let mut load = wgpu::LoadOp::Clear(clear);
                 let mut at = 0;
                 while at < groups.len() {
-                    if groups[at].1 {
-                        // what's drawn so far, for the blended layer to read
+                    let apart = groups[at].as_ref().is_none_or(|(_, blended)| *blended);
+                    if apart {
+                        // what's drawn so far, for the layer to read
                         if matches!(load, wgpu::LoadOp::Clear(_)) {
                             drop(pass(&mut encoder, &wv, load));
                             load = wgpu::LoadOp::Load;
                         }
-                        encoder.copy_texture_to_texture(
-                            work.as_image_copy(),
-                            back.as_image_copy(),
-                            wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 },
-                        );
+                        encoder.copy_texture_to_texture(work.as_image_copy(), back.as_image_copy(), extent);
+                        let (u, _, m) = &draws[at];
+                        let made;
+                        let group = match &groups[at] {
+                            Some((g, _)) => g,
+                            None => {
+                                // an adjustment layer: its effects on what's under it, then that
+                                // drawn over it (the work so far submitted first, so they see it)
+                                let mut picture = back.clone();
+                                if let Some((effects, time)) = self.adjust.get(at).cloned().flatten() {
+                                    let done = std::mem::replace(
+                                        &mut encoder,
+                                        self.device.create_command_encoder(&Default::default()),
+                                    );
+                                    self.queue.submit([done.finish()]);
+                                    let fx =
+                                        self.fx.get_or_insert_with(|| crate::fx::Fx::new(&self.device, &self.queue));
+                                    if let Some(out) = fx.run(&back, self.size, &effects, time, 10_000 + at) {
+                                        picture = out;
+                                    }
+                                }
+                                let mask = m.and_then(|id| self.mask_tex.get(&id)).unwrap_or(&self.blank);
+                                made = self.bind(u, &picture, &back, mask);
+                                &made
+                            }
+                        };
                         let mut p = pass(&mut encoder, &wv, load);
-                        p.set_pipeline(&self.pipeline_replace);
-                        p.set_bind_group(0, &groups[at].0, &[]);
+                        p.set_pipeline(if u[64] > 0.5 { &self.pipeline_replace } else { &self.pipeline });
+                        p.set_bind_group(0, group, &[]);
                         p.draw(0..6, 0..1);
                         at += 1;
                         continue;
                     }
-                    // the layers up to the next blended one, laid over
+                    // the layers up to the next one drawn apart, laid over
                     let mut p = pass(&mut encoder, &wv, load);
                     load = wgpu::LoadOp::Load;
                     p.set_pipeline(&self.pipeline);
-                    while at < groups.len() && !groups[at].1 {
-                        p.set_bind_group(0, &groups[at].0, &[]);
+                    while let Some(Some((g, false))) = groups.get(at) {
+                        p.set_bind_group(0, g, &[]);
                         p.draw(0..6, 0..1);
                         at += 1;
                     }
@@ -1601,7 +1661,7 @@ impl Compositor {
                 u[4..8].copy_from_slice(&[0.0, 0.0, ow, oh]);
                 u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
                 u[12..16].copy_from_slice(&[5.0, 0.0, 1.0, 0.0]);
-                let copy = group(&u, work, &self.blank, &self.blank);
+                let copy = self.bind(&u, &work, &self.blank, &self.blank);
                 let mut p = pass(&mut encoder, &view, wgpu::LoadOp::Clear(clear));
                 p.set_pipeline(&self.pipeline_replace);
                 p.set_bind_group(0, &copy, &[]);

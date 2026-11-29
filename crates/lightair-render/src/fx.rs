@@ -248,7 +248,9 @@ pub struct Fx {
     linear: wgpu::Sampler,
     point: wgpu::Sampler,
     /// Three targets per size, passes going round them (never writing what they read).
-    targets: HashMap<(u32, u32), [wgpu::Texture; 3]>,
+    /// Each run's textures, by its picture's size and its slot (the layer it's for: two layers
+    /// of one size in a frame keep their results apart).
+    targets: HashMap<((u32, u32), usize), [wgpu::Texture; 3]>,
     /// "fx.lut": its pipeline and layout (made when first used), and the tables read, by file.
     lut: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     luts: HashMap<std::path::PathBuf, Lut>,
@@ -544,14 +546,16 @@ impl Fx {
         &self.pipelines[entry]
     }
 
-    /// Runs `effects` (those switched on and known) on `input` (`size`) at `time` seconds: the
-    /// texture holding the result, or `None` when there was nothing to run.
+    /// Runs `effects` (those switched on and known) on `input` (`size`) at `time` seconds into
+    /// `slot`'s textures (one per layer of a frame): the texture holding the result, or `None`
+    /// when there was nothing to run.
     pub fn run(
         &mut self,
         input: &wgpu::Texture,
         size: (u32, u32),
         effects: &[ClipEffect],
         time: f32,
+        slot: usize,
     ) -> Option<wgpu::Texture> {
         let runs: Vec<Run> = effects
             .iter()
@@ -575,7 +579,7 @@ impl Fx {
         if runs.is_empty() {
             return None;
         }
-        let targets = self.targets.entry(size).or_insert_with(|| {
+        let targets = self.targets.entry((size, slot)).or_insert_with(|| {
             let make = || {
                 self.device.create_texture(&wgpu::TextureDescriptor {
                     label: None,

@@ -465,6 +465,19 @@ impl Filter {
     pub fn is_none(&self) -> bool {
         *self == Filter::default()
     }
+
+    /// This filter, then `next` (a track's after a clip's own): brightness, warmth, vignette and
+    /// blur add up, contrast and saturation multiply.
+    pub fn then(&self, next: &Filter) -> Filter {
+        Filter {
+            brightness: (self.brightness + next.brightness).clamp(-1.0, 1.0),
+            contrast: self.contrast * next.contrast,
+            saturation: self.saturation * next.saturation,
+            temperature: (self.temperature + next.temperature).clamp(-1.0, 1.0),
+            vignette: (self.vignette + next.vignette).min(1.0),
+            blur: (self.blur + next.blur).min(1.0),
+        }
+    }
 }
 
 /// The transform at a moment of a clip (from its start, timeline time).
@@ -570,6 +583,19 @@ pub struct Clip {
     /// and sound, as a medium (`media` unused; `in_ms`/`out_ms` its stretch of the compound).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compound: Option<Id>,
+    /// Its picture tilted in 3D, with perspective (degrees): around the horizontal axis
+    /// (positive: the bottom recedes), then the vertical (positive: the left side recedes); with
+    /// `rotation` the turn in the picture's plane. Keyable: `tilt.x`, `tilt.y`.
+    #[serde(default, skip_serializing_if = "is_untilted")]
+    pub tilt: (f32, f32),
+    /// An adjustment layer: no picture of its own; its filter, effects, masks, blend mode and
+    /// opacity apply to everything under it (the tracks below, as drawn so far).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adjustment: bool,
+}
+
+fn is_untilted(t: &(f32, f32)) -> bool {
+    *t == (0.0, 0.0)
 }
 
 fn is_uncropped(c: &(f32, f32, f32, f32)) -> bool {
@@ -947,6 +973,8 @@ impl Clip {
             key: None,
             masks: Vec::new(),
             compound: None,
+            tilt: (0.0, 0.0),
+            adjustment: false,
         }
     }
 
@@ -1101,6 +1129,12 @@ pub struct Track {
     /// The name it was given (none: named for what's on it, as the editors show it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Effects from the catalog on every clip of the track, after each clip's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<ClipEffect>,
+    /// A colour filter on every clip of the track, after each clip's own.
+    #[serde(default, skip_serializing_if = "Filter::is_none")]
+    pub filter: Filter,
     /// Its fader (dB; 0: as its clips are).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub gain_db: f32,
@@ -1133,6 +1167,8 @@ impl Track {
             captions: false,
             height: None,
             name: None,
+            effects: Vec::new(),
+            filter: Filter::default(),
             gain_db: 0.0,
             pan: 0.0,
             solo: false,
@@ -1532,6 +1568,24 @@ impl Sequence {
                 self.tracks.len() - 1
             }
         }
+    }
+
+    /// Places an adjustment layer at `start` for `len` on the top free video track (a new one at
+    /// the top if none is), so it applies to everything under it; its id.
+    pub fn place_adjustment(&mut self, start: u64, len: u64) -> Id {
+        let mut clip = Clip::new(Id::nil(), start, len.max(100));
+        clip.adjustment = true;
+        let t = match self.tracks.iter().position(|t| t.kind == TrackKind::Video && t.free(start, start + len, None)) {
+            Some(0) => 0,
+            _ => {
+                self.tracks.insert(0, Track::new(TrackKind::Video));
+                0
+            }
+        };
+        let id = clip.id;
+        self.tracks[t].clips.push(clip);
+        self.tracks[t].sort();
+        id
     }
 
     /// Places generated content (text, a shape) at `start` for `len` on the top free video track
@@ -2130,6 +2184,7 @@ impl SeqMut<'_> {
             blend: BlendMode::Normal,
             key: None,
             masks: Vec::new(),
+            tilt: (0.0, 0.0),
             ..cl
         };
         let id = sound.id;

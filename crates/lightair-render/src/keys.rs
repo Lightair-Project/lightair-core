@@ -6,7 +6,8 @@
 //! "saturation", "temperature", "vignette", "blur"; "crop.l", "crop.t", "crop.r", "crop.b";
 //! "fx.<id>.<setting>" (the clip's effect with that id); "key.similarity", "key.smoothness",
 //! "key.spill", "key.low", "key.high", "key.softness" (its key); "mask.<id>.x", ".y", ".w",
-//! ".h", ".rotation", ".feather", ".opacity" (its mask with that id); text and shape properties
+//! ".h", ".rotation", ".feather", ".opacity" (its mask with that id); "tilt.x", "tilt.y" (its 3D
+//! tilt); "speed" (a speed ramp); text and shape properties
 //! ([`Clip::content_at`]). Each key says how the value moves on to the next ([`Ease`]).
 
 use std::collections::BTreeMap;
@@ -289,6 +290,11 @@ impl Clip {
             self.prop_at("crop.r", t, c.2),
             self.prop_at("crop.b", t, c.3),
         )
+    }
+
+    /// Its 3D tilt at `t` (degrees).
+    pub fn tilt_at(&self, t: u64) -> (f32, f32) {
+        (self.prop_at("tilt.x", t, self.tilt.0), self.prop_at("tilt.y", t, self.tilt.1))
     }
 
     /// Its key at `t` (keyed numbers at their values there).
