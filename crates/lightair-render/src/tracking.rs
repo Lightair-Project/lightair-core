@@ -102,57 +102,140 @@ fn search(
 }
 
 /// Follows `region` (centre x, y and size w, h, fractions of the picture) of a video from
-/// `from_ms` to `to_ms` of the medium, a point every `step_ms`. `progress(fraction)` returns
-/// false to stop (what was tracked so far comes back).
+/// `from_ms` to `to_ms` of the medium (backward when `to_ms` comes first: tracking back from the
+/// middle of a clip), a point every `step_ms`. `progress(fraction)` returns false to stop (what
+/// was tracked so far comes back).
 pub fn track(
+    media: &Media,
+    region: (f32, f32, f32, f32),
+    range: (u64, u64),
+    step_ms: u64,
+    mut progress: impl FnMut(f32) -> bool,
+) -> Result<Vec<TrackPoint>, MediaError> {
+    track_each(media, region, range, step_ms, |_, fraction| progress(fraction))
+}
+
+/// As [`track`], each point handed to `each` as it's found (with how far it's got), so a path
+/// can be drawn as it grows; `each` returns false to stop. The points come in the order tracked
+/// (backward, latest first).
+pub fn track_each(
     media: &Media,
     region: (f32, f32, f32, f32),
     (from_ms, to_ms): (u64, u64),
     step_ms: u64,
-    mut progress: impl FnMut(f32) -> bool,
+    mut each: impl FnMut(&TrackPoint, f32) -> bool,
 ) -> Result<Vec<TrackPoint>, MediaError> {
     let (mw, mh) = (media.width.max(1), media.height.max(1));
     let k = (WIDTH as f32 / mw as f32).min(1.0);
-    let (w, h) = (((mw as f32 * k) as u32).max(16) & !1, ((mh as f32 * k) as u32).max(16) & !1);
+    let size = (((mw as f32 * k) as u32).max(16) & !1, ((mh as f32 * k) as u32).max(16) & !1);
     let step_ms = step_ms.max(10);
-    let mut reader = media::backend().video(&media.path, from_ms, 1000.0 / step_ms as f64, (w, h))?;
-    let (w, h) = (w as usize, h as usize);
-    let tw = ((region.2 * w as f32) as usize).clamp(8, w - 2) & !1;
-    let th = ((region.3 * h as f32) as usize).clamp(8, h - 2) & !1;
-    let mut x = ((region.0 * w as f32) as isize - tw as isize / 2).clamp(0, (w - tw) as isize);
-    let mut y = ((region.1 * h as f32) as isize - th as isize / 2).clamp(0, (h - th) as isize);
-    // its speed (pixels a step), smoothed: where to look next
-    let (mut vx, mut vy) = (0f32, 0f32);
-    let mut buf = Vec::new();
+    let fps = 1000.0 / step_ms as f64;
+    let span = from_ms.abs_diff(to_ms).max(1);
+    let mut tracker = Tracker::new(region, (size.0 as usize, size.1 as usize));
     let mut out = Vec::new();
-    let (mut anchor, mut learnt): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
-    // how far it may have moved past the prediction: the region's size, at least a tenth of the frame
-    let radius = (tw.max(th) as isize).max((w / 10) as isize);
-    let span = to_ms.saturating_sub(from_ms).max(1);
-    while reader.next(&mut buf) {
-        let at = reader.next_ms().saturating_sub(step_ms).max(from_ms);
-        if at > to_ms {
+    let mut buf = Vec::new();
+    // a frame tracked; false to stop
+    let mut take = |tracker: &mut Tracker, rgba: &[u8], at: u64, out: &mut Vec<TrackPoint>| -> bool {
+        let p = tracker.step(rgba, at);
+        out.push(p);
+        each(&p, (at.abs_diff(from_ms) as f32 / span as f32).min(1.0))
+    };
+    if to_ms >= from_ms {
+        let mut reader = media::backend().video(&media.path, from_ms, fps, size)?;
+        while reader.next(&mut buf) {
+            let at = reader.next_ms().saturating_sub(step_ms).max(from_ms);
+            if at > to_ms || !take(&mut tracker, &buf, at, &mut out) {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+    // backward: video only reads forward, so stretches of 30 frames are read from the end back,
+    // each tracked latest first
+    let chunk = step_ms * 30;
+    let mut end = from_ms;
+    let mut first = true;
+    loop {
+        let start = end.saturating_sub(chunk).max(to_ms);
+        let mut reader = media::backend().video(&media.path, start, fps, size)?;
+        let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
+        while reader.next(&mut buf) {
+            let at = reader.next_ms().saturating_sub(step_ms).max(start);
+            // (the stretch's end belongs to the stretch after it, but for the very first)
+            if at > end || (at == end && !first) {
+                break;
+            }
+            frames.push((at, std::mem::take(&mut buf)));
+        }
+        first = false;
+        for (at, rgba) in frames.iter().rev() {
+            if !take(&mut tracker, rgba, *at, &mut out) {
+                return Ok(out);
+            }
+        }
+        if start <= to_ms || frames.is_empty() {
             break;
         }
-        let frame = Frame::of(&buf, w, h);
-        if anchor.is_empty() {
-            anchor = normalised(&frame.patch(x as usize, y as usize, tw, th));
-            learnt = anchor.clone();
-            out.push(TrackPoint {
-                at_ms: at,
-                x: (x as f32 + tw as f32 / 2.0) / w as f32,
-                y: (y as f32 + th as f32 / 2.0) / h as f32,
-                confidence: 1.0,
-            });
-            continue;
+        end = start;
+    }
+    Ok(out)
+}
+
+/// The tracker's state from frame to frame: where the region is, how fast it's moving, the first
+/// frame's look and what it has learnt since.
+struct Tracker {
+    w: usize,
+    h: usize,
+    tw: usize,
+    th: usize,
+    x: isize,
+    y: isize,
+    vx: f32,
+    vy: f32,
+    radius: isize,
+    anchor: Vec<f32>,
+    learnt: Vec<f32>,
+}
+
+impl Tracker {
+    fn new(region: (f32, f32, f32, f32), (w, h): (usize, usize)) -> Tracker {
+        let tw = ((region.2 * w as f32) as usize).clamp(8, w - 2) & !1;
+        let th = ((region.3 * h as f32) as usize).clamp(8, h - 2) & !1;
+        Tracker {
+            w,
+            h,
+            tw,
+            th,
+            x: ((region.0 * w as f32) as isize - tw as isize / 2).clamp(0, (w - tw) as isize),
+            y: ((region.1 * h as f32) as isize - th as isize / 2).clamp(0, (h - th) as isize),
+            vx: 0.0,
+            vy: 0.0,
+            // how far it may have moved past the prediction: the region's size, at least a tenth
+            // of the frame
+            radius: (tw.max(th) as isize).max((w / 10) as isize),
+            anchor: Vec::new(),
+            learnt: Vec::new(),
         }
-        let (px, py) = (x + vx.round() as isize, y + vy.round() as isize);
+    }
+
+    /// The region found in the next frame (RGBA), at `at` ms of the medium.
+    fn step(&mut self, rgba: &[u8], at: u64) -> TrackPoint {
+        let (w, h, tw, th) = (self.w, self.h, self.tw, self.th);
+        let frame = Frame::of(rgba, w, h);
+        let centre = |x: f32, y: f32| ((x + tw as f32 / 2.0) / w as f32, (y + th as f32 / 2.0) / h as f32);
+        if self.anchor.is_empty() {
+            self.anchor = normalised(&frame.patch(self.x as usize, self.y as usize, tw, th));
+            self.learnt = self.anchor.clone();
+            let (x, y) = centre(self.x as f32, self.y as f32);
+            return TrackPoint { at_ms: at, x, y, confidence: 1.0 };
+        }
+        let (px, py) = (self.x + self.vx.round() as isize, self.y + self.vy.round() as isize);
         // coarse: half size, over the whole window
         let small = frame.half();
-        let (sl, sa) = (half_template(&learnt, tw, th), half_template(&anchor, tw, th));
-        let (cx, cy, _) = search(&small, (&sl, &sa), (tw / 2, th / 2), (px / 2, py / 2), radius / 2);
+        let (sl, sa) = (half_template(&self.learnt, tw, th), half_template(&self.anchor, tw, th));
+        let (cx, cy, _) = search(&small, (&sl, &sa), (tw / 2, th / 2), (px / 2, py / 2), self.radius / 2);
         // fine: full size around it
-        let (bx, by, score) = search(&frame, (&learnt, &anchor), (tw, th), (cx * 2, cy * 2), 3);
+        let (bx, by, score) = search(&frame, (&self.learnt, &self.anchor), (tw, th), (cx * 2, cy * 2), 3);
         // a fraction of a pixel: a parabola through the scores either side
         let sub = |a: f32, b: f32, c: f32| {
             let d = a - 2.0 * b + c;
@@ -163,34 +246,25 @@ pub fn track(
             if qx < 0 || qy < 0 || qx as usize + tw > w || qy as usize + th > h {
                 score
             } else {
-                likeness(&frame, &learnt, &anchor, qx as usize, qy as usize, tw, th)
+                likeness(&frame, &self.learnt, &self.anchor, qx as usize, qy as usize, tw, th)
             }
         };
         let fx = sub(at_xy(-1, 0), score, at_xy(1, 0));
         let fy = sub(at_xy(0, -1), score, at_xy(0, 1));
-        vx = 0.6 * vx + 0.4 * (bx - x) as f32;
-        vy = 0.6 * vy + 0.4 * (by - y) as f32;
-        (x, y) = (bx, by);
+        self.vx = 0.6 * self.vx + 0.4 * (bx - self.x) as f32;
+        self.vy = 0.6 * self.vy + 0.4 * (by - self.y) as f32;
+        (self.x, self.y) = (bx, by);
         // learn only from a clear match, held to the first frame's look
         if score > 0.9 {
-            let now = normalised(&frame.patch(x as usize, y as usize, tw, th));
+            let now = normalised(&frame.patch(self.x as usize, self.y as usize, tw, th));
             let blend: Vec<f32> =
-                learnt.iter().zip(&now).zip(&anchor).map(|((t, n), a)| 0.8 * t + 0.1 * n + 0.1 * a).collect();
+                self.learnt.iter().zip(&now).zip(&self.anchor).map(|((t, n), a)| 0.8 * t + 0.1 * n + 0.1 * a).collect();
             let len = blend.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-            learnt = blend.into_iter().map(|v| v / len).collect();
+            self.learnt = blend.into_iter().map(|v| v / len).collect();
         }
-        out.push(TrackPoint {
-            at_ms: at,
-            x: (x as f32 + fx + tw as f32 / 2.0) / w as f32,
-            y: (y as f32 + fy + th as f32 / 2.0) / h as f32,
-            confidence: score,
-        });
-        if !progress(((at - from_ms) as f32 / span as f32).min(1.0)) {
-            return Ok(out);
-        }
+        let (x, y) = centre(self.x as f32 + fx, self.y as f32 + fy);
+        TrackPoint { at_ms: at, x, y, confidence: score }
     }
-    progress(1.0);
-    Ok(out)
 }
 
 /// A normalised template (three channels a pixel) at half size, normalised again.
@@ -210,16 +284,18 @@ fn half_template(t: &[f32], tw: usize, th: usize) -> Vec<f32> {
 }
 
 impl Clip {
-    /// Makes one of its masks follow `points` (tracked on this clip's medium): keys on the
-    /// mask's centre at each point's moment on the timeline (those outside the clip left out),
-    /// keeping the mask where it is now relative to the tracked spot. False without that mask
+    /// Makes one of its masks follow `points` (tracked on this clip's medium, forward or back):
+    /// keys on the mask's centre at each point's moment on the timeline (those outside the clip
+    /// left out), keeping the mask where it is now relative to where tracking started. False without that mask
     /// or any point inside the clip.
     pub fn mask_follow(&mut self, mask: lightair_model::Id, points: &[TrackPoint]) -> bool {
         let Some(m) = self.masks.iter().find(|m| m.id == mask).cloned() else { return false };
-        let inside: Vec<&TrackPoint> =
+        let mut inside: Vec<&TrackPoint> =
             points.iter().filter(|p| p.at_ms >= self.in_ms && p.at_ms < self.out_ms).collect();
-        let Some(first) = inside.first() else { return false };
+        // (where tracking started: the first point given, forward or back)
+        let Some(&first) = inside.first() else { return false };
         let (ox, oy) = (m.x - first.x, m.y - first.y);
+        inside.sort_by_key(|p| p.at_ms);
         let (px, py) = (format!("mask.{mask}.x"), format!("mask.{mask}.y"));
         let keys = |f: &dyn Fn(&TrackPoint) -> f32| -> Vec<crate::keys::Key> {
             inside
@@ -258,7 +334,10 @@ impl SeqMut<'_> {
                 (t, on_canvas(p, t))
             })
             .collect();
+        // (where tracking started: the first point given, forward or back)
         let Some(&(t0, first)) = moments.first() else { return false };
+        let mut moments = moments;
+        moments.sort_by_key(|(t, _)| *t);
         let Some(c) = self.clip_mut(follower) else { return false };
         let now = c.transform_at(t0);
         let (ox, oy) = (now.x - first.0, now.y - first.1);

@@ -76,6 +76,67 @@ pub struct Placed {
     pub size: (f32, f32),
     /// Degrees.
     pub rotation: f32,
+    /// Its 3D tilt (degrees, as `Clip::tilt`).
+    pub tilt: (f32, f32),
+}
+
+impl Placed {
+    /// Its picture's corners in its own turned frame (from its centre, before the turn), tilted
+    /// with the compositor's perspective: top left, top right, bottom right, bottom left.
+    fn tilted(&self) -> [(f32, f32); 4] {
+        let (tx, ty) = (self.tilt.0.to_radians(), self.tilt.1.to_radians());
+        let eye = (self.size.0.max(self.size.1) * 2.0).max(1.0);
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(lx, ly): (f32, f32)| {
+            let (qx, qy) = ((lx - 0.5) * self.size.0, (ly - 0.5) * self.size.1);
+            // around the horizontal axis, then the vertical, the eye two picture-sizes away
+            let (y1, z1) = (qy * tx.cos(), qy * tx.sin());
+            let (x2, z2) = (qx * ty.cos() + z1 * ty.sin(), -qx * ty.sin() + z1 * ty.cos());
+            let w = 1.0 + z2 / eye;
+            (x2 / w, y1 / w)
+        })
+    }
+
+    /// From its own turned frame to result pixels.
+    fn placed(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let a = self.rotation.to_radians();
+        (self.center.0 + x * a.cos() - y * a.sin(), self.center.1 + x * a.sin() + y * a.cos())
+    }
+
+    /// Its picture's four corners, tilted and turned (result pixels: top left, top right, bottom
+    /// right, bottom left). With a tilt, part of that shape can lie outside what's drawn: see
+    /// [`Placed::outline`].
+    pub fn corners(&self) -> [(f32, f32); 4] {
+        self.tilted().map(|p| self.placed(p))
+    }
+
+    /// The outline of what's drawn (result pixels, in order around it): the tilted picture, cut
+    /// where it grows past its own box (as the compositor cuts it), turned. Four points
+    /// untilted; up to eight with a tilt.
+    pub fn outline(&self) -> Vec<(f32, f32)> {
+        let (hw, hh) = (self.size.0 / 2.0, self.size.1 / 2.0);
+        let mut poly: Vec<(f32, f32)> = self.tilted().to_vec();
+        // cut by each side of the box in turn (Sutherland and Hodgman): (along y, which way, how far)
+        for (along_y, sign, limit) in [(false, 1.0, hw), (false, -1.0, hw), (true, 1.0, hh), (true, -1.0, hh)] {
+            let inside = |p: (f32, f32)| limit - sign * if along_y { p.1 } else { p.0 };
+            let mut out = Vec::with_capacity(poly.len() + 2);
+            for i in 0..poly.len() {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                let (da, db) = (inside(a), inside(b));
+                if da >= 0.0 {
+                    out.push(a);
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    let k = da / (da - db);
+                    out.push((a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k));
+                }
+            }
+            poly = out;
+            if poly.is_empty() {
+                break;
+            }
+        }
+        poly.into_iter().map(|p| self.placed(p)).collect()
+    }
 }
 
 /// A take's pointer on the timeline (for zooms that follow it): where its clip is, its source
@@ -754,7 +815,13 @@ impl SequenceRenderer {
         let tr = clip.transform_at(t);
         let rotation = tr.rotation + m.rotation + sh.spin;
         let k = self.k();
-        self.placed.push(Placed { clip: clip.id, center, size: (draw.0 * grow, draw.1 * grow), rotation });
+        self.placed.push(Placed {
+            clip: clip.id,
+            center,
+            size: (draw.0 * grow, draw.1 * grow),
+            rotation,
+            tilt: clip.tilt_at(t),
+        });
         // the clip's filter and effects, then its track's
         let mut filter = clip.filter_at(t);
         let mut effects = clip.effects_at(t);
