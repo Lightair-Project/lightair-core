@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lightair_render::media::{self, Backend, Contents, MediaError, Probe, VideoReader};
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{Media, Sequence};
+use lightair_render::sequence::{Media, Project};
 
 /// `<rrggbb>.solid`: a 2 s, 320×180, 30 fps video of that colour; and a second of silence.
 struct Solid;
@@ -83,12 +83,13 @@ fn media_come_through_the_backend_set() {
     assert!(Media::from_file(Path::new("/nowhere/picture.png")).is_err());
 
     // a sequence of the two, drawn
-    let mut seq = Sequence::new((320, 180), 30);
+    let mut seq_project = Project::new("", (320, 180), 30);
+    let mut seq = seq_project.first_mut();
     for f in [red, blue] {
         let id = seq.add_media(Media::from_file(f).unwrap());
         seq.append(id).unwrap();
     }
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no GPU here ({e}); skipping the drawing");

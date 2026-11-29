@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lightair_render::media::{self, Backend, Contents, MediaError, Probe, VideoReader};
 use lightair_render::mix::Mix;
-use lightair_render::sequence::{Clip, Media, Sequence, Track, TrackKind};
+use lightair_render::sequence::{Clip, Media, Project, Track, TrackKind};
 
 const RATE: u32 = 1_000;
 const HOUR_MS: u64 = 3_600_000;
@@ -60,13 +60,14 @@ fn hour(at_ms: u64) -> f32 {
 #[test]
 fn an_hour_long_source_is_read_where_its_played() {
     media::set_backend(Arc::new(Ramp));
-    let mut s = Sequence::new((320, 180), 30);
+    let mut s_project = Project::new("", (320, 180), 30);
+    let mut s = s_project.first_mut();
     s.tracks.clear();
     let m = Media::from_file(Path::new("/a/talk.ramp")).unwrap();
     let id = s.add_media(m.clone());
     s.tracks.push(Track { clips: vec![Clip::new(id, 0, m.duration_ms)], ..Track::empty(TrackKind::Audio) });
 
-    let mix = Mix::new(&s, RATE).unwrap().unwrap();
+    let mix = Mix::new(s.view(), RATE).unwrap().unwrap();
     // 40 minutes in, across a window's edge (every 10 s): the source's own time, no seam
     let from = 40 * 60_000 - 500;
     let piece = mix.render(from, RATE as usize);

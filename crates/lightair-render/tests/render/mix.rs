@@ -8,7 +8,7 @@ use std::process::Command;
 
 use lightair_render::media;
 use lightair_render::mix::Mix;
-use lightair_render::sequence::{Clip, Media, Sequence, Track, TrackKind};
+use lightair_render::sequence::{Clip, Media, Project, Track, TrackKind};
 
 const RATE: u32 = 48_000;
 
@@ -42,7 +42,8 @@ fn the_rust_mix_matches_ffmpegs() {
         eprintln!("FFmpeg isn't installed; skipping");
         return;
     };
-    let mut s = Sequence::new((320, 180), 30);
+    let mut s_project = Project::new("", (320, 180), 30);
+    let mut s = s_project.first_mut();
     s.tracks.clear();
     for (file, start, edit) in [
         (
@@ -65,12 +66,12 @@ fn the_rust_mix_matches_ffmpegs() {
         s.tracks.push(Track { clips: vec![c], ..Track::empty(TrackKind::Audio) });
     }
 
-    let mut ff = lightair_render::sound::stream(&s, 0, RATE).unwrap().unwrap();
+    let mut ff = lightair_render::sound::stream(s.view(), 0, RATE).unwrap().unwrap();
     let mut bytes = Vec::new();
     ff.stdout.take().unwrap().read_to_end(&mut bytes).unwrap();
     ff.wait().unwrap();
     let theirs: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-    let ours = Mix::new(&s, RATE).unwrap().unwrap().render(0, 5 * RATE as usize);
+    let ours = Mix::new(s.view(), RATE).unwrap().unwrap().render(0, 5 * RATE as usize);
 
     let (a, b) = (loudness(&theirs), loudness(&ours));
     // the same loudness, 100 ms by 100 ms: the music alone, faded voice, ducked, and after

@@ -8,7 +8,7 @@ use std::process::Command;
 use lightair_render::exporter::{AudioCodec, Container, ExportSettings, PRESETS, Rate, VideoCodec};
 use lightair_render::media;
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{Media, Sequence, Transform};
+use lightair_render::sequence::{Media, Project, Transform};
 
 /// ffprobe's word on a file: (video codec, width, height, fps, audio codec, sample rate,
 /// channels, duration ms).
@@ -91,12 +91,13 @@ fn every_kind_of_export() {
             .unwrap()
             .success()
     );
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let r = seq.add_media(Media::from_file(&red).unwrap());
     let t = seq.add_media(Media::from_file(&tone).unwrap());
     seq.append(r).unwrap();
     seq.place(t, 0, None).unwrap();
-    let mut renderer = match SequenceRenderer::new(&seq) {
+    let mut renderer = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
@@ -211,11 +212,12 @@ fn transparent_exports_keep_the_background_see_through() {
             .success()
     );
     // a small red picture in the middle: around it, nothing
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let r = seq.add_media(Media::from_file(&red).unwrap());
     let c = seq.append(r).unwrap();
     seq.clip_mut(c).unwrap().transform = Transform { scale: 0.4, ..Transform::default() };
-    let mut renderer = match SequenceRenderer::new(&seq) {
+    let mut renderer = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");

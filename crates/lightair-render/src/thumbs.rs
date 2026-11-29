@@ -15,7 +15,7 @@ use tiny_skia::{
 use crate::motion::{self, Motion, MotionKind};
 use crate::seqrender::SequenceRenderer;
 use crate::sequence::{
-    Clip, ClipEffect, Filter, Media, Sequence, Track, TrackKind, Transform, Transition, TransitionKind,
+    Clip, ClipEffect, Filter, Media, SeqRef, Sequence, Track, TrackKind, Transform, Transition, TransitionKind,
 };
 
 /// The thumbnails' size.
@@ -173,10 +173,9 @@ fn save(rgba: Vec<u8>, path: &Path) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// A sequence of one picture (with `f` done to its clip), and its clip.
+/// A sequence of one picture (with `f` done to its clip). Its media are the samples'.
 fn one(media: &Media, len: u64, f: impl FnOnce(&mut Clip)) -> Sequence {
     let mut s = Sequence::new(SIZE, 30);
-    s.add_media(media.clone());
     let mut c = Clip::new(media.id, 0, len);
     f(&mut c);
     s.tracks = vec![Track { clips: vec![c], ..Track::empty(TrackKind::Video) }];
@@ -200,12 +199,12 @@ pub fn make(dir: &Path) -> Result<(), String> {
         media.push(m);
     }
     let (sunset, day, backdrop) = (&media[0], &media[1], &media[2]);
-    let mut r = SequenceRenderer::new(&Sequence::new(SIZE, 30)).map_err(|e| e.to_string())?;
+    let mut r = SequenceRenderer::new(SeqRef::new(&media, &Sequence::new(SIZE, 30))).map_err(|e| e.to_string())?;
     let mut shoot = |seq: &Sequence, t: u64, path: &Path| -> Result<(), String> {
         if path.exists() {
             return Ok(());
         }
-        r.set(seq).map_err(|e| e.to_string())?;
+        r.set(SeqRef::new(&media, seq)).map_err(|e| e.to_string())?;
         save(r.frame(t), path)
     };
     for (i, (_, f)) in Filter::PRESETS.iter().enumerate() {
@@ -217,7 +216,6 @@ pub fn make(dir: &Path) -> Result<(), String> {
     }
     for (i, (_, kind)) in TransitionKind::ALL.iter().enumerate() {
         let mut s = one(sunset, 2_000, |_| {});
-        s.add_media(day.clone());
         let mut b = Clip::new(day.id, 2_000, 2_000);
         b.transition = Some(Transition { kind: *kind, duration_ms: 1_000 });
         s.tracks[0].clips.push(b);
@@ -239,7 +237,6 @@ pub fn make(dir: &Path) -> Result<(), String> {
                     Slot::Combo => c.motion.combo = m,
                 }
             });
-            s.add_media(backdrop.clone());
             s.tracks.push(Track { clips: vec![Clip::new(backdrop.id, 0, len)], ..Track::empty(TrackKind::Video) });
             for f in 0..FRAMES {
                 let k = (f as f32 + 1.0) / (FRAMES as f32 + 1.0);

@@ -1,6 +1,9 @@
-//! A sequence (docs/plans/video-editor.md): the Editor's multi-track document. Media, video and
-//! audio tracks, and clips placed on them. Times are milliseconds on the timeline unless a name
-//! says `in`/`out` (the medium's own time).
+//! The Editor's document (docs/plans/video-editor.md): a [`Project`] holds its media and its
+//! canvases, each a named frame with a [`Sequence`] of its own (video and audio tracks, and
+//! clips placed on them, drawing from the project's media). [`SeqRef`] and [`SeqMut`] are a
+//! canvas's sequence with the project's media, what the renderer, the mix and the edits that
+//! place media take. Times are milliseconds on the timeline unless a name says `in`/`out` (the
+//! medium's own time).
 
 use std::path::{Path, PathBuf};
 
@@ -654,139 +657,6 @@ impl PartKind {
 }
 
 impl Sequence {
-    /// Places a part at `start` (made content lasting `len`): a medium as [`Sequence::place`]
-    /// does, made content over the pictures; in its box when it has one. The clip's id.
-    pub fn place_part(&mut self, part: Part, start: u64, len: u64, track: Option<usize>) -> Option<Id> {
-        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        match (part.media, part.content) {
-            (Some(m), _) => {
-                let id = self.add_media(m);
-                let c = self.place(id, start, track)?;
-                if let Some(p) = part.place {
-                    let tr = self.transform_for(self.media(id), None, p);
-                    self.clip_mut(c)?.transform = tr;
-                }
-                Some(c)
-            }
-            (None, Some(mut content)) => {
-                // its sizes from the canvas's pixels to the sequence's
-                let k = part.place.map_or(1.0, |p| h / p.canvas.1.max(1) as f32);
-                match &mut content {
-                    Content::Text(t) => {
-                        t.size *= k;
-                        t.width *= k;
-                    }
-                    Content::Shape(sh) => {
-                        sh.width *= k;
-                        sh.height *= k;
-                        sh.radius *= k;
-                    }
-                }
-                let c = self.place_content_on(content, start, len.max(500), track);
-                if let Some(p) = part.place {
-                    let tr = Transform {
-                        x: (p.x + p.w / 2.0) * w - w / 2.0,
-                        y: (p.y + p.h / 2.0) * h - h / 2.0,
-                        scale: 1.0,
-                        rotation: p.rotation,
-                        opacity: p.opacity,
-                    };
-                    self.clip_mut(c)?.transform = tr;
-                }
-                Some(c)
-            }
-            _ => None,
-        }
-    }
-
-    /// Adds the parts of one thing (a Library item's media; a studio_take's picture, layers and
-    /// sounds, from [`Media::studio_take_layout`]): the first at `at` (on `track` if it's free
-    /// there), or at the main track's end; every other part from the same moment. Made layers
-    /// last as long as the longest part. A studio_take's look is `look_dir/<item>.json` when
-    /// given (a workspace keeps them there). Each video's sound goes on an audio track of its own
-    /// (muted where the scene had it muted); a studio_take without a scene shows its second picture
-    /// small, bottom right; the parts are linked. The clips placed.
-    pub fn add_parts(
-        &mut self,
-        parts: Vec<Part>,
-        at: Option<u64>,
-        track: Option<usize>,
-        look_dir: Option<&Path>,
-    ) -> Vec<Id> {
-        let len = parts.iter().filter_map(|p| p.media.as_ref()).map(|m| m.duration_ms).max().unwrap_or(5_000);
-        let mut start: Option<u64> = None;
-        let mut pictures = 0;
-        let mut placed_all: Vec<Id> = Vec::new();
-        for mut part in parts {
-            if let Some(m) = &mut part.media
-                && m.studio_take.is_some()
-                && let (Some(dir), Some(item)) = (look_dir, m.item)
-            {
-                m.look = Some(dir.join(format!("{item}.json")));
-            }
-            let video = part.media.as_ref().is_some_and(|m| m.kind == MediaKind::Video);
-            let unplaced = part.place.is_none();
-            let quiet = part.mute_own_sound;
-            let placed = match start {
-                Some(t) => self.place_part(part, t, len, None),
-                // the first: where it was dropped (or the main track's end)
-                None => match part.media.take() {
-                    Some(m) => {
-                        let id = self.add_media(m);
-                        let c = match at {
-                            Some(t) => self.place(id, t, track),
-                            None => self.append(id),
-                        };
-                        if let (Some(c), Some(p)) = (c, part.place) {
-                            let tr = self.transform_for(self.media(id), None, p);
-                            if let Some(cl) = self.clip_mut(c) {
-                                cl.transform = tr;
-                            }
-                        }
-                        c
-                    }
-                    None => self.place_part(part, at.unwrap_or(0), len, track),
-                },
-            };
-            let Some(c) = placed else { continue };
-            if start.is_none() {
-                start = self.clip(c).map(|c| c.start_ms);
-            }
-            placed_all.push(c);
-            // a video's sound on an audio track of its own, linked (one per audio track of its file)
-            let sounds = self.detach_sounds(c);
-            if quiet {
-                for a in &sounds {
-                    if let Some(a) = self.clip_mut(*a) {
-                        a.muted = true;
-                    }
-                }
-            }
-            placed_all.extend(sounds);
-            // a studio_take without a scene: its second picture (the camera beside the screen)
-            // small, bottom right
-            if video && unplaced {
-                pictures += 1;
-                if pictures > 1 {
-                    let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-                    if let Some(cl) = self.clip_mut(c) {
-                        cl.transform = Transform { x: w * 0.34, y: h * 0.31, scale: 0.25, ..Transform::default() };
-                    }
-                }
-            }
-        }
-        // the parts of one thing go together (linkage)
-        if placed_all.len() > 1 {
-            let link = Id::new();
-            for c in &placed_all {
-                if let Some(c) = self.clip_mut(*c) {
-                    c.link = Some(link);
-                }
-            }
-        }
-        placed_all
-    }
-
     /// The transform that puts `clip`'s picture (a medium fitted to the frame, or made content
     /// `made` pixels big) in the box `p`.
     pub fn transform_for(&self, media: Option<&Media>, made: Option<(f32, f32)>, p: Placement) -> Transform {
@@ -1076,15 +946,10 @@ impl Track {
 /// audio tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequence {
-    pub version: u32,
     pub size: (u32, u32),
     /// Frames a second (23.976, 29.97… too; projects from before wrote a whole number).
     pub fps: f64,
-    pub media: Vec<Media>,
     pub tracks: Vec<Track>,
-    /// Large videos edited through smaller copies (the export reads the originals).
-    #[serde(default = "yes")]
-    pub proxies: bool,
     /// Markers on the timeline (ms, in order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<u64>,
@@ -1103,6 +968,9 @@ pub struct Sequence {
     /// into another shape; Lightair Editor's ED-18). `None`: black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    /// The guides drawn over the canvas while editing (never in the export); `None`: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_area: Option<SafeArea>,
 }
 
 /// A sequence's fill behind its pictures, drawn under every track.
@@ -1258,36 +1126,19 @@ pub fn content_name(path: &Path) -> Option<String> {
 }
 
 impl Sequence {
-    /// The media used on the timeline that want a proxy and have none yet.
-    pub fn proxies_missing(&self) -> Vec<Media> {
-        if !self.proxies {
-            return Vec::new();
-        }
-        let used: Vec<Id> = self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.media)).collect();
-        self.media.iter().filter(|m| used.contains(&m.id) && m.wants_proxy() && m.proxy().is_none()).cloned().collect()
-    }
-
     /// Empty: one video track and one audio track.
     pub fn new(size: (u32, u32), fps: u32) -> Sequence {
         Sequence {
-            version: 1,
             size,
             fps: fps as f64,
-            media: Vec::new(),
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
-            proxies: true,
             markers: Vec::new(),
             zooms: Vec::new(),
             zooms_hidden: false,
             export: None,
             background: None,
+            safe_area: None,
         }
-    }
-
-    pub fn load(path: &Path) -> std::io::Result<Sequence> {
-        let mut s: Sequence = serde_json::from_slice(&std::fs::read(path)?).map_err(std::io::Error::other)?;
-        s.name_effect_keys();
-        Ok(s)
     }
 
     /// Effect keys from before effects had ids ("fx.<place>.<setting>"), named for their
@@ -1306,31 +1157,8 @@ impl Sequence {
         }
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, path)
-    }
-
     pub fn duration_ms(&self) -> u64 {
         self.tracks.iter().flat_map(|t| t.clips.iter().map(Clip::end_ms)).max().unwrap_or(0)
-    }
-
-    pub fn media(&self, id: Id) -> Option<&Media> {
-        self.media.iter().find(|m| m.id == id)
-    }
-
-    /// Adds a medium (once per file); its id.
-    pub fn add_media(&mut self, m: Media) -> Id {
-        if let Some(e) = self.media.iter().find(|e| e.path == m.path) {
-            return e.id;
-        }
-        let id = m.id;
-        self.media.push(m);
-        id
     }
 
     /// (track, clip) indices of a clip.
@@ -1378,18 +1206,6 @@ impl Sequence {
         }
     }
 
-    /// Places all of a medium at `start` (on `track` if it's free there); the new clip's id.
-    pub fn place(&mut self, media: Id, start: u64, track: Option<usize>) -> Option<Id> {
-        let m = self.media(media)?.clone();
-        let len = if m.kind == MediaKind::Image { 5_000 } else { m.duration_ms.max(1) };
-        let clip = Clip::new(media, start, len);
-        let t = self.free_track(Self::kind_for(&m), track, start, start + len);
-        let id = clip.id;
-        self.tracks[t].clips.push(clip);
-        self.tracks[t].sort();
-        Some(id)
-    }
-
     /// Places generated content (text, a shape) at `start` for `len` on the top free video track
     /// (a new one above if none is free); its id.
     pub fn place_content(&mut self, content: Content, start: u64, len: u64) -> Id {
@@ -1423,57 +1239,6 @@ impl Sequence {
         id
     }
 
-    /// Moves the studio_takes' own zooms (their look's, or as edited on them) onto the zoom track,
-    /// through each of their clips on the picture tracks, so the zoom track is where every zoom is
-    /// (a take's camera then zooms no more: its zooms are left empty). Zooms that would overlap
-    /// one already on the track are left out; a take whose folder isn't here keeps its own. Whether
-    /// anything changed.
-    pub fn absorb_take_zooms(&mut self) -> bool {
-        let mut changed = false;
-        let takes: Vec<Id> = self
-            .media
-            .iter()
-            // a take not on this device yet keeps its own (its look can't be read)
-            .filter(|m| {
-                m.studio_take.as_ref().is_some_and(|f| f.is_dir()) && m.zooms.as_ref().is_none_or(|z| !z.is_empty())
-            })
-            .map(|m| m.id)
-            .collect();
-        for id in takes {
-            let Some(m) = self.media(id).cloned() else { continue };
-            let own = m.zooms.clone().unwrap_or_else(|| take_look_zooms(&m));
-            let clips: Vec<Clip> = self
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Video)
-                .flat_map(|t| t.clips.iter())
-                .filter(|c| c.media == id && c.content.is_none())
-                .cloned()
-                .collect();
-            for c in &clips {
-                let speed = c.speed.max(0.05) as f64;
-                for z in &own {
-                    let (s0, s1) = (z.start_ms.max(c.in_ms), z.end_ms.min(c.out_ms));
-                    if s1 <= s0 {
-                        continue;
-                    }
-                    let at = |s: u64| c.start_ms + ((s - c.in_ms) as f64 / speed) as u64;
-                    let (a, b) = (at(s0), at(s1));
-                    if self.zooms.iter().any(|o| a < o.end_ms && o.start_ms < b) {
-                        continue;
-                    }
-                    self.zooms.push(crate::edit::Zoom { start_ms: a, end_ms: b, ..*z });
-                }
-            }
-            self.zooms.sort_by_key(|z| z.start_ms);
-            if let Some(m) = self.media.iter_mut().find(|m| m.id == id) {
-                m.zooms = Some(Vec::new());
-            }
-            changed = true;
-        }
-        changed
-    }
-
     /// The main track: the bottom video track (where the magnet keeps clips end to end).
     pub fn main_track(&self) -> Option<usize> {
         self.tracks.iter().rposition(|t| t.kind == TrackKind::Video)
@@ -1496,15 +1261,6 @@ impl Sequence {
         let under = self.under(at, only);
         for c in &under {
             self.trim_start(*c, at);
-        }
-        under
-    }
-
-    /// Cuts away what's after `at` of the clips under it.
-    pub fn delete_right(&mut self, at: u64, only: &[Id]) -> Vec<Id> {
-        let under = self.under(at, only);
-        for c in &under {
-            self.trim_end(*c, at);
         }
         under
     }
@@ -1573,71 +1329,6 @@ impl Sequence {
         removed
     }
 
-    /// A video clip's sound as clips of their own, one per audio track of its file, each on an
-    /// audio track of its own, linked (the video clip muted). Their ids.
-    pub fn detach_sounds(&mut self, clip: Id) -> Vec<Id> {
-        let tracks = self
-            .clip(clip)
-            .and_then(|c| self.media(c.media))
-            .map_or(0, |m| if m.audio.iter().any(|f| *f != m.path) { 0 } else { m.tracks.len() });
-        if tracks < 2 {
-            return self.detach_sound(clip).into_iter().collect();
-        }
-        let mut made = Vec::new();
-        for n in 0..tracks as u32 {
-            // the video stays as it was until the last one is apart
-            if let Some(c) = self.clip_mut(clip) {
-                c.muted = false;
-            }
-            if let Some(id) = self.detach_sound(clip) {
-                if let Some(c) = self.clip_mut(id) {
-                    c.stream = Some(n);
-                }
-                made.push(id);
-            }
-        }
-        made
-    }
-
-    /// A video clip's sound as a clip of its own on an audio track (the video clip muted). The
-    /// new clip's id; `None` for clips without sound.
-    pub fn detach_sound(&mut self, clip: Id) -> Option<Id> {
-        let (t, c) = self.find(clip)?;
-        let cl = self.tracks[t].clips[c].clone();
-        let m = self.media(cl.media)?;
-        if self.tracks[t].kind != TrackKind::Video || cl.content.is_some() || m.audio.is_empty() || cl.muted {
-            return None;
-        }
-        let at = self.free_track(TrackKind::Audio, None, cl.start_ms, cl.end_ms());
-        let sound = Clip {
-            id: Id::new(),
-            transform: Transform::default(),
-            transition: None,
-            filter: Filter::default(),
-            keyframes: Vec::new(),
-            anim: Default::default(),
-            hidden: Vec::new(),
-            effects: Vec::new(),
-            crop: (0.0, 0.0, 0.0, 0.0),
-            flip_h: false,
-            flip_v: false,
-            link: Some(cl.link.unwrap_or(cl.id)),
-            motion: Default::default(),
-            ..cl
-        };
-        let id = sound.id;
-        self.tracks[at].clips.push(sound);
-        self.tracks[at].sort();
-        if let Some(v) = self.clip_mut(clip) {
-            // its fades stay: they're its picture's too; it and its sound go together
-            v.link = Some(v.link.unwrap_or(clip));
-            v.muted = true;
-            v.volume_keys.clear();
-            v.voice = None;
-        }
-        Some(id)
-    }
-
     /// Captions: a text clip for each line (start, end, text) in `style` at `place`, on the captions track
     /// (made at the top, or emptied first). The track's index.
     pub fn set_captions(&mut self, lines: &[(u64, u64, String)], style: &TextStyle, place: Transform) -> usize {
@@ -1695,18 +1386,6 @@ impl Sequence {
         c.checked_sub(1).map(|p| &self.tracks[t].clips[p]).filter(|p| p.end_ms() == me.start_ms)
     }
 
-    /// Places a medium at the end of the main track (the bottom video track, or the first audio
-    /// track for sound).
-    pub fn append(&mut self, media: Id) -> Option<Id> {
-        let kind = Self::kind_for(self.media(media)?);
-        let t = match kind {
-            TrackKind::Video => self.tracks.iter().rposition(|t| t.kind == kind),
-            TrackKind::Audio => self.tracks.iter().position(|t| t.kind == kind),
-        };
-        let end = t.and_then(|t| self.tracks[t].clips.last().map(Clip::end_ms)).unwrap_or(0);
-        self.place(media, end, t)
-    }
-
     /// Moves a clip to `start` on `track` (same kind). False (and nothing moves) if it would
     /// overlap another clip there.
     pub fn move_clip(&mut self, clip: Id, track: usize, start: u64) -> bool {
@@ -1755,21 +1434,6 @@ impl Sequence {
             k.at_ms = (k.at_ms as i64 - moved).max(0) as u64;
         }
         cl.shift_keys(-moved);
-    }
-
-    /// Moves a clip's right edge to timeline time `at` (its out point follows), within its medium
-    /// (images stretch freely) and the clip after.
-    pub fn trim_end(&mut self, clip: Id, at: u64) {
-        let Some((t, c)) = self.find(clip) else { return };
-        let next_start = self.tracks[t].clips.get(c + 1).map_or(u64::MAX, |n| n.start_ms);
-        let media = self.tracks[t].clips[c].media;
-        let (limit, image) =
-            self.media(media).map_or((u64::MAX, false), |m| (m.duration_ms, m.kind == MediaKind::Image));
-        let cl = &mut self.tracks[t].clips[c];
-        let speed = cl.speed.max(0.05) as f64;
-        let at = at.clamp(cl.start_ms + 100, next_start);
-        let out = cl.in_ms + ((at - cl.start_ms) as f64 * speed) as u64;
-        cl.out_ms = if image { out } else { out.min(limit) };
     }
 
     /// Cuts a clip at timeline time `at`: the second half becomes a clip of its own (its id).
@@ -1900,15 +1564,571 @@ impl Sequence {
     }
 }
 
-/// An Editor project (docs/plans/video-editor.md): a named sequence, one file in the workspace's
-/// `edits` folder.
+impl SeqMut<'_> {
+    /// Places a part at `start` (made content lasting `len`): a medium as [`Sequence::place`]
+    /// does, made content over the pictures; in its box when it has one. The clip's id.
+    pub fn place_part(&mut self, part: Part, start: u64, len: u64, track: Option<usize>) -> Option<Id> {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        match (part.media, part.content) {
+            (Some(m), _) => {
+                let id = self.add_media(m);
+                let c = self.place(id, start, track)?;
+                if let Some(p) = part.place {
+                    let tr = self.transform_for(self.media(id), None, p);
+                    self.clip_mut(c)?.transform = tr;
+                }
+                Some(c)
+            }
+            (None, Some(mut content)) => {
+                // its sizes from the canvas's pixels to the sequence's
+                let k = part.place.map_or(1.0, |p| h / p.canvas.1.max(1) as f32);
+                match &mut content {
+                    Content::Text(t) => {
+                        t.size *= k;
+                        t.width *= k;
+                    }
+                    Content::Shape(sh) => {
+                        sh.width *= k;
+                        sh.height *= k;
+                        sh.radius *= k;
+                    }
+                }
+                let c = self.place_content_on(content, start, len.max(500), track);
+                if let Some(p) = part.place {
+                    let tr = Transform {
+                        x: (p.x + p.w / 2.0) * w - w / 2.0,
+                        y: (p.y + p.h / 2.0) * h - h / 2.0,
+                        scale: 1.0,
+                        rotation: p.rotation,
+                        opacity: p.opacity,
+                    };
+                    self.clip_mut(c)?.transform = tr;
+                }
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds the parts of one thing (a Library item's media; a studio_take's picture, layers and
+    /// sounds, from [`Media::studio_take_layout`]): the first at `at` (on `track` if it's free
+    /// there), or at the main track's end; every other part from the same moment. Made layers
+    /// last as long as the longest part. A studio_take's look is `look_dir/<item>.json` when
+    /// given (a workspace keeps them there). Each video's sound goes on an audio track of its own
+    /// (muted where the scene had it muted); a studio_take without a scene shows its second picture
+    /// small, bottom right; the parts are linked. The clips placed.
+    pub fn add_parts(
+        &mut self,
+        parts: Vec<Part>,
+        at: Option<u64>,
+        track: Option<usize>,
+        look_dir: Option<&Path>,
+    ) -> Vec<Id> {
+        let len = parts.iter().filter_map(|p| p.media.as_ref()).map(|m| m.duration_ms).max().unwrap_or(5_000);
+        let mut start: Option<u64> = None;
+        let mut pictures = 0;
+        let mut placed_all: Vec<Id> = Vec::new();
+        for mut part in parts {
+            if let Some(m) = &mut part.media
+                && m.studio_take.is_some()
+                && let (Some(dir), Some(item)) = (look_dir, m.item)
+            {
+                m.look = Some(dir.join(format!("{item}.json")));
+            }
+            let video = part.media.as_ref().is_some_and(|m| m.kind == MediaKind::Video);
+            let unplaced = part.place.is_none();
+            let quiet = part.mute_own_sound;
+            let placed = match start {
+                Some(t) => self.place_part(part, t, len, None),
+                // the first: where it was dropped (or the main track's end)
+                None => match part.media.take() {
+                    Some(m) => {
+                        let id = self.add_media(m);
+                        let c = match at {
+                            Some(t) => self.place(id, t, track),
+                            None => self.append(id),
+                        };
+                        if let (Some(c), Some(p)) = (c, part.place) {
+                            let tr = self.transform_for(self.media(id), None, p);
+                            if let Some(cl) = self.clip_mut(c) {
+                                cl.transform = tr;
+                            }
+                        }
+                        c
+                    }
+                    None => self.place_part(part, at.unwrap_or(0), len, track),
+                },
+            };
+            let Some(c) = placed else { continue };
+            if start.is_none() {
+                start = self.clip(c).map(|c| c.start_ms);
+            }
+            placed_all.push(c);
+            // a video's sound on an audio track of its own, linked (one per audio track of its file)
+            let sounds = self.detach_sounds(c);
+            if quiet {
+                for a in &sounds {
+                    if let Some(a) = self.clip_mut(*a) {
+                        a.muted = true;
+                    }
+                }
+            }
+            placed_all.extend(sounds);
+            // a studio_take without a scene: its second picture (the camera beside the screen)
+            // small, bottom right
+            if video && unplaced {
+                pictures += 1;
+                if pictures > 1 {
+                    let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+                    if let Some(cl) = self.clip_mut(c) {
+                        cl.transform = Transform { x: w * 0.34, y: h * 0.31, scale: 0.25, ..Transform::default() };
+                    }
+                }
+            }
+        }
+        // the parts of one thing go together (linkage)
+        if placed_all.len() > 1 {
+            let link = Id::new();
+            for c in &placed_all {
+                if let Some(c) = self.clip_mut(*c) {
+                    c.link = Some(link);
+                }
+            }
+        }
+        placed_all
+    }
+
+    /// Places all of a medium at `start` (on `track` if it's free there); the new clip's id.
+    pub fn place(&mut self, media: Id, start: u64, track: Option<usize>) -> Option<Id> {
+        let m = self.media(media)?.clone();
+        let len = if m.kind == MediaKind::Image { 5_000 } else { m.duration_ms.max(1) };
+        let clip = Clip::new(media, start, len);
+        let t = self.free_track(Sequence::kind_for(&m), track, start, start + len);
+        let id = clip.id;
+        self.tracks[t].clips.push(clip);
+        self.tracks[t].sort();
+        Some(id)
+    }
+
+    /// Places a medium at the end of the main track (the bottom video track, or the first audio
+    /// track for sound).
+    pub fn append(&mut self, media: Id) -> Option<Id> {
+        let kind = Sequence::kind_for(self.media(media)?);
+        let t = match kind {
+            TrackKind::Video => self.tracks.iter().rposition(|t| t.kind == kind),
+            TrackKind::Audio => self.tracks.iter().position(|t| t.kind == kind),
+        };
+        let end = t.and_then(|t| self.tracks[t].clips.last().map(Clip::end_ms)).unwrap_or(0);
+        self.place(media, end, t)
+    }
+
+    /// A video clip's sound as clips of their own, one per audio track of its file, each on an
+    /// audio track of its own, linked (the video clip muted). Their ids.
+    pub fn detach_sounds(&mut self, clip: Id) -> Vec<Id> {
+        let tracks = self
+            .clip(clip)
+            .and_then(|c| self.media(c.media))
+            .map_or(0, |m| if m.audio.iter().any(|f| *f != m.path) { 0 } else { m.tracks.len() });
+        if tracks < 2 {
+            return self.detach_sound(clip).into_iter().collect();
+        }
+        let mut made = Vec::new();
+        for n in 0..tracks as u32 {
+            // the video stays as it was until the last one is apart
+            if let Some(c) = self.clip_mut(clip) {
+                c.muted = false;
+            }
+            if let Some(id) = self.detach_sound(clip) {
+                if let Some(c) = self.clip_mut(id) {
+                    c.stream = Some(n);
+                }
+                made.push(id);
+            }
+        }
+        made
+    }
+
+    /// A video clip's sound as a clip of its own on an audio track (the video clip muted). The
+    /// new clip's id; `None` for clips without sound.
+    pub fn detach_sound(&mut self, clip: Id) -> Option<Id> {
+        let (t, c) = self.find(clip)?;
+        let cl = self.tracks[t].clips[c].clone();
+        let m = self.media(cl.media)?;
+        if self.tracks[t].kind != TrackKind::Video || cl.content.is_some() || m.audio.is_empty() || cl.muted {
+            return None;
+        }
+        let at = self.free_track(TrackKind::Audio, None, cl.start_ms, cl.end_ms());
+        let sound = Clip {
+            id: Id::new(),
+            transform: Transform::default(),
+            transition: None,
+            filter: Filter::default(),
+            keyframes: Vec::new(),
+            anim: Default::default(),
+            hidden: Vec::new(),
+            effects: Vec::new(),
+            crop: (0.0, 0.0, 0.0, 0.0),
+            flip_h: false,
+            flip_v: false,
+            link: Some(cl.link.unwrap_or(cl.id)),
+            motion: Default::default(),
+            ..cl
+        };
+        let id = sound.id;
+        self.tracks[at].clips.push(sound);
+        self.tracks[at].sort();
+        if let Some(v) = self.clip_mut(clip) {
+            // its fades stay: they're its picture's too; it and its sound go together
+            v.link = Some(v.link.unwrap_or(clip));
+            v.muted = true;
+            v.volume_keys.clear();
+            v.voice = None;
+        }
+        Some(id)
+    }
+
+    /// Moves a clip's right edge to timeline time `at` (its out point follows), within its medium
+    /// (images stretch freely) and the clip after.
+    pub fn trim_end(&mut self, clip: Id, at: u64) {
+        let Some((t, c)) = self.find(clip) else { return };
+        let next_start = self.tracks[t].clips.get(c + 1).map_or(u64::MAX, |n| n.start_ms);
+        let media = self.tracks[t].clips[c].media;
+        let (limit, image) =
+            self.media(media).map_or((u64::MAX, false), |m| (m.duration_ms, m.kind == MediaKind::Image));
+        let cl = &mut self.tracks[t].clips[c];
+        let speed = cl.speed.max(0.05) as f64;
+        let at = at.clamp(cl.start_ms + 100, next_start);
+        let out = cl.in_ms + ((at - cl.start_ms) as f64 * speed) as u64;
+        cl.out_ms = if image { out } else { out.min(limit) };
+    }
+
+    /// Cuts away what's after `at` of the clips under it.
+    pub fn delete_right(&mut self, at: u64, only: &[Id]) -> Vec<Id> {
+        let under = self.under(at, only);
+        for c in &under {
+            self.trim_end(*c, at);
+        }
+        under
+    }
+
+    /// Moves the studio_takes' own zooms (their look's, or as edited on them) onto the zoom track,
+    /// through each of their clips on the picture tracks, so the zoom track is where every zoom is
+    /// (a take's camera then zooms no more: its zooms are left empty). Zooms that would overlap
+    /// one already on the track are left out; a take whose folder isn't here keeps its own. Whether
+    /// anything changed.
+    pub fn absorb_take_zooms(&mut self) -> bool {
+        let mut changed = false;
+        let takes: Vec<Id> = self
+            .media
+            .iter()
+            // a take not on this device yet keeps its own (its look can't be read)
+            .filter(|m| {
+                m.studio_take.as_ref().is_some_and(|f| f.is_dir()) && m.zooms.as_ref().is_none_or(|z| !z.is_empty())
+            })
+            .map(|m| m.id)
+            .collect();
+        for id in takes {
+            let Some(m) = self.media(id).cloned() else { continue };
+            let own = m.zooms.clone().unwrap_or_else(|| take_look_zooms(&m));
+            let clips: Vec<Clip> = self
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Video)
+                .flat_map(|t| t.clips.iter())
+                .filter(|c| c.media == id && c.content.is_none())
+                .cloned()
+                .collect();
+            for c in &clips {
+                let speed = c.speed.max(0.05) as f64;
+                for z in &own {
+                    let (s0, s1) = (z.start_ms.max(c.in_ms), z.end_ms.min(c.out_ms));
+                    if s1 <= s0 {
+                        continue;
+                    }
+                    let at = |s: u64| c.start_ms + ((s - c.in_ms) as f64 / speed) as u64;
+                    let (a, b) = (at(s0), at(s1));
+                    if self.zooms.iter().any(|o| a < o.end_ms && o.start_ms < b) {
+                        continue;
+                    }
+                    self.zooms.push(crate::edit::Zoom { start_ms: a, end_ms: b, ..*z });
+                }
+            }
+            self.zooms.sort_by_key(|z| z.start_ms);
+            if let Some(m) = self.media.iter_mut().find(|m| m.id == id) {
+                m.zooms = Some(Vec::new());
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// A sequence with the media it draws from: one canvas of a project (its sequence, and the
+/// project's media, which every canvas shares). It reads as the sequence (it derefs to it);
+/// what needs the media (a clip's file, its sound, its proxy) is here. What the renderer, the
+/// mix and the export take.
+#[derive(Debug, Clone, Copy)]
+pub struct SeqRef<'a> {
+    pub media: &'a [Media],
+    pub seq: &'a Sequence,
+}
+
+impl<'a> SeqRef<'a> {
+    pub fn new(media: &'a [Media], seq: &'a Sequence) -> SeqRef<'a> {
+        SeqRef { media, seq }
+    }
+
+    pub fn media(&self, id: Id) -> Option<&'a Media> {
+        media_of(self.media, id)
+    }
+
+    /// The media its clips use, each once, in the media's order.
+    pub fn media_used(&self) -> Vec<&'a Media> {
+        let used: Vec<Id> = self.seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.media)).collect();
+        self.media.iter().filter(|m| used.contains(&m.id)).collect()
+    }
+}
+
+impl std::ops::Deref for SeqRef<'_> {
+    type Target = Sequence;
+
+    fn deref(&self) -> &Sequence {
+        self.seq
+    }
+}
+
+/// A canvas's sequence being changed, with the project's media (adding a medium adds it for
+/// every canvas). It derefs to the sequence; what places media or needs to know them is here.
+#[derive(Debug)]
+pub struct SeqMut<'a> {
+    pub media: &'a mut Vec<Media>,
+    pub seq: &'a mut Sequence,
+}
+
+impl<'a> SeqMut<'a> {
+    pub fn new(media: &'a mut Vec<Media>, seq: &'a mut Sequence) -> SeqMut<'a> {
+        SeqMut { media, seq }
+    }
+
+    pub fn media(&self, id: Id) -> Option<&Media> {
+        media_of(self.media, id)
+    }
+
+    pub fn media_mut(&mut self, id: Id) -> Option<&mut Media> {
+        self.media.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Adds a medium (once per file); its id.
+    pub fn add_media(&mut self, m: Media) -> Id {
+        add_media_to(self.media, m)
+    }
+
+    /// It read-only.
+    pub fn view(&self) -> SeqRef<'_> {
+        SeqRef { media: self.media, seq: self.seq }
+    }
+
+    /// It again, for a call that takes it by value.
+    pub fn reborrow(&mut self) -> SeqMut<'_> {
+        SeqMut { media: self.media, seq: self.seq }
+    }
+}
+
+impl std::ops::Deref for SeqMut<'_> {
+    type Target = Sequence;
+
+    fn deref(&self) -> &Sequence {
+        self.seq
+    }
+}
+
+impl std::ops::DerefMut for SeqMut<'_> {
+    fn deref_mut(&mut self) -> &mut Sequence {
+        self.seq
+    }
+}
+
+/// The medium with id `id` among `media`.
+pub fn media_of(media: &[Media], id: Id) -> Option<&Media> {
+    media.iter().find(|m| m.id == id)
+}
+
+/// Adds `m` to `media` unless its file is there already; its id (or the one already there's).
+fn add_media_to(media: &mut Vec<Media>, m: Media) -> Id {
+    if let Some(e) = media.iter().find(|e| e.path == m.path) {
+        return e.id;
+    }
+    let id = m.id;
+    media.push(m);
+    id
+}
+
+/// A safe area's guide: its name and its box (fractions of the frame: x, y, width, height).
+pub type Guide = (&'static str, (f32, f32, f32, f32));
+
+/// Guides drawn over a canvas while editing, showing what stays clear (never exported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafeArea {
+    /// Television's: action safe (93% of the frame) and title safe (90%).
+    Broadcast,
+    /// What short-video and video apps leave clear of their buttons, names and captions (on a
+    /// vertical canvas: the top, the bottom and the right edge; on a landscape one: the player's
+    /// controls at the bottom). Approximate: each app differs a little.
+    Social,
+}
+
+impl SafeArea {
+    pub const ALL: [(&'static str, SafeArea); 2] =
+        [("Broadcast", SafeArea::Broadcast), ("Social apps", SafeArea::Social)];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(_, a)| *a == self).map_or("Safe area", |(n, _)| n)
+    }
+
+    /// Its guides on a canvas of `size`.
+    pub fn guides(self, size: (u32, u32)) -> Vec<Guide> {
+        match self {
+            SafeArea::Broadcast => {
+                vec![("Action safe", (0.035, 0.035, 0.93, 0.93)), ("Title safe", (0.05, 0.05, 0.9, 0.9))]
+            }
+            SafeArea::Social if size.1 > size.0 => vec![("Clear of the app", (0.06, 0.14, 0.76, 0.62))],
+            SafeArea::Social => vec![("Clear of the app", (0.05, 0.05, 0.9, 0.8))],
+        }
+    }
+}
+
+/// One of a project's canvases: a named frame with its own timeline (its size, frame rate,
+/// tracks, markers, zooms, background, export settings and safe area are its sequence's). The
+/// media are the project's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Canvas {
+    pub id: Id,
+    pub name: String,
+    pub sequence: Sequence,
+}
+
+impl Canvas {
+    /// An empty canvas (one video track and one audio track).
+    pub fn new(name: &str, size: (u32, u32), fps: f64) -> Canvas {
+        let mut sequence = Sequence::new(size, 30);
+        sequence.fps = if fps > 0.0 { fps } else { 30.0 };
+        Canvas { id: Id::new(), name: name.into(), sequence }
+    }
+
+    /// A canvas's name by its shape: "Landscape", "Vertical" or "Square".
+    pub fn shape_name(size: (u32, u32)) -> &'static str {
+        match size.0.cmp(&size.1) {
+            std::cmp::Ordering::Greater => "Landscape",
+            std::cmp::Ordering::Less => "Vertical",
+            std::cmp::Ordering::Equal => "Square",
+        }
+    }
+}
+
+/// How a timeline copied to another size places its pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Refit {
+    /// Each picture where it was relative to the frame, whole inside it.
+    #[default]
+    Fit,
+    /// As `Fit`, but a picture that filled the old frame (centred, unturned, at least as large
+    /// as fitted) fills the new one, cut at its sides.
+    Fill,
+}
+
+impl Sequence {
+    /// The sequence at another size, its pictures refitted (see [`Refit`]): positions move with
+    /// the frame (keys too), made content (text, shapes) and borders scale with its shorter
+    /// side, a text's wrap width with its width. What's in fractions of the frame or the
+    /// picture (zooms, crops, hidden areas, animations, safe areas) stays as it is. An export
+    /// size set on it is dropped (it exports at its own size).
+    pub fn refit(&mut self, media: &[Media], size: (u32, u32), how: Refit) {
+        let (ow, oh) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
+        let (nw, nh) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let (kx, ky) = (nw / ow, nh / oh);
+        let k = kx.min(ky);
+        // how much larger than fitted a picture of `aspect` is when it covers a `w`×`h` frame
+        let cover = |aspect: f32, w: f32, h: f32| {
+            let (_, _, fw, fh) = crate::compose::fit(aspect, 0.0, 0.0, w, h);
+            (w / fw.max(1.0)).max(h / fh.max(1.0))
+        };
+        for track in self.tracks.iter_mut().filter(|t| t.kind == TrackKind::Video) {
+            for c in &mut track.clips {
+                let tr = c.transform;
+                let fills =
+                    tr.x.abs() <= ow * 0.02 && tr.y.abs() <= oh * 0.02 && tr.rotation.abs() < 0.5 && tr.scale >= 0.99;
+                let grow = match (how, &c.content, media_of(media, c.media)) {
+                    (Refit::Fill, None, Some(m)) if fills && m.width > 0 && m.height > 0 => {
+                        let aspect = m.width as f32 / m.height as f32;
+                        let was = cover(aspect, ow, oh);
+                        cover(aspect, nw, nh) * (tr.scale / was).max(1.0) / tr.scale
+                    }
+                    _ => 1.0,
+                };
+                let move_tr = |t: &mut Transform| {
+                    t.x *= kx;
+                    t.y *= ky;
+                    t.scale *= grow;
+                };
+                move_tr(&mut c.transform);
+                for f in &mut c.keyframes {
+                    move_tr(&mut f.transform);
+                }
+                for (p, by) in [("x", kx), ("y", ky), ("scale", grow)] {
+                    for key in c.anim.get_mut(p).into_iter().flatten() {
+                        key.v *= by;
+                    }
+                }
+                match &mut c.content {
+                    Some(Content::Text(t)) => {
+                        t.size *= k;
+                        t.width *= kx;
+                    }
+                    Some(Content::Shape(sh)) => {
+                        sh.width *= k;
+                        sh.height *= k;
+                        sh.radius *= k;
+                        if let Some(stroke) = &mut sh.stroke {
+                            stroke.1 *= k;
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(b) = &mut c.border {
+                    b.1 *= k;
+                }
+            }
+        }
+        self.size = size;
+        if let Some(e) = &mut self.export {
+            e.size = None;
+        }
+    }
+}
+
+/// The project format's version: 2 has canvases (a project's media shared by its canvases,
+/// each with its own sequence).
+pub const PROJECT_VERSION: u32 = 2;
+
+/// An Editor project (docs/plans/video-editor.md): its media and its canvases (each a named
+/// frame with its own timeline), one file in the workspace's `edits` folder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: Id,
     pub name: String,
     pub created_ms: i64,
     pub modified_ms: i64,
-    pub sequence: Sequence,
+    #[serde(default)]
+    pub version: u32,
+    /// The files its canvases use, shared by them all.
+    #[serde(default)]
+    pub media: Vec<Media>,
+    /// Large videos edited through smaller copies (the export reads the originals).
+    #[serde(default = "yes")]
+    pub proxies: bool,
+    /// In the order their tabs show; never empty.
+    pub canvases: Vec<Canvas>,
 }
 
 /// A project as the list shows it.
@@ -1917,7 +2137,11 @@ pub struct ProjectInfo {
     pub id: Id,
     pub name: String,
     pub modified_ms: i64,
+    /// Its longest canvas's length.
     pub duration_ms: u64,
+    /// Its first canvas's size.
+    pub size: (u32, u32),
+    pub canvases: usize,
 }
 
 fn now_ms() -> i64 {
@@ -1925,6 +2149,7 @@ fn now_ms() -> i64 {
 }
 
 impl Project {
+    /// A project with one empty canvas of `size`, named by its shape.
     pub fn new(name: &str, size: (u32, u32), fps: u32) -> Project {
         let now = now_ms();
         Project {
@@ -1932,9 +2157,177 @@ impl Project {
             name: name.into(),
             created_ms: now,
             modified_ms: now,
-            sequence: Sequence::new(size, fps),
+            version: PROJECT_VERSION,
+            media: Vec::new(),
+            proxies: true,
+            canvases: vec![Canvas::new(Canvas::shape_name(size), size, fps as f64)],
         }
     }
+
+    // ------------------------------------------------------------ canvases
+
+    pub fn canvas(&self, id: Id) -> Option<&Canvas> {
+        self.canvases.iter().find(|c| c.id == id)
+    }
+
+    pub fn canvas_mut(&mut self, id: Id) -> Option<&mut Canvas> {
+        self.canvases.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Where a canvas is in the tabs.
+    pub fn canvas_index(&self, id: Id) -> Option<usize> {
+        self.canvases.iter().position(|c| c.id == id)
+    }
+
+    /// A canvas's sequence with the project's media.
+    pub fn seq(&self, canvas: Id) -> Option<SeqRef<'_>> {
+        let c = self.canvases.iter().find(|c| c.id == canvas)?;
+        Some(SeqRef { media: &self.media, seq: &c.sequence })
+    }
+
+    /// A canvas's sequence with the project's media, to change.
+    pub fn seq_mut(&mut self, canvas: Id) -> Option<SeqMut<'_>> {
+        let c = self.canvases.iter_mut().find(|c| c.id == canvas)?;
+        Some(SeqMut { media: &mut self.media, seq: &mut c.sequence })
+    }
+
+    /// The first canvas's sequence (a project always has one).
+    pub fn first(&self) -> SeqRef<'_> {
+        SeqRef { media: &self.media, seq: &self.canvases.first().expect("a project has a canvas").sequence }
+    }
+
+    pub fn first_mut(&mut self) -> SeqMut<'_> {
+        let c = self.canvases.first_mut().expect("a project has a canvas");
+        SeqMut { media: &mut self.media, seq: &mut c.sequence }
+    }
+
+    /// `base`, or "`base` 2", "`base` 3"… whichever no canvas is called yet.
+    fn free_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.canvases.iter().any(|c| c.name.eq_ignore_ascii_case(n));
+        if !taken(base) {
+            return base.into();
+        }
+        (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).expect("a free name")
+    }
+
+    /// Adds an empty canvas at the end (named by its shape when `name` is `None`); its id.
+    pub fn add_canvas(&mut self, name: Option<&str>, size: (u32, u32), fps: f64) -> Id {
+        let name = name.map_or_else(|| self.free_name(Canvas::shape_name(size)), str::to_string);
+        let c = Canvas::new(&name, size, fps);
+        let id = c.id;
+        self.canvases.push(c);
+        id
+    }
+
+    /// Copies a canvas's timeline to a new canvas of `size` just after it, its pictures refitted
+    /// (`how`); from then on the two are edited apart. Named by its shape when `name` is
+    /// `None`. Its clips and tracks get ids of their own. Its id.
+    pub fn copy_canvas(&mut self, from: Id, size: (u32, u32), how: Refit, name: Option<&str>) -> Option<Id> {
+        let at = self.canvas_index(from)?;
+        let mut c = self.canvases[at].clone();
+        c.id = Id::new();
+        c.name = name.map_or_else(|| self.free_name(Canvas::shape_name(size)), str::to_string);
+        for t in &mut c.sequence.tracks {
+            t.id = Id::new();
+            for clip in &mut t.clips {
+                clip.id = Id::new();
+            }
+        }
+        if size != c.sequence.size {
+            c.sequence.refit(&self.media, size, how);
+        }
+        let id = c.id;
+        self.canvases.insert(at + 1, c);
+        Some(id)
+    }
+
+    /// Renames a canvas (an empty name is refused).
+    pub fn rename_canvas(&mut self, id: Id, name: &str) -> bool {
+        let name = name.trim();
+        match self.canvas_mut(id) {
+            Some(c) if !name.is_empty() => {
+                c.name = name.into();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Removes a canvas (never the last one; the media stay).
+    pub fn delete_canvas(&mut self, id: Id) -> bool {
+        match self.canvas_index(id) {
+            Some(i) if self.canvases.len() > 1 => {
+                self.canvases.remove(i);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Moves a canvas's tab to place `to` (the last place when beyond it).
+    pub fn move_canvas(&mut self, id: Id, to: usize) -> bool {
+        let Some(i) = self.canvas_index(id) else { return false };
+        let c = self.canvases.remove(i);
+        let to = to.min(self.canvases.len());
+        self.canvases.insert(to, c);
+        true
+    }
+
+    // ------------------------------------------------------------ media
+
+    pub fn media(&self, id: Id) -> Option<&Media> {
+        media_of(&self.media, id)
+    }
+
+    /// Adds a medium (once per file); its id.
+    pub fn add_media(&mut self, m: Media) -> Id {
+        add_media_to(&mut self.media, m)
+    }
+
+    /// Whether any canvas uses a medium.
+    pub fn media_used(&self, id: Id) -> bool {
+        self.canvases
+            .iter()
+            .any(|c| c.sequence.tracks.iter().any(|t| t.clips.iter().any(|k| k.media == id && k.content.is_none())))
+    }
+
+    /// Removes a medium and its clips from every canvas; how many clips went.
+    pub fn remove_media(&mut self, id: Id) -> usize {
+        let mut gone = 0;
+        for t in self.canvases.iter_mut().flat_map(|c| c.sequence.tracks.iter_mut()) {
+            let before = t.clips.len();
+            t.clips.retain(|k| k.media != id || k.content.is_some());
+            gone += before - t.clips.len();
+        }
+        self.media.retain(|m| m.id != id);
+        gone
+    }
+
+    /// The media used on any canvas that want a proxy and have none yet.
+    pub fn proxies_missing(&self) -> Vec<Media> {
+        if !self.proxies {
+            return Vec::new();
+        }
+        self.media.iter().filter(|m| m.wants_proxy() && self.media_used(m.id) && m.proxy().is_none()).cloned().collect()
+    }
+
+    /// The fonts any canvas's text names, each face once.
+    pub fn fonts_used(&self) -> Vec<lightair_fonts::FontRef> {
+        let mut out: Vec<lightair_fonts::FontRef> = Vec::new();
+        for font in self.canvases.iter().flat_map(|c| c.sequence.fonts_used()) {
+            if !out.iter().any(|f| f.same_face(&font) && f.weight == font.weight) {
+                out.push(font);
+            }
+        }
+        out
+    }
+
+    /// Its longest canvas's length.
+    pub fn duration_ms(&self) -> u64 {
+        self.canvases.iter().map(|c| c.sequence.duration_ms()).max().unwrap_or(0)
+    }
+
+    // ------------------------------------------------------------ files
 
     pub fn dir(workspace: &Path) -> PathBuf {
         workspace.join("edits")
@@ -1956,7 +2349,9 @@ impl Project {
                 id: p.id,
                 name: p.name.clone(),
                 modified_ms: p.modified_ms,
-                duration_ms: p.sequence.duration_ms(),
+                duration_ms: p.duration_ms(),
+                size: p.canvases.first().map_or((0, 0), |c| c.sequence.size),
+                canvases: p.canvases.len(),
             })
             .collect();
         out.sort_by_key(|p| std::cmp::Reverse(p.modified_ms));
@@ -1966,7 +2361,12 @@ impl Project {
     pub fn load(workspace: &Path, id: Id) -> std::io::Result<Project> {
         let mut p: Project =
             serde_json::from_slice(&std::fs::read(Self::path(workspace, id))?).map_err(std::io::Error::other)?;
-        p.sequence.name_effect_keys();
+        if p.canvases.is_empty() {
+            p.canvases.push(Canvas::new("Landscape", (1920, 1080), 30.0));
+        }
+        for c in &mut p.canvases {
+            c.sequence.name_effect_keys();
+        }
         Ok(p)
     }
 
@@ -2001,6 +2401,8 @@ pub fn take_look_zooms(m: &Media) -> Vec<crate::edit::Zoom> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::sequence::Project;
 
     fn medium(name: &str, kind: MediaKind, ms: u64, sound: bool) -> Media {
         let path = PathBuf::from(format!("/m/{name}"));
@@ -2024,7 +2426,8 @@ mod tests {
 
     #[test]
     fn the_parts_of_one_thing_start_together_their_sounds_apart_and_linked() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let mut screen = medium("screen.mp4", MediaKind::Video, 6_000, true);
         screen.studio_take = Some("/takes/a.lightair-take".into());
         // a camera whose sound the scene had muted
@@ -2081,7 +2484,7 @@ mod tests {
         assert_eq!(Project::list(ws.path()).len(), 1);
     }
 
-    fn video(seq: &mut Sequence, name: &str, ms: u64) -> Id {
+    fn video(seq: &mut SeqMut, name: &str, ms: u64) -> Id {
         seq.add_media(Media {
             id: Id::new(),
             name: name.into(),
@@ -2102,7 +2505,8 @@ mod tests {
 
     #[test]
     fn clips_go_end_to_end_and_overlaps_go_up_a_track() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let a = video(&mut s, "a", 10_000);
         let b = video(&mut s, "b", 4_000);
         let ca = s.append(a).unwrap();
@@ -2125,7 +2529,8 @@ mod tests {
 
     #[test]
     fn trims_and_splits_keep_the_medium_in_step() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let a = video(&mut s, "a", 10_000);
         let c = s.append(a).unwrap();
         s.trim_start(c, 2_000);
@@ -2145,7 +2550,8 @@ mod tests {
 
     #[test]
     fn titles_keyframes_split_and_trim() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let t = s.place_content(Content::Text(TextStyle::title("Hi")), 1_000, 4_000);
         assert_eq!(s.tracks[0].kind, TrackKind::Video);
         let c = s.clip_mut(t).unwrap();
@@ -2174,7 +2580,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("big.mp4");
         std::fs::write(&file, vec![7u8; 300 << 10]).unwrap();
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let id = video(&mut s, "big", 1_000);
         let mut m = s.media(id).unwrap().clone();
         m.path = file.clone();
@@ -2193,7 +2600,8 @@ mod tests {
 
     #[test]
     fn cutting_words_out_closes_up_the_track() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let a = video(&mut s, "a", 10_000);
         let b = video(&mut s, "b", 4_000);
         let first = s.append(a).unwrap();
@@ -2210,7 +2618,8 @@ mod tests {
 
     #[test]
     fn deleting_left_and_right_of_the_playhead_and_the_magnet_closing_the_gap() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let a = video(&mut s, "a", 4_000);
         let b = video(&mut s, "b", 4_000);
         let first = s.append(a).unwrap();
@@ -2228,7 +2637,8 @@ mod tests {
 
     #[test]
     fn a_marker_toggles_and_one_near_the_playhead_is_taken_away() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         s.toggle_marker(2_000, 50);
         s.toggle_marker(500, 50);
         assert_eq!(s.markers, vec![500, 2_000], "in time order");
@@ -2238,7 +2648,8 @@ mod tests {
 
     #[test]
     fn a_detached_sound_stays_linked_to_its_video() {
-        let mut s = Sequence::new((1920, 1080), 30);
+        let mut s_project = Project::new("", (1920, 1080), 30);
+        let mut s = s_project.first_mut();
         let a = video(&mut s, "a", 4_000);
         let b = video(&mut s, "b", 4_000);
         let first = s.append(a).unwrap();

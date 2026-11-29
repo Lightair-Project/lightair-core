@@ -3,7 +3,7 @@
 
 use lightair_render::media;
 use lightair_render::seqrender::{SequenceRenderer, Shown};
-use lightair_render::sequence::{Media, Sequence};
+use lightair_render::sequence::{Media, Project};
 
 /// The luma (Y) at the middle of an NV12 frame.
 fn luma(f: &lightair_render::surface::Frame) -> u8 {
@@ -25,7 +25,8 @@ fn luma(f: &lightair_render::surface::Frame) -> u8 {
 fn previews_come_as_surfaces_with_the_picture_in_them() {
     let dir = tempfile::tempdir().unwrap();
     let Ok(ff) = media::ffmpeg() else { return };
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     for (name, colour) in [("red.mp4", "red"), ("blue.mp4", "blue")] {
         let p = dir.path().join(name);
         assert!(
@@ -49,7 +50,7 @@ fn previews_come_as_surfaces_with_the_picture_in_them() {
         let m = seq.add_media(Media::from_file(&p).unwrap());
         seq.append(m).unwrap();
     }
-    let Ok(mut r) = SequenceRenderer::new_with(&seq, Some((320, 180))) else { return };
+    let Ok(mut r) = SequenceRenderer::new_with(seq.view(), Some((320, 180))) else { return };
     r.set_zero_copy(true);
     let (Shown::Surface(red), Shown::Surface(blue)) = (r.shown(500), r.shown(1_500)) else {
         panic!("previews should be surfaces")

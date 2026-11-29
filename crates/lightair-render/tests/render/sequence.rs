@@ -7,7 +7,8 @@ use std::process::Command;
 use lightair_render::media::{self, Codec};
 use lightair_render::seqrender::SequenceRenderer;
 use lightair_render::sequence::{
-    Content, Filter, Keyframe, Media, Sequence, TextStyle, TrackKind, Transform, Transition, TransitionKind,
+    Content, Filter, Keyframe, Media, Project, SeqRef, Sequence, TextStyle, TrackKind, Transform, Transition,
+    TransitionKind,
 };
 
 fn lavfi(dir: &Path, name: &str, input: &str) -> Option<std::path::PathBuf> {
@@ -49,7 +50,8 @@ fn tracks_stack_clips_follow_each_other_and_the_export_sounds() {
             .success()
     );
 
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let r = seq.add_media(Media::from_file(&red).unwrap());
     let b = seq.add_media(Media::from_file(&blue).unwrap());
     let t = seq.add_media(Media::from_file(&tone).unwrap());
@@ -64,7 +66,7 @@ fn tracks_stack_clips_follow_each_other_and_the_export_sounds() {
     let (tt, _) = seq.find(tone_clip).unwrap();
     assert_eq!(seq.tracks[tt].kind, TrackKind::Audio);
 
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
@@ -99,7 +101,8 @@ fn text_filters_keyframes_and_a_crossfade() {
         eprintln!("FFmpeg isn't installed; skipping");
         return;
     };
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let r = seq.add_media(Media::from_file(&red).unwrap());
     let b = seq.add_media(Media::from_file(&blue).unwrap());
     let first = seq.append(r).unwrap();
@@ -120,7 +123,7 @@ fn text_filters_keyframes_and_a_crossfade() {
         Keyframe { at_ms: 4_000, transform: Transform { x: 200.0, scale: 0.5, ..Transform::default() } },
     ];
 
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
@@ -162,13 +165,17 @@ fn captions_hear_the_sequences_sound() {
             .unwrap()
             .success()
     );
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let silent = seq.clone();
     let t = seq.add_media(Media::from_file(&tone).unwrap());
     seq.place(t, 1_000, None).unwrap();
     let wav = dir.path().join("speech.wav");
-    assert!(!lightair_render::seqrender::sound_to(&silent, &wav).unwrap(), "no sound, nothing to hear");
-    assert!(lightair_render::seqrender::sound_to(&seq, &wav).unwrap());
+    assert!(
+        !lightair_render::seqrender::sound_to(SeqRef::new(&[], &silent), &wav).unwrap(),
+        "no sound, nothing to hear"
+    );
+    assert!(lightair_render::seqrender::sound_to(seq.view(), &wav).unwrap());
     let c = media::contents(&wav).unwrap();
     assert!(c.audio && (c.duration_ms as i64 - 3_000).abs() < 150, "{} ms", c.duration_ms);
 
@@ -221,7 +228,8 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
             .unwrap()
             .success()
     );
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&toned).unwrap());
     let clip = seq.append(m).unwrap();
     let full = sound::decode(&toned, 48_000, 2).unwrap();
@@ -239,7 +247,7 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
     c.fade_in_ms = 1_000;
     c.volume_keys = vec![VolumeKey { at_ms: 2_000, volume: 1.0 }, VolumeKey { at_ms: 3_000, volume: 0.2 }];
 
-    let mut child = sound::stream(&seq, 0, 48_000).unwrap().expect("it has sound");
+    let mut child = sound::stream(seq.view(), 0, 48_000).unwrap().expect("it has sound");
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut bytes).unwrap();
     child.wait().unwrap();
@@ -250,7 +258,7 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
     assert!(loudest(&mixed, 3_200, 3_800) < level * 0.3, "turned down");
 
     // from a later point
-    let mut child = sound::stream(&seq, 1_500, 48_000).unwrap().unwrap();
+    let mut child = sound::stream(seq.view(), 1_500, 48_000).unwrap().unwrap();
     let mut later = Vec::new();
     std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut later).unwrap();
     child.wait().unwrap();
@@ -258,10 +266,10 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
 
     // a cleaned voice is made once, as long as the original, and then mixed instead
     seq.clip_mut(sound_clip).unwrap().voice = Some(VoiceClean::default());
-    assert_eq!(sound::voices_to_clean(&seq).len(), 1);
-    sound::prepare(&seq).unwrap();
-    assert!(sound::voices_to_clean(&seq).is_empty());
-    let (inputs, _) = sound::mix_of(&seq);
+    assert_eq!(sound::voices_to_clean(seq.view()).len(), 1);
+    sound::prepare(seq.view()).unwrap();
+    assert!(sound::voices_to_clean(seq.view()).is_empty());
+    let (inputs, _) = sound::mix_of(seq.view());
     // (the cache is set once a run: whichever test set it first)
     assert!(inputs[0].starts_with(sound::cache()), "{inputs:?}");
     let cleaned = sound::decode(&inputs[0], 48_000, 2).unwrap();
@@ -279,11 +287,11 @@ fn proxies_and_filmstrips() {
         eprintln!("FFmpeg isn't installed; skipping");
         return;
     };
-    let mut seq = Sequence::new((1920, 1080), 30);
-    let m = seq.add_media(Media::from_file(&big).unwrap());
-    assert!(seq.proxies_missing().is_empty(), "only media on the timeline");
-    seq.append(m).unwrap();
-    let missing = seq.proxies_missing();
+    let mut seq_project = Project::new("", (1920, 1080), 30);
+    let m = seq_project.add_media(Media::from_file(&big).unwrap());
+    assert!(seq_project.proxies_missing().is_empty(), "only media on the timeline");
+    seq_project.first_mut().append(m).unwrap();
+    let missing = seq_project.proxies_missing();
     assert_eq!(missing.len(), 1);
     let medium = &missing[0];
     let mut steps = 0;
@@ -296,7 +304,7 @@ fn proxies_and_filmstrips() {
     let proxy = medium.proxy().expect("made");
     let p = media::probe(&proxy).unwrap();
     assert_eq!((p.width, p.height), (1920, 1080), "fitted in 1080p");
-    assert!(seq.proxies_missing().is_empty());
+    assert!(seq_project.proxies_missing().is_empty());
     // named by its content: the file moved (or copied to another device), its proxy is found
     let moved = dir.path().join("elsewhere/big-moved.mp4");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
@@ -305,12 +313,13 @@ fn proxies_and_filmstrips() {
     there.path = moved.clone();
     assert_eq!(there.proxy(), Some(proxy.clone()), "found after the file moved");
     std::fs::rename(&moved, &big).unwrap();
-    seq.proxies = false;
-    assert!(seq.proxies_missing().is_empty(), "none wanted when they're off");
-    seq.proxies = true;
+    seq_project.proxies = false;
+    assert!(seq_project.proxies_missing().is_empty(), "none wanted when they're off");
+    seq_project.proxies = true;
 
     // a preview reads the proxy, at the player's size; the export the original
-    let mut r = match SequenceRenderer::new(&seq) {
+    let seq = seq_project.first();
+    let mut r = match SequenceRenderer::new(seq) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
@@ -359,13 +368,15 @@ fn music_ducks_under_voices() {
         p
     };
     let (voice, music) = (tone("voice.wav", 300, 2), tone("music.wav", 800, 6));
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let v = seq.add_media(Media::from_file(&voice).unwrap());
     let m = seq.add_media(Media::from_file(&music).unwrap());
     seq.place(v, 2_000, None).unwrap();
     let bed = seq.place(m, 0, None).unwrap();
+    let media = seq.media.clone();
     let level = |seq: &Sequence, a: u64, b: u64| {
-        let mut child = sound::stream(seq, 0, 48_000).unwrap().unwrap();
+        let mut child = sound::stream(SeqRef::new(&media, seq), 0, 48_000).unwrap().unwrap();
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut bytes).unwrap();
         child.wait().unwrap();
@@ -447,7 +458,8 @@ fn a_take_comes_as_its_parts() {
     assert_eq!(parts[1].kind, lightair_render::sequence::MediaKind::Video);
     assert!(parts[2..].iter().all(|m| m.kind == lightair_render::sequence::MediaKind::Audio));
     // placed together, each sound on a track of its own
-    let mut seq = Sequence::new((1920, 1080), 30);
+    let mut seq_project = Project::new("", (1920, 1080), 30);
+    let mut seq = seq_project.first_mut();
     let ids: Vec<_> = parts.into_iter().map(|m| seq.add_media(m)).collect();
     let clips: Vec<_> = ids.iter().map(|id| seq.place(*id, 1_000, None).unwrap()).collect();
     let tracks: Vec<usize> = clips.iter().map(|c| seq.find(*c).unwrap().0).collect();
@@ -519,12 +531,13 @@ fn a_takes_scene_comes_back_as_layers_where_they_were() {
     assert!(parts[1].media.as_ref().is_some_and(|m| m.studio_take.is_none() && m.kind == MediaKind::Video));
     assert!(matches!(parts[0].content, Some(Content::Shape(_))) && matches!(parts[3].content, Some(Content::Text(_))));
 
-    let mut seq = Sequence::new((1920, 1080), 30);
+    let mut seq_project = Project::new("", (1920, 1080), 30);
+    let mut seq = seq_project.first_mut();
     let clips: Vec<_> = parts.into_iter().map(|p| seq.place_part(p, 0, 2_000, None).unwrap()).collect();
     // bottom to top as in the scene: each later layer on a higher track (track 0 is the top)
     let tracks: Vec<usize> = clips[..4].iter().map(|c| seq.find(*c).unwrap().0).collect();
     assert!(tracks.windows(2).all(|w| w[0] > w[1]), "{tracks:?}");
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
@@ -615,7 +628,8 @@ fn every_audio_track_of_a_file_is_a_clip_of_its_own() {
     );
     let m = Media::from_file(&file).unwrap();
     assert_eq!(m.tracks, ["Mic", "Desktop audio", "Track 3"]);
-    let mut seq = Sequence::new((320, 180), 30);
+    let mut seq_project = Project::new("", (320, 180), 30);
+    let mut seq = seq_project.first_mut();
     let id = seq.add_media(m);
     let video = seq.append(id).unwrap();
     let sounds = seq.detach_sounds(video);
@@ -635,8 +649,9 @@ fn every_audio_track_of_a_file_is_a_clip_of_its_own() {
     assert_eq!(all, want, "all linked");
 
     // each plays its own track: alone, each is as loud as its track
+    let media = seq.media.clone();
     let level = |seq: &Sequence| {
-        let mut child = sound::stream(seq, 0, 48_000).unwrap().unwrap();
+        let mut child = sound::stream(SeqRef::new(&media, seq), 0, 48_000).unwrap().unwrap();
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut bytes).unwrap();
         child.wait().unwrap();
@@ -689,11 +704,12 @@ fn a_clips_waveform_is_what_it_plays() {
     let video = lavfi(dir.path(), "camera.mp4", "color=c=gray:s=320x180:r=30:d=2").unwrap();
     let mut m = Media::from_file(&video).unwrap();
     m.audio = vec![mic.clone(), desktop.clone()];
-    let mut seq = Sequence::new((320, 180), 30);
+    let mut seq_project = Project::new("", (320, 180), 30);
+    let mut seq = seq_project.first_mut();
     let id = seq.add_media(m);
     let clip = Clip::new(id, 0, 2_000);
     // what it plays: both
-    let src = sound::sources(&seq, &clip, false);
+    let src = sound::sources(seq.view(), &clip, false);
     assert_eq!(src, vec![(mic.clone(), None), (desktop.clone(), None)]);
     let (pm, pd) = (sound::peaks(&mic).unwrap(), sound::peaks(&desktop).unwrap());
     let both = sound::combine(&[&pm, &pd]);
@@ -739,10 +755,11 @@ fn a_takes_zooms_from_the_zoom_track_show() {
     .unwrap();
     let mut m = Media::studio_take_parts(&folder).into_iter().next().expect("the screen");
     m.zooms = Some(Vec::new());
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let id = seq.add_media(m);
     seq.place(id, 0, None).unwrap();
-    let mut r = SequenceRenderer::new(&seq).unwrap();
+    let mut r = SequenceRenderer::new(seq.view()).unwrap();
     let flat = r.frame(2_500);
     // a zoom added on the zoom track: the same moment, magnified
     seq.media[0].zooms = Some(vec![Zoom {
@@ -752,7 +769,7 @@ fn a_takes_zooms_from_the_zoom_track_show() {
         focus: Focus::Point { x: 0.5, y: 0.5 },
         auto: false,
     }]);
-    r.set(&seq).unwrap();
+    r.set(seq.view()).unwrap();
     let zoomed = r.frame(2_500);
     let differ = flat
         .chunks(4)
@@ -762,7 +779,7 @@ fn a_takes_zooms_from_the_zoom_track_show() {
     assert!(differ > flat.len() / 4 / 3, "the picture changed: {differ} pixels");
     // and taken away again
     seq.media[0].zooms = Some(Vec::new());
-    r.set(&seq).unwrap();
+    r.set(seq.view()).unwrap();
     let back = r.frame(2_500);
     let differ = flat
         .chunks(4)
@@ -784,7 +801,8 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
         eprintln!("FFmpeg isn't installed; skipping");
         return;
     };
-    let mut seq = Sequence::new((640, 180), 30);
+    let mut seq_project = Project::new("", (640, 180), 30);
+    let mut seq = seq_project.first_mut();
     let id = seq.add_media(Media::from_file(&file).unwrap());
     seq.place(id, 0, None).unwrap();
     // a white square over it, in the middle of the left half (another layer)
@@ -798,7 +816,7 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
     });
     let sq = seq.place_content(square, 0, 3_000);
     seq.clip_mut(sq).unwrap().transform.x = -160.0;
-    let Ok(mut r) = SequenceRenderer::new(&seq) else { return };
+    let Ok(mut r) = SequenceRenderer::new(seq.view()) else { return };
     let w = 640;
     let flat = r.frame(2_500);
     assert!(px(&flat, w, 600, 90)[2] > 150, "blue on the right");
@@ -807,7 +825,7 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
     // a region on the left half, 2x: the video and the square both magnified
     seq.zooms =
         vec![Zoom { start_ms: 0, end_ms: 3_000, scale: 2.0, focus: Focus::Point { x: 0.25, y: 0.5 }, auto: false }];
-    r.set(&seq).unwrap();
+    r.set(seq.view()).unwrap();
     let zoomed = r.frame(2_500);
     let right = px(&zoomed, w, 600, 90);
     assert!(right[0] > 150 && right[2] < 100, "the left half fills the frame: {right:?}");
@@ -815,11 +833,11 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
     assert!(grown.iter().all(|c| *c > 200), "the square grew with it: {grown:?}");
     // the zoom track switched off: kept, not drawn
     seq.zooms_hidden = true;
-    r.set(&seq).unwrap();
+    r.set(seq.view()).unwrap();
     assert!(px(&r.frame(2_500), w, 600, 90)[2] > 150, "not zoomed while the track is off");
     seq.zooms_hidden = false;
     seq.zooms.clear();
-    r.set(&seq).unwrap();
+    r.set(seq.view()).unwrap();
     assert!(px(&r.frame(1_500), w, 600, 90)[2] > 150, "as it was");
 }
 
@@ -840,7 +858,8 @@ fn a_takes_own_zooms_move_onto_the_zoom_track() {
     .unwrap();
     let mut m = Media::studio_take_parts(&folder).into_iter().next().expect("the screen");
     m.zooms = Some(vec![Zoom { start_ms: 1_000, end_ms: 2_000, scale: 2.0, focus: Focus::Pointer, auto: true }]);
-    let mut seq = Sequence::new((640, 360), 30);
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
     let id = seq.add_media(m);
     // placed a second in, from half a second into the take
     let c = seq.place(id, 1_000, None).unwrap();

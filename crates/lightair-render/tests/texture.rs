@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lightair_render::media::{self, Backend, Contents, MediaError, Picture, Probe, VideoReader};
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{Media, Sequence};
+use lightair_render::sequence::{Media, Project};
 use lightair_render::texture::PixelBuffer;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_video::{
@@ -105,10 +105,11 @@ impl Backend for Orange {
 #[test]
 fn a_decoders_buffers_are_drawn_as_they_are() {
     media::set_backend(Arc::new(Orange));
-    let mut seq = Sequence::new((320, 180), 30);
+    let mut seq_project = Project::new("", (320, 180), 30);
+    let mut seq = seq_project.first_mut();
     let id = seq.add_media(Media::from_file(Path::new("/nowhere/clip.orange")).unwrap());
     seq.append(id).unwrap();
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) if std::env::var_os("LIGHTAIR_REQUIRE_GPU").is_none() => {
             eprintln!("no GPU here ({e}); skipping");

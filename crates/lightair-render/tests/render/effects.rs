@@ -4,7 +4,7 @@ use std::process::Command;
 
 use lightair_render::media;
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{ClipEffect, Media, Sequence};
+use lightair_render::sequence::{ClipEffect, Media, Project, SeqRef, Sequence};
 
 fn differ(a: &[u8], b: &[u8]) -> usize {
     a.chunks(4)
@@ -29,10 +29,11 @@ fn every_effect_changes_the_picture_and_hidden_areas_pixelate() {
             .unwrap()
             .success()
     );
-    let mut seq = Sequence::new((320, 180), 30);
+    let mut seq_project = Project::new("", (320, 180), 30);
+    let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&src).unwrap());
     let clip = seq.append(m).unwrap();
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
@@ -48,7 +49,7 @@ fn every_effect_changes_the_picture_and_hidden_areas_pixelate() {
         let mut s = seq.clone();
         let def = lightair_model::catalog::def(kind).unwrap();
         s.clip_mut(clip).unwrap().effects = vec![ClipEffect::new(*kind, def.defaults())];
-        r.set(&s).unwrap();
+        r.set(SeqRef::new(seq.media, &s)).unwrap();
         let f = r.frame(1_000);
         let n = differ(&plain, &f);
         eprintln!("{kind}: {n} pixels changed");
@@ -73,7 +74,7 @@ fn every_effect_changes_the_picture_and_hidden_areas_pixelate() {
             ..ClipEffect::new("fx.mono", lightair_model::catalog::def("fx.mono").unwrap().defaults())
         },
     ];
-    r.set(&s).unwrap();
+    r.set(SeqRef::new(seq.media, &s)).unwrap();
     let f = r.frame(1_000);
     let i = (90 * 320 + 40) * 4;
     assert!(f[i].abs_diff(f[i + 1]) < 6 && f[i].abs_diff(f[i + 2]) < 6, "grey: {:?}", &f[i..i + 3]);
@@ -81,7 +82,7 @@ fn every_effect_changes_the_picture_and_hidden_areas_pixelate() {
     // the left half hidden: blocks there, the right half as it was
     let mut s = seq.clone();
     s.clip_mut(clip).unwrap().hidden = vec![(0.0, 0.0, 0.5, 1.0)];
-    r.set(&s).unwrap();
+    r.set(SeqRef::new(seq.media, &s)).unwrap();
     let f = r.frame(1_000);
     let half = |img: &[u8], left: bool| -> Vec<u8> {
         img.chunks(320 * 4)
@@ -122,23 +123,24 @@ fn cropped_and_mirrored() {
             .unwrap()
             .success()
     );
-    let mut seq = Sequence::new((320, 180), 30);
+    let mut seq_project = Project::new("", (320, 180), 30);
+    let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&src).unwrap());
     let clip = seq.append(m).unwrap();
-    let Ok(mut r) = SequenceRenderer::new(&seq) else { return };
+    let Ok(mut r) = SequenceRenderer::new(seq.view()) else { return };
     let at = |f: &[u8], x: u32, y: u32| f[((y * 320 + x) * 4) as usize..][..3].to_vec();
     let plain = r.frame(500);
     assert!(at(&plain, 40, 90)[0] > 200 && at(&plain, 280, 90)[2] > 200);
     // mirrored: blue on the left
     seq.clip_mut(clip).unwrap().flip_h = true;
-    r.set(&seq).unwrap();
+    r.set(seq.view()).unwrap();
     let f = r.frame(500);
     assert!(at(&f, 40, 90)[2] > 200 && at(&f, 280, 90)[0] > 200, "mirrored");
     // the left half cut away: blue where it was, nothing left of it
     let c = seq.clip_mut(clip).unwrap();
     c.flip_h = false;
     c.crop = (0.5, 0.0, 0.0, 0.0);
-    r.set(&seq).unwrap();
+    r.set(seq.view()).unwrap();
     let f = r.frame(500);
     assert!(at(&f, 280, 90)[2] > 200, "the right half stays where it was");
     assert!(at(&f, 40, 90).iter().all(|v| *v < 30), "the cut part is gone: {:?}", at(&f, 40, 90));
@@ -170,10 +172,11 @@ fn a_lut_grades_the_picture() {
     }
     let table = dir.path().join("invert.cube");
     std::fs::write(&table, cube).unwrap();
-    let mut seq = Sequence::new((160, 90), 30);
+    let mut seq_project = Project::new("", (160, 90), 30);
+    let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&src).unwrap());
     let clip = seq.append(m).unwrap();
-    let Ok(mut r) = SequenceRenderer::new(&seq) else { return };
+    let Ok(mut r) = SequenceRenderer::new(seq.view()) else { return };
     let mid = (45 * 160 + 80) * 4;
     let lut = |file: &std::path::Path, amount: f64| {
         let mut settings = serde_json::Map::new();
@@ -181,8 +184,9 @@ fn a_lut_grades_the_picture() {
         settings.insert("amount".into(), serde_json::json!(amount));
         ClipEffect::new("fx.lut", settings)
     };
+    let media = seq.media.clone();
     let px = |r: &mut SequenceRenderer, s: &Sequence| {
-        r.set(s).unwrap();
+        r.set(SeqRef::new(&media, s)).unwrap();
         r.frame(500)[mid..mid + 3].to_vec()
     };
     let mut s = seq.clone();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lightair_render::media::{self, Backend, Contents, MediaError, Probe, VideoReader};
 use lightair_render::mix::Mix;
-use lightair_render::sequence::{Media, Sequence, Track, TrackKind};
+use lightair_render::sequence::{Media, Project, Track, TrackKind};
 
 const RATE: u32 = 1_000;
 
@@ -45,8 +45,9 @@ impl Backend for Dc {
 /// A clip's file, where it starts, and what's done to it.
 type Placed<'a> = (&'a str, u64, &'a dyn Fn(&mut lightair_render::sequence::Clip));
 
-fn sequence(clips: &[Placed]) -> Sequence {
-    let mut s = Sequence::new((320, 180), 30);
+fn sequence(clips: &[Placed]) -> Project {
+    let mut project = Project::new("", (320, 180), 30);
+    let mut s = project.first_mut();
     s.tracks.clear();
     for (file, start, edit) in clips {
         let m = Media::from_file(Path::new(file)).unwrap();
@@ -55,7 +56,7 @@ fn sequence(clips: &[Placed]) -> Sequence {
         edit(&mut c);
         s.tracks.push(Track { clips: vec![c], ..Track::empty(TrackKind::Audio) });
     }
-    s
+    project
 }
 
 fn left(stereo: &[f32], ms: usize) -> f32 {
@@ -71,7 +72,7 @@ fn clips_are_placed_shaped_sped_and_ducked() {
         c.volume = 0.5;
         c.fade_in_ms = 1_000;
     })]);
-    let mix = Mix::new(&s, RATE).unwrap().unwrap();
+    let mix = Mix::new(s.first(), RATE).unwrap().unwrap();
     let all = mix.render(0, 6 * RATE as usize);
     assert_eq!(left(&all, 500), 0.0, "before it starts");
     assert!((left(&all, 1_500) - 0.125).abs() < 0.01, "half faded in: {}", left(&all, 1_500));
@@ -86,16 +87,17 @@ fn clips_are_placed_shaped_sped_and_ducked() {
         c.speed = 2.0;
     })]);
     assert_eq!(s.duration_ms(), 2_000);
-    let fast = Mix::new(&s, RATE).unwrap().unwrap().render(0, 3 * RATE as usize);
+    let fast = Mix::new(s.first(), RATE).unwrap().unwrap().render(0, 3 * RATE as usize);
     assert!((left(&fast, 1_000) - 0.5).abs() < 1e-3, "{}", left(&fast, 1_000));
     assert_eq!(left(&fast, 2_500), 0.0);
 
     // music under a voice is pressed down; alone it isn't
     let duck = |c: &mut lightair_render::sequence::Clip| c.duck = true;
-    let music = Mix::new(&sequence(&[("/a/0.4.dc", 0, &duck)]), RATE).unwrap().unwrap().render(0, 3 * RATE as usize);
+    let music =
+        Mix::new(sequence(&[("/a/0.4.dc", 0, &duck)]).first(), RATE).unwrap().unwrap().render(0, 3 * RATE as usize);
     assert!((left(&music, 2_000) - 0.4).abs() < 1e-4);
     let s = sequence(&[("/a/0.4.dc", 0, &duck), ("/a/0.3.dc", 1_000, &|_| {})]);
-    let both = Mix::new(&s, RATE).unwrap().unwrap().render(0, 3 * RATE as usize);
+    let both = Mix::new(s.first(), RATE).unwrap().unwrap().render(0, 3 * RATE as usize);
     assert!((left(&both, 500) - 0.4).abs() < 1e-4, "no voice yet: {}", left(&both, 500));
     // the voice 0.3 and the music by (0.02 + (0.3 - 0.02) / 8) / 0.3
     let g = (0.02 + (0.3 - 0.02) / 8.0) / 0.3;
@@ -103,5 +105,5 @@ fn clips_are_placed_shaped_sped_and_ducked() {
 
     // a muted clip and silence
     let s = sequence(&[("/a/0.5.dc", 0, &|c| c.muted = true)]);
-    assert!(Mix::new(&s, RATE).unwrap().is_none());
+    assert!(Mix::new(s.first(), RATE).unwrap().is_none());
 }

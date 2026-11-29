@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 use crate::media::{self, MediaError};
-use crate::sequence::{Clip, MediaKind, Sequence, TrackKind, VoiceClean};
+use crate::sequence::{Clip, MediaKind, SeqRef, TrackKind, VoiceClean};
 
 /// The rate sound is decoded, cleaned and played at.
 pub const RATE: u32 = 48_000;
@@ -232,7 +232,7 @@ pub type Source = (PathBuf, Option<u32>);
 
 /// What a clip's sound comes from, before any clean-up: a take's stems, or the file's audio
 /// track the clip plays (every track, for a video clip whose sound isn't apart).
-pub fn sources(seq: &Sequence, c: &Clip, video_track: bool) -> Vec<Source> {
+pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
     let Some(m) = seq.media(c.media) else { return Vec::new() };
     // a picture track's clips play their own sound; stills have none
     if m.kind == MediaKind::Image || (video_track && m.audio.is_empty()) {
@@ -251,7 +251,7 @@ pub fn sources(seq: &Sequence, c: &Clip, video_track: bool) -> Vec<Source> {
 
 /// What a clip's sound is played from: its sources, a cleaned voice in place of each when
 /// it's been made.
-pub(crate) fn sound_files(seq: &Sequence, c: &Clip, video_track: bool) -> Vec<Source> {
+pub(crate) fn sound_files(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
     let files = sources(seq, c, video_track);
     match c.voice {
         Some(v) => files
@@ -265,9 +265,9 @@ pub(crate) fn sound_files(seq: &Sequence, c: &Clip, video_track: bool) -> Vec<So
     }
 }
 
-pub(crate) fn sounding(seq: &Sequence) -> impl Iterator<Item = (&Clip, bool)> {
+pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Clip, bool)> {
     // (a video track isn't muted: its sound is on the audio tracks)
-    seq.tracks.iter().filter(|t| !t.muted || t.kind == TrackKind::Video).flat_map(|t| {
+    seq.seq.tracks.iter().filter(|t| !t.muted || t.kind == TrackKind::Video).flat_map(|t| {
         let video = t.kind == TrackKind::Video;
         t.clips
             .iter()
@@ -277,7 +277,7 @@ pub(crate) fn sounding(seq: &Sequence) -> impl Iterator<Item = (&Clip, bool)> {
 }
 
 /// The voices the sequence asks to be cleaned that haven't been yet (file, its track, setting).
-pub fn voices_to_clean(seq: &Sequence) -> Vec<(PathBuf, Option<u32>, VoiceClean)> {
+pub fn voices_to_clean(seq: SeqRef<'_>) -> Vec<(PathBuf, Option<u32>, VoiceClean)> {
     let mut out: Vec<(PathBuf, Option<u32>, VoiceClean)> = Vec::new();
     for (c, video) in sounding(seq) {
         let Some(v) = c.voice else { continue };
@@ -291,7 +291,7 @@ pub fn voices_to_clean(seq: &Sequence) -> Vec<(PathBuf, Option<u32>, VoiceClean)
 }
 
 /// Cleans every voice the sequence asks for that isn't yet.
-pub fn prepare(seq: &Sequence) -> Result<(), MediaError> {
+pub fn prepare(seq: SeqRef<'_>) -> Result<(), MediaError> {
     for (f, s, v) in voices_to_clean(seq) {
         clean_track(&f, s, v, &cleaned_path_of(&f, s, v))?;
     }
@@ -320,7 +320,7 @@ fn volume_expr(c: &Clip) -> String {
 
 /// The sound of the whole sequence as an FFmpeg filter over `inputs` (in order, from input
 /// 1), or `None` when nothing makes a sound.
-pub fn mix_of(seq: &Sequence) -> (Vec<PathBuf>, Option<String>) {
+pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut parts = Vec::new();
     // which parts are turned down under the others
@@ -376,7 +376,7 @@ pub fn mix_of(seq: &Sequence) -> (Vec<PathBuf>, Option<String>) {
 }
 
 /// FFmpeg reading the sequence's sound, its mix at `[aout]`; `None` if it has none.
-fn mixing(seq: &Sequence) -> Result<Option<Command>, MediaError> {
+fn mixing(seq: SeqRef<'_>) -> Result<Option<Command>, MediaError> {
     let (inputs, mix) = mix_of(seq);
     let Some(mix) = mix else { return Ok(None) };
     let mut cmd = media::command(media::ffmpeg()?);
@@ -392,7 +392,7 @@ fn mixing(seq: &Sequence) -> Result<Option<Command>, MediaError> {
 
 /// The sequence's sound alone, mixed into `out` (a WAV, 16 kHz mono, for speech). False if it
 /// has none.
-pub fn sound_to(seq: &Sequence, out: &Path) -> Result<bool, MediaError> {
+pub fn sound_to(seq: SeqRef<'_>, out: &Path) -> Result<bool, MediaError> {
     prepare(seq)?;
     let Some(mut cmd) = mixing(seq)? else { return Ok(false) };
     let ok = cmd.args(["-ac", "1", "-ar", "16000"]).arg(out).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
@@ -401,7 +401,7 @@ pub fn sound_to(seq: &Sequence, out: &Path) -> Result<bool, MediaError> {
 
 /// The sequence's sound from `from_ms`, as it's mixed: FFmpeg writing interleaved stereo f32 at
 /// `rate` to its stdout (for the player). Voices not yet cleaned play as they are.
-pub fn stream(seq: &Sequence, from_ms: u64, rate: u32) -> Result<Option<Child>, MediaError> {
+pub fn stream(seq: SeqRef<'_>, from_ms: u64, rate: u32) -> Result<Option<Child>, MediaError> {
     let Some(mut cmd) = mixing(seq)? else { return Ok(None) };
     cmd.args([
         "-ss",

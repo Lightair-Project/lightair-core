@@ -223,6 +223,8 @@ pub fn set_transform_field(t: &mut Transform, i: usize, v: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::sequence::Project;
     use lightair_model::Id;
 
     #[test]
@@ -251,7 +253,7 @@ mod tests {
 
     #[test]
     fn effect_keys_stay_with_their_effect() {
-        use crate::sequence::{ClipEffect, Sequence, Track, TrackKind};
+        use crate::sequence::{ClipEffect, Track, TrackKind};
         let mut c = Clip::new(Id::nil(), 0, 4_000);
         c.effects = vec![ClipEffect::new("fx.a", Default::default()), ClipEffect::new("fx.b", Default::default())];
         let key = format!("fx.{}.amount", c.effects[1].id);
@@ -271,7 +273,8 @@ mod tests {
         let mut old = Clip::new(Id::nil(), 0, 4_000);
         old.effects = c.effects.clone();
         old.anim.insert("fx.0.amount".into(), vec![Key { at_ms: 0, v: 0.5 }]);
-        let mut seq = Sequence::new((640, 360), 30);
+        let mut seq_project = Project::new("", (640, 360), 30);
+        let mut seq = seq_project.first_mut();
         seq.tracks = vec![Track { clips: vec![old], ..Track::empty(TrackKind::Video) }];
         seq.name_effect_keys();
         let named = format!("fx.{}.amount", seq.tracks[0].clips[0].effects[0].id);

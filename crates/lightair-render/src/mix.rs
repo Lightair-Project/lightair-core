@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::media::MediaError;
-use crate::sequence::{Clip, Sequence};
+use crate::sequence::{Clip, SeqRef};
 use crate::sound;
 
 /// Stereo.
@@ -106,7 +106,7 @@ impl Mix {
     /// The mix of `seq` at `rate` (samples a second); `None` when nothing in it makes a sound.
     /// Each source's first window is read now, so an unreadable one says so here; the rest as
     /// it's played.
-    pub fn new(seq: &Sequence, rate: u32) -> Result<Option<Mix>, MediaError> {
+    pub fn new(seq: SeqRef<'_>, rate: u32) -> Result<Option<Mix>, MediaError> {
         let mut read: HashMap<sound::Source, Arc<Source>> = HashMap::new();
         let mut parts = Vec::new();
         for (c, video) in sound::sounding(seq) {

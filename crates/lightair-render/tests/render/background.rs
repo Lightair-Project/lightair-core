@@ -5,7 +5,7 @@ use std::process::Command;
 
 use lightair_render::media;
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{Background, Media, Sequence};
+use lightair_render::sequence::{Background, Media, Project, SeqRef, Sequence};
 
 fn px(img: &[u8], w: u32, x: u32, y: u32) -> [i32; 3] {
     let i = ((y * w + x) * 4) as usize;
@@ -45,18 +45,20 @@ fn a_fitted_picture_has_its_fill_behind_it() {
             .success()
     );
     let (w, h) = (180u32, 320u32);
-    let mut seq = Sequence::new((w, h), 30);
+    let mut seq_project = Project::new("", (w, h), 30);
+    let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&src).unwrap());
     seq.append(m).unwrap();
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
             return;
         }
     };
+    let media = seq.media.clone();
     let mut frame = |s: &Sequence| {
-        r.set(s).unwrap();
+        r.set(SeqRef::new(&media, s)).unwrap();
         r.frame(500)
     };
     // (the bar: the top 10 px; the picture: the middle)
@@ -84,7 +86,7 @@ fn a_fitted_picture_has_its_fill_behind_it() {
     assert!(near(px(&f, w, w / 2, h / 2), 0xE0603A, 24), "the picture itself sharp on top");
 
     // it's saved with the sequence; an older file has none
-    let json = serde_json::to_value(&seq).unwrap();
+    let json = serde_json::to_value(&*seq).unwrap();
     assert_eq!(json["background"]["kind"], "blur");
     let back: Sequence = serde_json::from_value(json).unwrap();
     assert_eq!(back.background, seq.background);
@@ -121,18 +123,20 @@ fn a_clip_is_drawn_as_a_bubble() {
             .success()
     );
     let (w, h) = (200u32, 200u32);
-    let mut seq = Sequence::new((w, h), 30);
+    let mut seq_project = Project::new("", (w, h), 30);
+    let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&src).unwrap());
     let clip = seq.append(m).unwrap();
-    let mut r = match SequenceRenderer::new(&seq) {
+    let mut r = match SequenceRenderer::new(seq.view()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("no renderer here ({e}); skipping");
             return;
         }
     };
+    let media = seq.media.clone();
     let mut frame = |s: &Sequence| {
-        r.set(s).unwrap();
+        r.set(SeqRef::new(&media, s)).unwrap();
         r.frame(500)
     };
     let square = frame(&seq);
@@ -152,7 +156,7 @@ fn a_clip_is_drawn_as_a_bubble() {
     assert!(near(px(&f, w, 3, 3), 0x000000, 8));
 
     // saved with the clip; a clip from before has neither
-    let back: Sequence = serde_json::from_value(serde_json::to_value(&seq).unwrap()).unwrap();
+    let back: Sequence = serde_json::from_value(serde_json::to_value(&*seq).unwrap()).unwrap();
     let c = back.tracks.iter().flat_map(|t| &t.clips).find(|c| c.id == clip).unwrap();
     assert_eq!((c.radius, c.border), (0.5, Some((0x2060C0, 10.0))));
     let plain = serde_json::to_value(Sequence::new((w, h), 30)).unwrap();

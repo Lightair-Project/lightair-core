@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use lightair_render::media;
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{Media, Sequence};
+use lightair_render::sequence::{Media, Project};
 
 fn source(dir: &std::path::Path, name: &str, size: &str, fps: u32) -> std::path::PathBuf {
     let src = dir.join(name);
@@ -46,11 +46,12 @@ fn main() {
         [("hd.mp4", "1920x1080", 30, (1920, 1080)), ("retina.mp4", "2880x1800", 60, (2880, 1800))]
     {
         let src = source(dir.path(), name, size, fps);
-        let mut seq = Sequence::new(seq_size, fps);
+        let mut seq_project = Project::new("", seq_size, fps);
+        let mut seq = seq_project.first_mut();
         let m = seq.add_media(Media::from_file(&src).unwrap());
         seq.append(m).unwrap();
         for preview in [None, Some((1280, 720))] {
-            let mut r = SequenceRenderer::new(&seq).unwrap();
+            let mut r = SequenceRenderer::new(seq.view()).unwrap();
             r.set_preview(preview);
             r.frame(0);
             let start = Instant::now();

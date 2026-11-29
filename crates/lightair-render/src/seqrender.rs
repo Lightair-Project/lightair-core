@@ -11,7 +11,7 @@ use crate::compose::{Compositor, Layer, Pixels, fit};
 use crate::edit::{Edit, Look};
 use crate::export::{Renderer, Source};
 use crate::media::{self, Codec, Encoder, MediaError, Picture, Stream};
-use crate::sequence::{Clip, Media, MediaKind, Sequence, TrackKind, TransitionKind};
+use crate::sequence::{Clip, Media, MediaKind, SeqRef, Sequence, TrackKind, TransitionKind, media_of};
 
 /// A layer, before it's handed to the compositor.
 struct Pic {
@@ -88,6 +88,10 @@ impl TakePointer {
 
 pub struct SequenceRenderer {
     seq: Sequence,
+    /// The media its clips draw from (the project's).
+    media: Vec<Media>,
+    /// A preview reads proxies where there are (a project's `proxies`).
+    use_proxies: bool,
     compositor: Compositor,
     fps: f64,
     /// Videos read in time order, by clip (one clip, one reader: two clips of a file at once).
@@ -142,16 +146,18 @@ fn even(v: f32) -> u32 {
 }
 
 impl SequenceRenderer {
-    pub fn new(seq: &Sequence) -> Result<SequenceRenderer, MediaError> {
+    pub fn new(seq: SeqRef<'_>) -> Result<SequenceRenderer, MediaError> {
         Self::new_with(seq, None)
     }
 
     /// A renderer making previews of at most `preview` (see [`SequenceRenderer::set_preview`]).
-    pub fn new_with(seq: &Sequence, preview: Option<(u32, u32)>) -> Result<SequenceRenderer, MediaError> {
+    pub fn new_with(seq: SeqRef<'_>, preview: Option<(u32, u32)>) -> Result<SequenceRenderer, MediaError> {
         let out = out_size(seq.size, preview);
         let compositor = Compositor::new_with(out, Look::default(), preview.is_some()).map_err(MediaError::Failed)?;
         Ok(SequenceRenderer {
-            seq: seq.clone(),
+            seq: seq.seq.clone(),
+            media: seq.media.to_vec(),
+            use_proxies: true,
             compositor,
             fps: seq.fps.max(1.0),
             streams: HashMap::new(),
@@ -332,8 +338,17 @@ impl SequenceRenderer {
         self.out.0 as f32 / self.seq.size.0.max(1) as f32
     }
 
-    /// Takes a changed sequence (readers of clips that changed size start again).
-    pub fn set(&mut self, seq: &Sequence) -> Result<(), MediaError> {
+    /// Whether a preview reads proxies where there are (a project's `proxies`; on at first).
+    pub fn set_proxies(&mut self, on: bool) {
+        if self.use_proxies != on {
+            self.use_proxies = on;
+            self.proxies.clear();
+        }
+    }
+
+    /// Takes a changed sequence, or another canvas's (readers of clips that changed size start
+    /// again).
+    pub fn set(&mut self, seq: SeqRef<'_>) -> Result<(), MediaError> {
         let out = out_size(seq.size, self.preview);
         if seq.size != self.seq.size || out != self.out {
             self.compositor =
@@ -344,8 +359,8 @@ impl SequenceRenderer {
         }
         self.fps = seq.fps.max(1.0);
         // a studio_take whose zooms changed: its camera made again
-        for m in &seq.media {
-            if self.seq.media(m.id).is_some_and(|old| old.zooms != m.zooms) {
+        for m in seq.media {
+            if media_of(&self.media, m.id).is_some_and(|old| old.zooms != m.zooms) {
                 match (&m.zooms, self.takes.get_mut(&m.id)) {
                     (Some(z), Some((r, _))) => r.set_zooms(z),
                     _ => {
@@ -354,7 +369,8 @@ impl SequenceRenderer {
                 }
             }
         }
-        self.seq = seq.clone();
+        self.seq = seq.seq.clone();
+        self.media = seq.media.to_vec();
         self.proxies.clear();
         let alive: Vec<Id> = seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
         self.streams.retain(|id, _| alive.contains(id));
@@ -368,6 +384,11 @@ impl SequenceRenderer {
 
     pub fn sequence(&self) -> &Sequence {
         &self.seq
+    }
+
+    /// The sequence it draws, with its media.
+    pub fn seq(&self) -> SeqRef<'_> {
+        SeqRef::new(&self.media, &self.seq)
     }
 
     /// Where a clip's picture sits (its centre and drawn size, result pixels) at `t`: by its
@@ -399,11 +420,11 @@ impl SequenceRenderer {
             let r = self.made.get(content);
             return Some((Picture::Rgba(r.rgba), r.size, true));
         }
-        let media = self.seq.media(clip.media)?.clone();
+        let media = media_of(&self.media, clip.media)?.clone();
         let s = clip.source_held(t);
         if let Some(folder) = &media.studio_take {
             // a preview reads the screen's proxy when there is one
-            let proxy = if self.preview.is_some() && self.seq.proxies {
+            let proxy = if self.preview.is_some() && self.use_proxies {
                 self.proxies.entry(media.id).or_insert_with(|| media.proxy()).clone()
             } else {
                 None
@@ -448,7 +469,7 @@ impl SequenceRenderer {
             (draw.0 * self.k() / clip.transform_at(t).scale.max(0.01) * biggest / media.width.max(1) as f32).min(1.0);
         let size = (even(media.width as f32 * k), even(media.height as f32 * k));
         // a preview reads the proxy when there is one
-        let proxy = if self.preview.is_some() && self.seq.proxies {
+        let proxy = if self.preview.is_some() && self.use_proxies {
             self.proxies.entry(media.id).or_insert_with(|| media.proxy()).clone()
         } else {
             None
@@ -582,7 +603,7 @@ impl SequenceRenderer {
                 continue;
             }
             for c in tr.clips.iter().filter(|c| c.content.is_none()) {
-                let Some(m) = self.seq.media(c.media).filter(|m| m.studio_take.is_some()) else { continue };
+                let Some(m) = media_of(&self.media, c.media).filter(|m| m.studio_take.is_some()) else { continue };
                 let Some(folder) = &m.studio_take else { continue };
                 let Ok(log) = lightair_store::input_log::Log::read(&folder.join("input.bin")) else { continue };
                 let look = m.look.clone().unwrap_or_else(|| folder.join("edit.json"));
@@ -612,7 +633,7 @@ impl SequenceRenderer {
     /// One clip as a layer at `t`, with its animations, shifted by a transition.
     fn layer_of(&mut self, clip: &Clip, t: u64, sh: Shift, out: &mut Vec<Pic>) {
         let Some((picture, size, premultiplied)) = self.picture(clip, t) else { return };
-        let media = self.seq.media(clip.media).cloned();
+        let media = media_of(&self.media, clip.media).cloned();
         let made = clip.content.as_ref().map(|_| size);
         let (center, draw) = self.placement(clip, media.as_ref(), made, t);
         // its animation and the transition's move, on top of where it is
@@ -859,7 +880,7 @@ impl SequenceRenderer {
     /// The sound of the whole sequence as an FFmpeg filter over `inputs` (in order, from input
     /// 1), or `None` when nothing makes a sound.
     pub fn mix(&self) -> (Vec<PathBuf>, Option<String>) {
-        mix_of(&self.seq)
+        mix_of(self.seq())
     }
 
     /// Renders the sequence into `out`. `progress(fraction)` returns false to stop.
@@ -871,7 +892,7 @@ impl SequenceRenderer {
     ) -> Result<(), MediaError> {
         let total = self.seq.duration_ms().max(1);
         // voices to clean up, first
-        crate::sound::prepare(&self.seq)?;
+        crate::sound::prepare(self.seq())?;
         self.zero_copy = false;
         self.set_preview(None);
         let (inputs, mix) = self.mix();
@@ -913,7 +934,7 @@ impl SequenceRenderer {
         let end = to_ms.min(self.seq.duration_ms());
         let start = from_ms.min(end);
         let total = (end - start).max(1);
-        crate::sound::prepare(&self.seq)?;
+        crate::sound::prepare(self.seq())?;
         self.zero_copy = false;
         self.set_preview(None);
         // where nothing covers the frame: see-through, or black
@@ -989,13 +1010,16 @@ pub use crate::sound::{mix_of, sound_to};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::sequence::Project;
     use crate::sequence::{Content, ShapeKind, ShapeStyle};
 
     /// Made content (no media, no FFmpeg) comes back drawn: what runs on any GPU, a phone's
     /// OpenGL ES or Vulkan too.
     #[test]
     fn made_content_is_drawn() {
-        let mut seq = Sequence::new((320, 180), 30);
+        let mut seq_project = Project::new("", (320, 180), 30);
+        let mut seq = seq_project.first_mut();
         let main = seq.main_track();
         seq.place_content_on(
             Content::Shape(ShapeStyle {
@@ -1010,7 +1034,7 @@ mod tests {
             1_000,
             main,
         );
-        let mut r = match SequenceRenderer::new(&seq) {
+        let mut r = match SequenceRenderer::new(seq.view()) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("no GPU here ({e}); skipping");
@@ -1024,7 +1048,7 @@ mod tests {
         assert_eq!(px(5, 5), &[0, 0, 0, 255], "black around it");
 
         // a preview's frames (BGRA, as a window or a phone's player takes them)
-        let mut r = SequenceRenderer::new_with(&seq, Some((320, 320))).unwrap();
+        let mut r = SequenceRenderer::new_with(seq.view(), Some((320, 320))).unwrap();
         let f = r.frame(500);
         let px = |x: usize, y: usize| &f[(y * 320 + x) * 4..(y * 320 + x) * 4 + 4];
         assert_eq!(px(160, 90), &[0x86, 0x7C, 0x0E, 255], "the rectangle, BGRA");
