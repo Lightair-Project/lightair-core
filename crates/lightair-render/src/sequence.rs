@@ -595,6 +595,10 @@ pub struct Clip {
     /// Its colour grade: wheels (lift, gamma, gain), then curves; after its filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade: Option<crate::grade::Grade>,
+    /// A multicam cut: the multicam it plays and its active angle (`media` is that angle's
+    /// medium; `in_ms`/`out_ms` are the multicam's time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle: Option<crate::multicam::AngleRef>,
 }
 
 fn is_untilted(t: &(f32, f32)) -> bool {
@@ -979,6 +983,7 @@ impl Clip {
             tilt: (0.0, 0.0),
             adjustment: false,
             grade: None,
+            angle: None,
         }
     }
 
@@ -1548,7 +1553,7 @@ impl Sequence {
 
     /// A track of `kind` free over `start..end`, the preferred one first; a new one if none is
     /// (video tracks go above the others, audio tracks below).
-    fn free_track(&mut self, kind: TrackKind, preferred: Option<usize>, start: u64, end: u64) -> usize {
+    pub(crate) fn free_track(&mut self, kind: TrackKind, preferred: Option<usize>, start: u64, end: u64) -> usize {
         if let Some(p) =
             preferred.filter(|p| self.tracks.get(*p).is_some_and(|t| t.kind == kind && t.free(start, end, None)))
         {
@@ -2293,16 +2298,23 @@ pub struct SeqRef<'a> {
     pub seq: &'a Sequence,
     /// The project's compounds, which its compound clips play.
     pub compounds: &'a [Canvas],
+    /// The project's multicams, which its multicam cuts play.
+    pub multicams: &'a [crate::multicam::Multicam],
 }
 
 impl<'a> SeqRef<'a> {
     pub fn new(media: &'a [Media], seq: &'a Sequence) -> SeqRef<'a> {
-        SeqRef { media, seq, compounds: &[] }
+        SeqRef { media, seq, compounds: &[], multicams: &[] }
     }
 
     /// It, its compound clips playing `compounds`.
     pub fn with_compounds(self, compounds: &'a [Canvas]) -> SeqRef<'a> {
         SeqRef { compounds, ..self }
+    }
+
+    /// It, its multicam cuts playing `multicams`.
+    pub fn with_multicams(self, multicams: &'a [crate::multicam::Multicam]) -> SeqRef<'a> {
+        SeqRef { multicams, ..self }
     }
 
     pub fn compound(&self, id: Id) -> Option<&'a Canvas> {
@@ -2311,7 +2323,12 @@ impl<'a> SeqRef<'a> {
 
     /// A compound's sequence, with the same media and compounds.
     pub fn nested(&self, id: Id) -> Option<SeqRef<'a>> {
-        Some(SeqRef { media: self.media, seq: &self.compound(id)?.sequence, compounds: self.compounds })
+        Some(SeqRef {
+            media: self.media,
+            seq: &self.compound(id)?.sequence,
+            compounds: self.compounds,
+            multicams: self.multicams,
+        })
     }
 
     pub fn media(&self, id: Id) -> Option<&'a Media> {
@@ -2341,11 +2358,13 @@ pub struct SeqMut<'a> {
     pub seq: &'a mut Sequence,
     /// The project's compounds (not the one being changed, when it's a compound's).
     pub compounds: &'a [Canvas],
+    /// The project's multicams.
+    pub multicams: &'a [crate::multicam::Multicam],
 }
 
 impl<'a> SeqMut<'a> {
     pub fn new(media: &'a mut Vec<Media>, seq: &'a mut Sequence) -> SeqMut<'a> {
-        SeqMut { media, seq, compounds: &[] }
+        SeqMut { media, seq, compounds: &[], multicams: &[] }
     }
 
     pub fn media(&self, id: Id) -> Option<&Media> {
@@ -2363,12 +2382,12 @@ impl<'a> SeqMut<'a> {
 
     /// It read-only.
     pub fn view(&self) -> SeqRef<'_> {
-        SeqRef { media: self.media, seq: self.seq, compounds: self.compounds }
+        SeqRef { media: self.media, seq: self.seq, compounds: self.compounds, multicams: self.multicams }
     }
 
     /// It again, for a call that takes it by value.
     pub fn reborrow(&mut self) -> SeqMut<'_> {
-        SeqMut { media: self.media, seq: self.seq, compounds: self.compounds }
+        SeqMut { media: self.media, seq: self.seq, compounds: self.compounds, multicams: self.multicams }
     }
 }
 
@@ -2580,6 +2599,9 @@ pub struct Project {
     /// Sequences played by compound clips (not shown as canvases).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compounds: Vec<Canvas>,
+    /// Cameras of one moment lined up, played by multicam cuts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multicams: Vec<crate::multicam::Multicam>,
 }
 
 /// A project as the list shows it.
@@ -2613,6 +2635,7 @@ impl Project {
             proxies: true,
             canvases: vec![Canvas::new(Canvas::shape_name(size), size, fps as f64)],
             compounds: Vec::new(),
+            multicams: Vec::new(),
         }
     }
 
@@ -2634,17 +2657,22 @@ impl Project {
     /// A canvas's sequence (or a compound's, by its id) with the project's media and compounds.
     pub fn seq(&self, canvas: Id) -> Option<SeqRef<'_>> {
         let c = self.canvases.iter().chain(&self.compounds).find(|c| c.id == canvas)?;
-        Some(SeqRef { media: &self.media, seq: &c.sequence, compounds: &self.compounds })
+        Some(SeqRef { media: &self.media, seq: &c.sequence, compounds: &self.compounds, multicams: &self.multicams })
     }
 
     /// A canvas's sequence (or a compound's) with the project's media, to change. A compound
     /// being changed sees no compounds (the compound clips inside it draw nothing there).
     pub fn seq_mut(&mut self, canvas: Id) -> Option<SeqMut<'_>> {
         if let Some(c) = self.canvases.iter_mut().find(|c| c.id == canvas) {
-            return Some(SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &self.compounds });
+            return Some(SeqMut {
+                media: &mut self.media,
+                seq: &mut c.sequence,
+                compounds: &self.compounds,
+                multicams: &self.multicams,
+            });
         }
         let c = self.compounds.iter_mut().find(|c| c.id == canvas)?;
-        Some(SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &[] })
+        Some(SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &[], multicams: &self.multicams })
     }
 
     /// The first canvas's sequence (a project always has one).
@@ -2653,12 +2681,13 @@ impl Project {
             media: &self.media,
             seq: &self.canvases.first().expect("a project has a canvas").sequence,
             compounds: &self.compounds,
+            multicams: &self.multicams,
         }
     }
 
     pub fn first_mut(&mut self) -> SeqMut<'_> {
         let c = self.canvases.first_mut().expect("a project has a canvas");
-        SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &self.compounds }
+        SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &self.compounds, multicams: &self.multicams }
     }
 
     pub fn compound(&self, id: Id) -> Option<&Canvas> {
@@ -2840,10 +2869,12 @@ impl Project {
 
     /// Whether any canvas uses a medium.
     pub fn media_used(&self, id: Id) -> bool {
-        self.canvases
-            .iter()
-            .chain(&self.compounds)
-            .any(|c| c.sequence.tracks.iter().any(|t| t.clips.iter().any(|k| k.media == id && k.content.is_none())))
+        self.multicams.iter().any(|m| m.angles.iter().any(|a| a.media == id))
+            || self
+                .canvases
+                .iter()
+                .chain(&self.compounds)
+                .any(|c| c.sequence.tracks.iter().any(|t| t.clips.iter().any(|k| k.media == id && k.content.is_none())))
     }
 
     /// Removes a medium and its clips from every canvas; how many clips went.

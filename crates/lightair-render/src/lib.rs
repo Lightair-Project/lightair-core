@@ -24,6 +24,7 @@ pub mod mask;
 pub mod media;
 pub mod mix;
 pub mod motion;
+pub mod multicam;
 pub mod pointer;
 pub mod scene;
 pub mod seqrender;

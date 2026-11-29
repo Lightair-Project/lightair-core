@@ -133,6 +133,7 @@ impl Mix {
         let mut read: HashMap<sound::Source, Arc<Source>> = HashMap::new();
         let mut parts = Vec::new();
         for (t, c) in sound::sounding(seq) {
+            let c: &Clip = &c;
             // a compound clip: its compound's own mix, read as a source
             if let Some(id) = c.compound {
                 let nested = match seq.nested(id).filter(|_| depth < 8) {

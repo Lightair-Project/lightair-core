@@ -520,15 +520,23 @@ pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip, ramps: bool) -> 
 
 /// The clips that sound, with their tracks: unmuted, on an unmuted track (a video track's own
 /// sound isn't muted with it: its sound is on the audio tracks), and while any track is soloed,
-/// only the soloed tracks'.
-pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Track, &'a Clip)> {
+/// only the soloed tracks'. A multicam cut comes as its sound angle plays
+/// ([`crate::multicam::sound_clip`]).
+pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Track, std::borrow::Cow<'a, Clip>)> {
+    use std::borrow::Cow;
     let solo = seq.seq.tracks.iter().any(|t| t.solo);
-    seq.seq.tracks.iter().filter(move |t| (!t.muted || t.kind == TrackKind::Video) && (!solo || t.solo)).flat_map(|t| {
-        t.clips
-            .iter()
-            .filter(|c| !c.muted && c.content.is_none() && (c.volume > 0.0 || !c.volume_keys.is_empty()))
-            .map(move |c| (t, c))
-    })
+    seq.seq.tracks.iter().filter(move |t| (!t.muted || t.kind == TrackKind::Video) && (!solo || t.solo)).flat_map(
+        move |t| {
+            t.clips
+                .iter()
+                .filter(|c| !c.muted && c.content.is_none() && (c.volume > 0.0 || !c.volume_keys.is_empty()))
+                .filter_map(move |c| match c.angle {
+                    Some(_) => crate::multicam::sound_clip(seq, c).map(Cow::Owned),
+                    None => Some(Cow::Borrowed(c)),
+                })
+                .map(move |c| (t, c))
+        },
+    )
 }
 
 /// The sources the sequence asks to be run through a chain (voice clean-up, effects) that
@@ -542,11 +550,13 @@ pub fn sounds_to_make(seq: SeqRef<'_>) -> Vec<SoundJob> {
 /// As [`sounds_to_make`], into `out`, `depth` compounds deep (compound clips' compounds too).
 fn sounds_to_make_at(seq: SeqRef<'_>, depth: u8, out: &mut Vec<SoundJob>) {
     for (_, c) in sounding(seq) {
+        let c: &Clip = &c;
         if let Some(n) = c.compound.and_then(|id| seq.nested(id)).filter(|_| depth < 8) {
             sounds_to_make_at(n, depth + 1, out);
         }
     }
     for (t, c) in sounding(seq) {
+        let c: &Clip = &c;
         let chain = Chain::of(t, c);
         if chain.is_empty() {
             continue;
@@ -560,6 +570,7 @@ fn sounds_to_make_at(seq: SeqRef<'_>, depth: u8, out: &mut Vec<SoundJob>) {
     }
     // ramped clips' stretched sound, after the chains they're made from
     for (t, c) in sounding(seq).filter(|(_, c)| c.speed_ramped()) {
+        let c: &Clip = &c;
         let chain = Chain::of(t, c);
         for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
             let job = SoundJob { file, track, chain: chain.clone(), ramp: Some(c.clone()) };
@@ -639,6 +650,7 @@ fn mix_of_at(seq: SeqRef<'_>, depth: u8) -> (Vec<PathBuf>, Option<String>) {
     // which parts are turned down under the others
     let mut ducked: Vec<bool> = Vec::new();
     for (t, c) in sounding(seq) {
+        let c: &Clip = &c;
         // a compound clip's sound: its compound's mix, read as a file's sound would be
         let mut feeds: Vec<(String, bool)> = Vec::new();
         if let Some(id) = c.compound {

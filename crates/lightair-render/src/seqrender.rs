@@ -108,6 +108,8 @@ pub struct SequenceRenderer {
     /// The compounds its compound clips play, and a renderer for each such clip (its frames kept
     /// on the GPU, drawn as the clip's picture); how deep in compounds this one is.
     compounds: Vec<Canvas>,
+    /// The multicams its multicam cuts play.
+    multicams: Vec<crate::multicam::Multicam>,
     nested: HashMap<Id, SequenceRenderer>,
     depth: u8,
     compositor: Compositor,
@@ -181,6 +183,7 @@ impl SequenceRenderer {
             media: seq.media.to_vec(),
             use_proxies: true,
             compounds: seq.compounds.to_vec(),
+            multicams: seq.multicams.to_vec(),
             nested: HashMap::new(),
             depth: 0,
             compositor,
@@ -399,6 +402,7 @@ impl SequenceRenderer {
         self.seq = seq.seq.clone();
         self.media = seq.media.to_vec();
         self.compounds = seq.compounds.to_vec();
+        self.multicams = seq.multicams.to_vec();
         self.proxies.clear();
         let alive: Vec<Id> = seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
         self.streams.retain(|id, _| alive.contains(id));
@@ -417,7 +421,7 @@ impl SequenceRenderer {
 
     /// The sequence it draws, with its media.
     pub fn seq(&self) -> SeqRef<'_> {
-        SeqRef::new(&self.media, &self.seq).with_compounds(&self.compounds)
+        SeqRef::new(&self.media, &self.seq).with_compounds(&self.compounds).with_multicams(&self.multicams)
     }
 
     /// Where a clip's picture sits (its centre and drawn size, result pixels) at `t`: by its
@@ -453,7 +457,12 @@ impl SequenceRenderer {
             return self.compound_picture(clip, id, t);
         }
         let media = media_of(&self.media, clip.media)?.clone();
-        let s = clip.source_held(t);
+        // a multicam cut: its angle's medium at the multicam's time (nothing where it hasn't
+        // started or has ended)
+        let s = match clip.angle {
+            Some(_) => crate::multicam::picture_source(self.seq(), clip, t)?,
+            None => clip.source_held(t),
+        };
         if let Some(folder) = &media.studio_take {
             // a preview reads the screen's proxy when there is one
             let proxy = if self.preview.is_some() && self.use_proxies {
@@ -857,7 +866,8 @@ impl SequenceRenderer {
             let (w, h) = comp.sequence.size;
             (((w as f32 * k).ceil() as u32).max(2), ((h as f32 * k).ceil() as u32).max(2))
         });
-        let seq = SeqRef { media: &self.media, seq: &comp.sequence, compounds: &self.compounds };
+        let seq =
+            SeqRef { media: &self.media, seq: &comp.sequence, compounds: &self.compounds, multicams: &self.multicams };
         let child = match self.nested.entry(clip.id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
