@@ -59,6 +59,9 @@ pub struct Media {
     /// Its tags, for search.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Fields this version doesn't know (written by a newer one), kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Media {
@@ -93,6 +96,7 @@ impl Media {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            extra: Default::default(),
         })
     }
 
@@ -263,6 +267,7 @@ impl Media {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            extra: Default::default(),
         })
     }
 }
@@ -599,6 +604,9 @@ pub struct Clip {
     /// medium; `in_ms`/`out_ms` are the multicam's time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle: Option<crate::multicam::AngleRef>,
+    /// Fields this version doesn't know (written by a newer one), kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn is_untilted(t: &(f32, f32)) -> bool {
@@ -984,6 +992,7 @@ impl Clip {
             adjustment: false,
             grade: None,
             angle: None,
+            extra: Default::default(),
         }
     }
 
@@ -1157,6 +1166,9 @@ pub struct Track {
     /// Made offline per clip source, so a compressor or limiter here sees each clip alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_effects: Vec<ClipEffect>,
+    /// Fields this version doesn't know (written by a newer one), kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Track {
@@ -1182,6 +1194,7 @@ impl Track {
             pan: 0.0,
             solo: false,
             audio_effects: Vec::new(),
+            extra: Default::default(),
         }
     }
 
@@ -1244,6 +1257,9 @@ pub struct Sequence {
     /// How the ducked clips (music) go down under the others (voices).
     #[serde(default, skip_serializing_if = "Ducking::is_default")]
     pub ducking: Ducking,
+    /// Fields this version doesn't know (written by a newer one), kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Ducking: while the unducked clips sound, the ducked ones (music) go down: a compressor keyed
@@ -1411,6 +1427,7 @@ impl Media {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            extra: Default::default(),
         }
     }
 
@@ -1511,6 +1528,7 @@ impl Sequence {
             safe_area: None,
             master_db: 0.0,
             ducking: Ducking::default(),
+            extra: Default::default(),
         }
     }
 
@@ -2463,6 +2481,9 @@ pub struct Canvas {
     pub id: Id,
     pub name: String,
     pub sequence: Sequence,
+    /// Fields this version doesn't know (written by a newer one), kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Canvas {
@@ -2470,7 +2491,7 @@ impl Canvas {
     pub fn new(name: &str, size: (u32, u32), fps: f64) -> Canvas {
         let mut sequence = Sequence::new(size, 30);
         sequence.fps = if fps > 0.0 { fps } else { 30.0 };
-        Canvas { id: Id::new(), name: name.into(), sequence }
+        Canvas { id: Id::new(), name: name.into(), sequence, extra: Default::default() }
     }
 
     /// A canvas's name by its shape: "Landscape", "Vertical" or "Square".
@@ -2602,6 +2623,9 @@ pub struct Project {
     /// Cameras of one moment lined up, played by multicam cuts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multicams: Vec<crate::multicam::Multicam>,
+    /// Fields this version doesn't know (written by a newer one), kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A project as the list shows it.
@@ -2615,6 +2639,8 @@ pub struct ProjectInfo {
     /// Its first canvas's size.
     pub size: (u32, u32),
     pub canvases: usize,
+    /// Written by a newer Lightair: it opens read-only (saved only as a copy).
+    pub newer: bool,
 }
 
 fn now_ms() -> i64 {
@@ -2636,6 +2662,7 @@ impl Project {
             canvases: vec![Canvas::new(Canvas::shape_name(size), size, fps as f64)],
             compounds: Vec::new(),
             multicams: Vec::new(),
+            extra: Default::default(),
         }
     }
 
@@ -2734,7 +2761,7 @@ impl Project {
         }
         let lowest_video = used.iter().rev().copied().find(|t| s.tracks[*t].kind == TrackKind::Video);
         let mut clip = Clip::new(Id::nil(), start, end - start);
-        let compound = Canvas { id: Id::new(), name: name.into(), sequence: nested };
+        let compound = Canvas { id: Id::new(), name: name.into(), sequence: nested, extra: Default::default() };
         clip.compound = Some(compound.id);
         let t = s.free_track(TrackKind::Video, lowest_video, start, end);
         let clip_id = clip.id;
@@ -2938,6 +2965,7 @@ impl Project {
                 duration_ms: p.duration_ms(),
                 size: p.canvases.first().map_or((0, 0), |c| c.sequence.size),
                 canvases: p.canvases.len(),
+                newer: p.is_newer(),
             })
             .collect();
         out.sort_by_key(|p| std::cmp::Reverse(p.modified_ms));
@@ -2956,8 +2984,36 @@ impl Project {
         Ok(p)
     }
 
-    /// Saves it (whole, through a temporary file), marked changed now.
+    /// Whether a newer Lightair wrote it (its format's version is past this one's): it can be
+    /// read and played, but saving over it would lose what this version doesn't understand, so
+    /// it's saved only as a copy ([`Project::save_as_copy`]).
+    pub fn is_newer(&self) -> bool {
+        self.version > PROJECT_VERSION
+    }
+
+    /// Saves it as a new project (its own id, " (copy)" after its name, this version's format;
+    /// the fields this version doesn't know kept as they were): how a newer document is kept
+    /// after changes. The copy's id.
+    pub fn save_as_copy(&mut self, workspace: &Path) -> std::io::Result<Id> {
+        self.id = Id::new();
+        self.name = format!("{} (copy)", self.name);
+        self.version = PROJECT_VERSION;
+        self.created_ms = now_ms();
+        self.save(workspace)?;
+        Ok(self.id)
+    }
+
+    /// Saves it (whole, through a temporary file), marked changed now. A document a newer
+    /// Lightair wrote is refused (save it as a copy).
     pub fn save(&mut self, workspace: &Path) -> std::io::Result<()> {
+        if self.is_newer() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("“{}” was made by a newer Lightair: save it as a copy", self.name),
+            ));
+        }
+        // (a document from before versions were written is this version's)
+        self.version = PROJECT_VERSION;
         self.modified_ms = now_ms();
         let path = Self::path(workspace, self.id);
         std::fs::create_dir_all(Self::dir(workspace))?;
@@ -3009,6 +3065,7 @@ mod tests {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            extra: Default::default(),
         }
     }
 
@@ -3090,6 +3147,7 @@ mod tests {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            extra: Default::default(),
         })
     }
 
