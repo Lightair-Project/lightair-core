@@ -4,7 +4,9 @@
 //!
 //! Property names: "x", "y", "scale", "rotation", "opacity"; "brightness", "contrast",
 //! "saturation", "temperature", "vignette", "blur"; "crop.l", "crop.t", "crop.r", "crop.b";
-//! "fx.<id>.<setting>" (the clip's effect with that id).
+//! "fx.<id>.<setting>" (the clip's effect with that id); "key.similarity", "key.smoothness",
+//! "key.spill", "key.low", "key.high", "key.softness" (its key); "mask.<id>.x", ".y", ".w",
+//! ".h", ".rotation", ".feather", ".opacity" (its mask with that id).
 
 use std::collections::BTreeMap;
 
@@ -156,6 +158,40 @@ impl Clip {
             self.prop_at("crop.r", t, c.2),
             self.prop_at("crop.b", t, c.3),
         )
+    }
+
+    /// Its key at `t` (keyed numbers at their values there).
+    pub fn key_at(&self, t: u64) -> Option<crate::sequence::Keyer> {
+        use crate::sequence::Keyer;
+        Some(match self.key? {
+            Keyer::Chroma { color, similarity, smoothness, spill } => Keyer::Chroma {
+                color,
+                similarity: self.prop_at("key.similarity", t, similarity),
+                smoothness: self.prop_at("key.smoothness", t, smoothness),
+                spill: self.prop_at("key.spill", t, spill),
+            },
+            Keyer::Luma { low, high, softness } => Keyer::Luma {
+                low: self.prop_at("key.low", t, low),
+                high: self.prop_at("key.high", t, high),
+                softness: self.prop_at("key.softness", t, softness),
+            },
+        })
+    }
+
+    /// Its masks at `t` (keyed numbers at their values there).
+    pub fn masks_at(&self, t: u64) -> Vec<crate::sequence::Mask> {
+        let mut out = self.masks.clone();
+        for m in &mut out {
+            let p = |f: &str| format!("mask.{}.{f}", m.id);
+            m.x = self.prop_at(&p("x"), t, m.x);
+            m.y = self.prop_at(&p("y"), t, m.y);
+            m.w = self.prop_at(&p("w"), t, m.w);
+            m.h = self.prop_at(&p("h"), t, m.h);
+            m.rotation = self.prop_at(&p("rotation"), t, m.rotation);
+            m.feather = self.prop_at(&p("feather"), t, m.feather);
+            m.opacity = self.prop_at(&p("opacity"), t, m.opacity);
+        }
+        out
     }
 
     /// Its effects at `t` (keyed settings at their values there).

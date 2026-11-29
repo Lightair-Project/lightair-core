@@ -19,6 +19,7 @@ pub mod fx;
 pub mod generate;
 pub mod keys;
 pub mod loudness;
+pub mod mask;
 pub mod media;
 pub mod mix;
 pub mod motion;

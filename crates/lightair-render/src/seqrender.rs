@@ -30,6 +30,10 @@ struct Pic {
     uv: (f32, f32, f32, f32),
     /// Its corners rounded and its ring (a clip's radius and border).
     cut: Option<crate::compose::Cut>,
+    blend: crate::sequence::BlendMode,
+    key: Option<crate::sequence::Keyer>,
+    /// Its masks, drawn (by their id, in `SequenceRenderer::mask_images`).
+    mask: Option<u64>,
 }
 
 /// How a transition draws one of its two clips: faded, moved (frame widths and heights),
@@ -107,6 +111,8 @@ pub struct SequenceRenderer {
     out: (u32, u32),
     /// Proxies found, by medium (looked for again when the sequence is set).
     proxies: HashMap<Id, Option<PathBuf>>,
+    /// Clips' masks drawn, by what they were drawn from (those off screen let go each frame).
+    mask_images: HashMap<u64, crate::mask::MaskImage>,
     placed: Vec<Placed>,
     /// The canvas camera (the zoom track's), with the zooms it was made for.
     canvas: Option<(Vec<crate::edit::Zoom>, crate::zoom::Camera)>,
@@ -167,6 +173,7 @@ impl SequenceRenderer {
             preview,
             out,
             proxies: HashMap::new(),
+            mask_images: HashMap::new(),
             placed: Vec::new(),
             canvas: None,
             zero_copy: false,
@@ -500,6 +507,9 @@ impl SequenceRenderer {
             time: 0.0,
             uv: (0.0, 0.0, 1.0, 1.0),
             cut: None,
+            blend: Default::default(),
+            key: None,
+            mask: None,
         }
     }
 
@@ -523,6 +533,9 @@ impl SequenceRenderer {
             time: 0.0,
             uv: (0.0, 0.0, 1.0, 1.0),
             cut: None,
+            blend: Default::default(),
+            key: None,
+            mask: None,
         };
         let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
         match &self.seq.background {
@@ -566,6 +579,9 @@ impl SequenceRenderer {
                     time: m.time,
                     uv: m.uv,
                     cut: None,
+                    blend: Default::default(),
+                    key: None,
+                    mask: None,
                 }]
             }
         }
@@ -686,6 +702,15 @@ impl SequenceRenderer {
         self.placed.push(Placed { clip: clip.id, center, size: (draw.0 * grow, draw.1 * grow), rotation });
         let mut filter = clip.filter_at(t);
         filter.blur = (filter.blur + m.blur + sh.blur).min(1.0);
+        // its masks, drawn once while they stay as they are
+        let masks = clip.masks_at(t);
+        let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, size));
+        if let Some(id) = mask
+            && !self.mask_images.contains_key(&id)
+            && let Some(img) = crate::mask::draw(&masks, size)
+        {
+            self.mask_images.insert(id, img);
+        }
         out.push(Pic {
             picture,
             size,
@@ -701,6 +726,9 @@ impl SequenceRenderer {
             time: t.saturating_sub(clip.start_ms) as f32 / 1000.0,
             uv,
             cut,
+            blend: clip.blend,
+            key: clip.key_at(t),
+            mask,
         });
     }
 
@@ -854,9 +882,15 @@ impl SequenceRenderer {
                 tilt: (0.0, 0.0),
                 keep: None,
                 bounds: None,
+                blend: p.blend,
+                key: p.key,
+                mask: p.mask.and_then(|id| self.mask_images.get(&id)),
             })
             .collect();
-        self.compositor.layers(&layers)
+        let out = self.compositor.layers(&layers);
+        let used: Vec<u64> = pics.iter().filter_map(|p| p.mask).collect();
+        self.mask_images.retain(|id, _| used.contains(id));
+        out
     }
 
     /// Frames from `from` to the end at the sequence's rate: `each(t, rgba)` until it says stop.

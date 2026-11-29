@@ -21,6 +21,12 @@ pub const BACKDROPS: &[([u32; 3], f32)] = &[
     ([0x8A6A4A, 0xD8BC94, 0xF3E6D0], 20.0),
 ];
 
+/// Floats in the shader's uniform block (`U`).
+const U_LEN: usize = 80;
+
+/// One draw: its uniforms, the texture it samples, and its mask (by [`crate::mask::MaskImage::id`]).
+type Draw = ([f32; U_LEN], Tex, Option<u64>);
+
 const SHADER: &str = r#"
 struct U {
     out_size: vec4<f32>,
@@ -39,10 +45,20 @@ struct U {
     // picture layers: x: kept inside a box around the centre (turned with the layer), yz: its
     // half size (output pixels)
     clip: vec4<f32>,
+    // x: the blend mode (0 normal: laid over), y: there's a mask
+    blend: vec4<f32>,
+    // the key: x 1 chroma, 2 luma; yzw the key colour. key_b: chroma: similarity, smoothness,
+    // spill; luma: low, high, softness
+    key_a: vec4<f32>,
+    key_b: vec4<f32>,
+    spare: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
+// what's been drawn so far (a layer with a blend mode reads it), and the layer's mask
+@group(0) @binding(3) var backdrop: texture_2d<f32>;
+@group(0) @binding(4) var mask: texture_2d<f32>;
 
 struct V { @builtin(position) pos: vec4<f32>, @location(0) local: vec2<f32>, @location(1) px: vec2<f32> };
 
@@ -86,6 +102,111 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3(0.04045));
 }
 
+fn to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3(0.0), vec3(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3(1.0 / 2.4)) - vec3(0.055);
+    return select(hi, lo, x <= vec3(0.0031308));
+}
+
+const LUMA: vec3<f32> = vec3<f32>(0.299, 0.587, 0.114);
+
+// BT.601 chroma (Cb, Cr): a keyer measures colour apart from brightness
+fn chroma(c: vec3<f32>) -> vec2<f32> {
+    let y = dot(c, LUMA);
+    return vec2<f32>((c.b - y) * 0.565, (c.r - y) * 0.713);
+}
+
+// the part of the chroma pointing the key colour's way taken out by `amount`, brightness kept
+fn suppress_spill(rgb: vec3<f32>, key: vec2<f32>, amount: f32) -> vec3<f32> {
+    let k = length(key);
+    if (k < 0.0001 || amount <= 0.0) {
+        return rgb;
+    }
+    let dir = key / k;
+    let y = dot(rgb, LUMA);
+    let c = chroma(rgb);
+    let c2 = c - dir * max(dot(c, dir), 0.0) * amount;
+    let r = y + c2.y / 0.713;
+    let b = y + c2.x / 0.565;
+    let g = (y - LUMA.x * r - LUMA.z * b) / LUMA.y;
+    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// a colour (straight alpha) through the layer's key
+fn keyed(c: vec4<f32>) -> vec4<f32> {
+    let k = u32(u.key_a.x + 0.5);
+    if (k == 1u) {
+        let key = chroma(u.key_a.yzw);
+        let dist = distance(chroma(c.rgb), key);
+        let sim = u.key_b.x;
+        let alpha = smoothstep(sim, sim + max(u.key_b.y, 0.0001), dist);
+        let rgb = suppress_spill(c.rgb, key, 1.0 - smoothstep(sim, sim + max(u.key_b.z, 0.0001), dist));
+        return vec4(rgb, c.a * alpha);
+    }
+    if (k == 2u) {
+        let y = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let soft = max(u.key_b.z, 0.0001);
+        let lo = smoothstep(u.key_b.x - soft, u.key_b.x + soft, y);
+        let hi = 1.0 - smoothstep(u.key_b.y - soft, u.key_b.y + soft, y);
+        return vec4(c.rgb, c.a * lo * hi);
+    }
+    return c;
+}
+
+// the separable blend modes (straight colours, sRGB-encoded): b under, s over
+fn blended(m: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    let one = vec3(1.0);
+    let screen = b + s - b * s;
+    switch m {
+        case 1u: { return b * s; }
+        case 2u: { return screen; }
+        case 3u: { return select(one - 2.0 * (one - b) * (one - s), 2.0 * b * s, b <= vec3(0.5)); }
+        case 4u: { return min(b, s); }
+        case 5u: { return max(b, s); }
+        case 6u: {
+            let d = min(one, b / max(one - s, vec3(1e-5)));
+            return select(select(d, one, s >= one), vec3(0.0), b <= vec3(0.0));
+        }
+        case 7u: {
+            let d = one - min(one, (one - b) / max(s, vec3(1e-5)));
+            return select(select(d, vec3(0.0), s <= vec3(0.0)), one, b >= one);
+        }
+        case 8u: { return select(one - 2.0 * (one - b) * (one - s), 2.0 * b * s, s <= vec3(0.5)); }
+        case 9u: {
+            let d = select(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, b <= vec3(0.25));
+            return select(b + (2.0 * s - one) * (d - b), b - (one - 2.0 * s) * b * (one - b), s <= vec3(0.5));
+        }
+        case 10u: { return abs(b - s); }
+        case 11u: { return b + s - 2.0 * b * s; }
+        case 12u: { return min(b + s, one); }
+        default: { return s; }
+    }
+}
+
+// a layer's colour (premultiplied) put over what's drawn by its blend mode: normal is left to
+// the pipeline's blending; another mode reads what's under it and writes the whole result
+fn composite(o: vec4<f32>, pos: vec2<f32>) -> vec4<f32> {
+    let m = u32(u.blend.x + 0.5);
+    if (m == 0u) {
+        return o;
+    }
+    let back = textureLoad(backdrop, vec2<i32>(pos), 0);
+    let ab = back.a;
+    let lin = u.out_size.z > 0.5;
+    var cb = select(vec3(0.0), back.rgb / max(ab, 1e-5), ab > 0.0);
+    var cs = select(vec3(0.0), o.rgb / max(o.a, 1e-5), o.a > 0.0);
+    if (lin) {
+        cb = to_srgb(cb);
+        cs = to_srgb(cs);
+    }
+    var mixed = (1.0 - ab) * cs + ab * clamp(blended(m, cb, cs), vec3(0.0), vec3(1.0));
+    if (lin) {
+        mixed = to_linear(mixed);
+    }
+    return vec4(o.a * mixed + (1.0 - o.a) * back.rgb, o.a + ab * (1.0 - o.a));
+}
+
 fn rounded_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     let q = abs(p) - half + vec2(r, r);
     return length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -94,6 +215,10 @@ fn rounded_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
 @fragment
 fn fs(v: V) -> @location(0) vec4<f32> {
     let mode = u.mode.x;
+    if (mode > 4.5) {
+        // a frame copied as it is (frames drawn apart for blend modes, put on the target)
+        return textureLoad(tex, vec2<i32>(v.pos.xy), 0);
+    }
     if (mode < 0.5) {
         // backdrop: a three-colour gradient, and the shadow under the screen
         let uv = v.px / u.out_size.xy;
@@ -169,6 +294,7 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             }
             c = sum / 13.0;
         }
+        c = keyed(c);
         var rgb = c.rgb + vec3(u.c0.x);
         rgb = (rgb - vec3(0.5)) * u.c0.y + vec3(0.5);
         let lum = dot(rgb, vec3(0.299, 0.587, 0.114));
@@ -220,13 +346,21 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         if (dot(n, n) > 0.0) {
             alpha = alpha * clamp(dot(v.px, n) - u.mask_info.w + 0.5, 0.0, 1.0);
         }
-        return vec4(rgb * alpha, alpha) * u.mode.z;
+        // its masks
+        if (u.blend.y > 0.5) {
+            alpha = alpha * textureSampleLevel(mask, samp, uv0, 0.0).r;
+        }
+        return composite(vec4(rgb * alpha, alpha) * u.mode.z, v.pos.xy);
     }
     // a sprite (premultiplied)
+    var o = colour;
     if (u.out_size.z > 0.5 && colour.a > 0.0) {
-        return vec4(to_linear(colour.rgb / colour.a) * colour.a, colour.a) * u.mode.z;
+        o = vec4(to_linear(colour.rgb / colour.a) * colour.a, colour.a);
     }
-    return colour * u.mode.z;
+    if (u.blend.y > 0.5) {
+        o = o * textureSampleLevel(mask, samp, uv, 0.0).r;
+    }
+    return composite(o * u.mode.z, v.pos.xy);
 }
 "#;
 
@@ -317,6 +451,12 @@ pub struct Layer<'a> {
     /// Only what's inside a box around the centre, turned with the layer, is drawn: its half
     /// size in output pixels (a picture filling its box, the overflow cut off after a tilt).
     pub bounds: Option<(f32, f32)>,
+    /// How it mixes with what's under it.
+    pub blend: crate::sequence::BlendMode,
+    /// A key making part of it see-through (picture layers).
+    pub key: Option<crate::sequence::Keyer>,
+    /// Its masks, drawn ([`crate::mask::draw`]): its alpha multiplied by them, over the picture.
+    pub mask: Option<&'a crate::mask::MaskImage>,
 }
 
 /// A cut-out of a layer's picture, as Lightair's libobs shape mask makes it: a rounded box in
@@ -348,6 +488,13 @@ pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    /// The same shader writing its colour as it is (layers with a blend mode, which work out the
+    /// whole result themselves; the finished frame copied on to the target).
+    pipeline_replace: wgpu::RenderPipeline,
+    /// Where a frame with blend modes is drawn, and a copy of it a blended layer reads.
+    work: Option<(wgpu::Texture, wgpu::Texture)>,
+    /// Layers' masks, by what they were drawn from.
+    mask_tex: HashMap<u64, wgpu::Texture>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     target: wgpu::Texture,
@@ -668,6 +815,26 @@ impl Compositor {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -675,31 +842,35 @@ impl Compositor {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lightair-render"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: out_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("lightair-render"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: out_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let pipeline_replace = make_pipeline(None);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -728,6 +899,9 @@ impl Compositor {
             device,
             queue,
             pipeline,
+            pipeline_replace,
+            work: None,
+            mask_tex: HashMap::new(),
             layout,
             sampler,
             target,
@@ -834,14 +1008,14 @@ impl Compositor {
         let (colours, angle) = BACKDROPS[(self.look.backdrop.max(0) as usize).min(BACKDROPS.len() - 1)];
         let a = angle.to_radians();
         let base = |rect: [f32; 4]| {
-            let mut u = [0f32; 64];
+            let mut u = [0f32; U_LEN];
             u[0..4].copy_from_slice(&[ow, oh, 0.0, 0.0]);
             u[4..8].copy_from_slice(&rect);
             u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
             u
         };
         // draws: (uniforms, texture)
-        let mut draws: Vec<([f32; 64], Tex)> = Vec::new();
+        let mut draws: Vec<Draw> = Vec::new();
         let mut back = base([0.0, 0.0, ow, oh]);
         back[12..16].copy_from_slice(&[0.0, radius, 1.0, 0.0]);
         back[20..24].copy_from_slice(&rgb(colours[0]));
@@ -849,7 +1023,7 @@ impl Compositor {
         back[28..32].copy_from_slice(&rgb(colours[2]));
         back[32..36].copy_from_slice(&[a.cos(), a.sin(), oh * 0.035, self.look.shadow]);
         back[36..40].copy_from_slice(&[bx.0, bx.1, bx.2, bx.3]);
-        draws.push((back, Tex::Blank));
+        draws.push((back, Tex::Blank, None));
         let (vx, vy, vw, vh) = f.view.rect();
         let mut screen = base([bx.0, bx.1, bx.2, bx.3]);
         screen[8..12].copy_from_slice(&[vx, vy, vw, vh]);
@@ -865,7 +1039,7 @@ impl Compositor {
         for (k, m) in masks.iter().enumerate() {
             screen[44 + k * 4..48 + k * 4].copy_from_slice(&[m.0, m.1, m.2, m.3]);
         }
-        draws.push((screen, Tex::Screen));
+        draws.push((screen, Tex::Screen, None));
         // screen fractions → result pixels, through the view
         let place = |x: f32, y: f32| (bx.0 + (x - vx) / vw * bx.2, bx.1 + (y - vy) / vh * bx.3);
         let inside = |p: (f32, f32)| p.0 >= bx.0 && p.0 <= bx.0 + bx.2 && p.1 >= bx.1 && p.1 <= bx.1 + bx.3;
@@ -874,7 +1048,7 @@ impl Compositor {
             let mut u = base([at.0 - hot.0 * px, at.1 - hot.1 * px, px, px]);
             u[12..16].copy_from_slice(&[2.0, 0.0, opacity, angle.to_radians()]);
             u[16..20].copy_from_slice(&[at.0, at.1, 0.0, 0.0]);
-            (u, Tex::Sprite(s))
+            (u, Tex::Sprite(s), None)
         };
         for &(x, y, k) in &f.clicks {
             let at = place(x, y);
@@ -1009,11 +1183,44 @@ impl Compositor {
             };
             self.fx_out.push(out);
         }
+        // masks, uploaded once each (those no layer uses any more let go)
+        for m in layers.iter().filter_map(|l| l.mask) {
+            if !self.mask_tex.contains_key(&m.id) {
+                let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("mask"),
+                    size: wgpu::Extent3d { width: m.size.0, height: m.size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &t,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &m.alpha,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(m.size.0),
+                        rows_per_image: Some(m.size.1),
+                    },
+                    wgpu::Extent3d { width: m.size.0, height: m.size.1, depth_or_array_layers: 1 },
+                );
+                self.mask_tex.insert(m.id, t);
+            }
+        }
+        let used: Vec<u64> = layers.iter().filter_map(|l| l.mask.map(|m| m.id)).collect();
+        self.mask_tex.retain(|id, _| used.contains(id));
         let draws = layers
             .iter()
             .enumerate()
             .map(|(i, l)| {
-                let mut u = [0f32; 64];
+                let mut u = [0f32; U_LEN];
                 u[0..4].copy_from_slice(&[ow, oh, if self.linear { 1.0 } else { 0.0 }, 0.0]);
                 u[4..8].copy_from_slice(&[
                     l.center.0 - l.draw.0 / 2.0,
@@ -1048,7 +1255,22 @@ impl Compositor {
                     u[26..28].copy_from_slice(&[nx, ny]);
                     u[43] = offset;
                 }
-                (u, if self.fx_out[i].is_some() { Tex::Fx(i) } else { Tex::Slot(i) })
+                u[64..66].copy_from_slice(&[l.blend.index() as f32, if l.mask.is_some() { 1.0 } else { 0.0 }]);
+                match l.key {
+                    Some(crate::sequence::Keyer::Chroma { color, similarity, smoothness, spill })
+                        if !l.premultiplied =>
+                    {
+                        let c = rgb(color);
+                        u[68..72].copy_from_slice(&[1.0, c[0], c[1], c[2]]);
+                        u[72..76].copy_from_slice(&[similarity, smoothness, spill, 0.0]);
+                    }
+                    Some(crate::sequence::Keyer::Luma { low, high, softness }) if !l.premultiplied => {
+                        u[68] = 2.0;
+                        u[72..76].copy_from_slice(&[low, high, softness, 0.0]);
+                    }
+                    _ => {}
+                }
+                (u, if self.fx_out[i].is_some() { Tex::Fx(i) } else { Tex::Slot(i) }, l.mask.map(|m| m.id))
             })
             .collect();
         self.draw(draws)
@@ -1200,7 +1422,7 @@ impl Compositor {
 
     /// Draws, then reads the frame back: RGBA (BGRA for a BGRA compositor), top row first;
     /// nothing when it draws into an IOSurface.
-    fn draw(&mut self, draws: Vec<([f32; 64], Tex)>) -> Vec<u8> {
+    fn draw(&mut self, draws: Vec<Draw>) -> Vec<u8> {
         // a layer's drawable, when frames are presented into one
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         let drawable = match (&self.layer, &self.layer_config) {
@@ -1239,17 +1461,57 @@ impl Compositor {
         #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
         let view = self.target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let groups: Vec<wgpu::BindGroup> = draws
+        // a layer with a blend mode reads what's under it: the frame is drawn apart (`work`),
+        // copied before each such layer (`back`), then put on the target
+        let blends = draws.iter().any(|(u, _, _)| u[64] > 0.5);
+        if blends && self.work.as_ref().is_none_or(|(w, _)| (w.width(), w.height()) != self.size) {
+            let make = || {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("blend"),
+                    size: wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.target.format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            };
+            self.work = Some((make(), make()));
+        }
+        let group = |u: &[f32; U_LEN], tex: &wgpu::Texture, back: &wgpu::Texture, mask: &wgpu::Texture| {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (u.len() * 4) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bytes: Vec<u8> = u.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.queue.write_buffer(&buffer, 0, &bytes);
+            let (tv, bv, mv) = (
+                tex.create_view(&Default::default()),
+                back.create_view(&Default::default()),
+                mask.create_view(&Default::default()),
+            );
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tv) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&bv) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mv) },
+                ],
+            })
+        };
+        let back = self.work.as_ref().filter(|_| blends).map_or(&self.blank, |(_, b)| b);
+        let groups: Vec<(wgpu::BindGroup, bool)> = draws
             .iter()
-            .map(|(u, t)| {
-                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: (u.len() * 4) as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let bytes: Vec<u8> = u.iter().flat_map(|v| v.to_le_bytes()).collect();
-                self.queue.write_buffer(&buffer, 0, &bytes);
+            .map(|(u, t, m)| {
                 let tex = match t {
                     Tex::Sprite(s) => &self.sprites[s].0,
                     Tex::Screen => self.screen.as_ref().map_or(&self.blank, |(t, _)| t),
@@ -1257,43 +1519,84 @@ impl Compositor {
                     Tex::Fx(i) => self.fx_out.get(*i).and_then(Option::as_ref).unwrap_or(&self.blank),
                     Tex::Blank => &self.blank,
                 };
-                let tv = tex.create_view(&Default::default());
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tv) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    ],
-                })
+                let mask = m.and_then(|id| self.mask_tex.get(&id)).unwrap_or(&self.blank);
+                let blended = u[64] > 0.5;
+                (group(u, tex, if blended { back } else { &self.blank }, mask), blended)
             })
             .collect();
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(if self.transparent {
-                            wgpu::Color::TRANSPARENT
-                        } else {
-                            wgpu::Color::BLACK
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            for g in &groups {
-                pass.set_bind_group(0, g, &[]);
-                pass.draw(0..6, 0..1);
+        let clear = if self.transparent { wgpu::Color::TRANSPARENT } else { wgpu::Color::BLACK };
+        let pass =
+            |encoder: &'_ mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>| {
+                encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    })
+                    .forget_lifetime()
+            };
+        match self.work.as_ref().filter(|_| blends) {
+            None => {
+                let mut p = pass(&mut encoder, &view, wgpu::LoadOp::Clear(clear));
+                p.set_pipeline(&self.pipeline);
+                for (g, _) in &groups {
+                    p.set_bind_group(0, g, &[]);
+                    p.draw(0..6, 0..1);
+                }
+            }
+            Some((work, back)) => {
+                let wv = work.create_view(&Default::default());
+                let mut load = wgpu::LoadOp::Clear(clear);
+                let mut at = 0;
+                while at < groups.len() {
+                    if groups[at].1 {
+                        // what's drawn so far, for the blended layer to read
+                        if matches!(load, wgpu::LoadOp::Clear(_)) {
+                            drop(pass(&mut encoder, &wv, load));
+                            load = wgpu::LoadOp::Load;
+                        }
+                        encoder.copy_texture_to_texture(
+                            work.as_image_copy(),
+                            back.as_image_copy(),
+                            wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 },
+                        );
+                        let mut p = pass(&mut encoder, &wv, load);
+                        p.set_pipeline(&self.pipeline_replace);
+                        p.set_bind_group(0, &groups[at].0, &[]);
+                        p.draw(0..6, 0..1);
+                        at += 1;
+                        continue;
+                    }
+                    // the layers up to the next blended one, laid over
+                    let mut p = pass(&mut encoder, &wv, load);
+                    load = wgpu::LoadOp::Load;
+                    p.set_pipeline(&self.pipeline);
+                    while at < groups.len() && !groups[at].1 {
+                        p.set_bind_group(0, &groups[at].0, &[]);
+                        p.draw(0..6, 0..1);
+                        at += 1;
+                    }
+                }
+                // the finished frame copied on to the target
+                let mut u = [0f32; U_LEN];
+                let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
+                u[0..4].copy_from_slice(&[ow, oh, 0.0, 0.0]);
+                u[4..8].copy_from_slice(&[0.0, 0.0, ow, oh]);
+                u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+                u[12..16].copy_from_slice(&[5.0, 0.0, 1.0, 0.0]);
+                let copy = group(&u, work, &self.blank, &self.blank);
+                let mut p = pass(&mut encoder, &view, wgpu::LoadOp::Clear(clear));
+                p.set_pipeline(&self.pipeline_replace);
+                p.set_bind_group(0, &copy, &[]);
+                p.draw(0..6, 0..1);
             }
         }
         #[cfg(any(target_os = "ios", target_os = "macos"))]

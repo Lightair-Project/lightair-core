@@ -547,6 +547,15 @@ pub struct Clip {
     /// track's. Made offline, as voice clean-up is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_effects: Vec<ClipEffect>,
+    /// How its picture mixes with what's under it.
+    #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
+    pub blend: BlendMode,
+    /// A key making part of its picture see-through (a green screen, black).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Keyer>,
+    /// Shapes showing only part of its picture, in order (each joining the ones before).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<Mask>,
 }
 
 fn is_uncropped(c: &(f32, f32, f32, f32)) -> bool {
@@ -570,6 +579,166 @@ impl ClipEffect {
     pub fn new(kind: impl Into<String>, settings: serde_json::Map<String, serde_json::Value>) -> ClipEffect {
         ClipEffect { id: Id::new(), kind: kind.into(), settings, on: true }
     }
+}
+
+/// How a picture mixes with what's under it (the usual separable modes; "normal" lays it over).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    /// Linear dodge: the two added.
+    Add,
+}
+
+impl BlendMode {
+    pub const ALL: [(&'static str, BlendMode); 13] = [
+        ("Normal", BlendMode::Normal),
+        ("Multiply", BlendMode::Multiply),
+        ("Screen", BlendMode::Screen),
+        ("Overlay", BlendMode::Overlay),
+        ("Darken", BlendMode::Darken),
+        ("Lighten", BlendMode::Lighten),
+        ("Color dodge", BlendMode::ColorDodge),
+        ("Color burn", BlendMode::ColorBurn),
+        ("Hard light", BlendMode::HardLight),
+        ("Soft light", BlendMode::SoftLight),
+        ("Difference", BlendMode::Difference),
+        ("Exclusion", BlendMode::Exclusion),
+        ("Add", BlendMode::Add),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(_, m)| *m == self).map_or("Normal", |(n, _)| n)
+    }
+
+    pub fn is_normal(&self) -> bool {
+        *self == BlendMode::Normal
+    }
+
+    /// Its number in the compositor's shader.
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|(_, m)| *m == self).unwrap_or(0) as u32
+    }
+}
+
+/// A key making part of a picture see-through: a colour (a green or blue screen) or a range of
+/// brightness. Its numbers are keyable (`key.similarity`, `key.smoothness`, `key.spill`,
+/// `key.low`, `key.high`, `key.softness`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Keyer {
+    /// Clear where the colour is near `color` (0xRRGGBB) in chroma, brightness apart: fully
+    /// within `similarity`, opaque past `similarity + smoothness` (distances 0..1); the key's
+    /// colour taken out of the edges within `spill`.
+    Chroma { color: u32, similarity: f32, smoothness: f32, spill: f32 },
+    /// Kept between `low` and `high` brightness (0..1), soft over `softness`.
+    Luma { low: f32, high: f32, softness: f32 },
+}
+
+impl Keyer {
+    /// A green screen's usual settings.
+    pub fn green() -> Keyer {
+        Keyer::Chroma { color: 0x00FF00, similarity: 0.16, smoothness: 0.032, spill: 0.04 }
+    }
+
+    /// Black taken away.
+    pub fn luma() -> Keyer {
+        Keyer::Luma { low: 0.1, high: 1.0, softness: 0.05 }
+    }
+}
+
+/// A mask's shape, in its box (fractions of the box, its top left 0,0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MaskShape {
+    /// The box, its corners rounded by `radius` (a fraction of its short side, 0..0.5).
+    Rectangle {
+        #[serde(default)]
+        radius: f32,
+    },
+    Ellipse,
+    /// Drawn by hand: a closed path through `points`, smoothed between them.
+    Path {
+        points: Vec<(f32, f32)>,
+    },
+}
+
+/// How a mask joins the masks before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    /// What it covers is shown as well.
+    #[default]
+    Add,
+    /// What it covers is hidden.
+    Subtract,
+    /// Only what it and the masks before cover is shown.
+    Intersect,
+}
+
+/// A shape that shows only part of a picture (or, inverted, hides it): its box on the picture
+/// (centre and size, fractions of the picture), turned, its edge feathered. Keyable:
+/// `mask.<id>.x`, `.y`, `.w`, `.h`, `.rotation`, `.feather`, `.opacity`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mask {
+    #[serde(default = "Id::new")]
+    pub id: Id,
+    pub shape: MaskShape,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Degrees, around its centre.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub rotation: f32,
+    /// The soft edge's width: a fraction of the picture's short side.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub feather: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invert: bool,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub mode: MaskMode,
+}
+
+impl Mask {
+    /// A mask of `shape` over the middle of the picture.
+    pub fn new(shape: MaskShape) -> Mask {
+        Mask {
+            id: Id::new(),
+            shape,
+            x: 0.5,
+            y: 0.5,
+            w: 0.5,
+            h: 0.5,
+            rotation: 0.0,
+            feather: 0.0,
+            invert: false,
+            opacity: 1.0,
+            mode: MaskMode::Add,
+        }
+    }
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
 }
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -760,6 +929,9 @@ impl Clip {
             link: None,
             motion: Default::default(),
             audio_effects: Vec::new(),
+            blend: BlendMode::Normal,
+            key: None,
+            masks: Vec::new(),
         }
     }
 
@@ -1864,6 +2036,9 @@ impl SeqMut<'_> {
             flip_v: false,
             link: Some(cl.link.unwrap_or(cl.id)),
             motion: Default::default(),
+            blend: BlendMode::Normal,
+            key: None,
+            masks: Vec::new(),
             ..cl
         };
         let id = sound.id;

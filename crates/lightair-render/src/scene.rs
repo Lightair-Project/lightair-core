@@ -335,6 +335,9 @@ impl SceneRenderer {
                 tilt: d.tilt,
                 keep: d.keep,
                 bounds: d.bounds,
+                blend: Default::default(),
+                key: None,
+                mask: None,
             })
             .collect();
         self.compositor.layers(&layers)
