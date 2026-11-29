@@ -12,8 +12,10 @@ pub(super) const OUTPUTS: &str = "lightair://outputs";
 pub(super) const CHAT: &str = "lightair://chat";
 pub(super) const ISSUES: &str = "lightair://issues";
 pub(super) const STATS: &str = "lightair://stats";
+pub(super) const EDITOR_TIMELINE: &str = "lightair://editor/timeline";
+pub(super) const EDITOR_EXPORT: &str = "lightair://editor/export";
 
-pub(super) const ALL: [&str; 5] = [STATE, OUTPUTS, CHAT, ISSUES, STATS];
+pub(super) const ALL: [&str; 7] = [STATE, OUTPUTS, CHAT, ISSUES, STATS, EDITOR_TIMELINE, EDITOR_EXPORT];
 
 /// Performance changes all the time: a subscriber is told every few seconds.
 pub(super) const STATS_EVERY: Duration = Duration::from_secs(5);
@@ -27,7 +29,7 @@ struct Resource {
     params: fn() -> Value,
 }
 
-const RESOURCES: [Resource; 5] = [
+const RESOURCES: [Resource; 7] = [
     Resource {
         uri: STATE,
         name: "state",
@@ -68,6 +70,22 @@ const RESOURCES: [Resource; 5] = [
         method: "stats.get",
         params: || json!({}),
     },
+    Resource {
+        uri: EDITOR_TIMELINE,
+        name: "editor_timeline",
+        title: "The Editor's timeline",
+        description: "The canvas shown in the Editor: its size, rate, length, playhead, markers, tracks and clips (as editor_timeline).",
+        method: "editor.timeline.get",
+        params: || json!({}),
+    },
+    Resource {
+        uri: EDITOR_EXPORT,
+        name: "editor_export",
+        title: "The Editor's exports",
+        description: "The Editor's export in progress (how far, which canvas) and the files the last one made (as editor_export status).",
+        method: "editor.export.status",
+        params: || json!({}),
+    },
 ];
 
 pub(super) fn list() -> Vec<Value> {
@@ -103,6 +121,8 @@ pub(super) fn touched_by(event: &str) -> &'static [&'static str] {
         | "workspace.changed" | "clip.saved" | "staging.state" | "panic.state" | "source.tally" => &[STATE],
         "chat.message" | "chat.removed" | "activity.item" => &[CHAT],
         "issue.raised" | "issue.cleared" => &[ISSUES],
+        "editor.changed" => &[EDITOR_TIMELINE],
+        "editor.export" => &[EDITOR_EXPORT],
         _ => &[],
     }
 }
@@ -116,7 +136,7 @@ struct Prompt {
     text: fn(&Value) -> String,
 }
 
-const PROMPTS: [Prompt; 3] = [
+const PROMPTS: [Prompt; 5] = [
     Prompt {
         name: "preflight",
         title: "Pre-flight check before going live",
@@ -180,6 +200,47 @@ the text \"{title}\" large and centred in the upper half, and a timer object cou
 4. Wait about 20 seconds, then streaming with action stop (Lightair asks me first), and recording with action stop if it's recording.\n\
 5. Say what ran for how long, and where the recording was saved (recording action status)."
             )
+        },
+    },
+    Prompt {
+        name: "cut_a_highlight",
+        title: "Cut a highlight from a recording",
+        description: "Makes a short Editor project from a recording: the moment asked for, a title, exported at streaming loudness.",
+        arguments: &[
+            ("item", "The recording (a Library item's title or id; default: the latest)", false),
+            ("moment", "What to cut (e.g. \"the part where the boss dies\", or 12:30-13:10)", true),
+        ],
+        text: |args| {
+            let item = args
+                .get("item")
+                .and_then(Value::as_str)
+                .filter(|i| !i.is_empty())
+                .unwrap_or("the latest recording in the Library");
+            let moment = args.get("moment").and_then(Value::as_str).unwrap_or("the best moment");
+            format!(
+                "Cut a highlight in Lightair's Editor.\n\
+1. editor_projects new, named after the moment, landscape.\n\
+2. editor_media add with item = {item}.\n\
+3. editor_timeline: find {moment} (by its words, if the clips have them, or by the times given), then editor_clip trim the clip (and what's linked to it) to that stretch and move it to the start.\n\
+4. editor_text a short title over its first seconds (style Title).\n\
+5. editor_export start with preset YouTube and loudness streaming, then editor_export status until it's done.\n\
+6. Say where the file is and how long it runs."
+            )
+        },
+    },
+    Prompt {
+        name: "make_vertical",
+        title: "Make the vertical version",
+        description: "Adds a vertical canvas to the open Editor project, copied from the shown one with its pictures refitted, and exports every canvas.",
+        arguments: &[],
+        text: |_| {
+            "Make the vertical version of the open Editor project in Lightair.\n\
+1. editor_canvases list: which canvas is shown.\n\
+2. editor_canvases add with copy_of = that canvas and size vertical.\n\
+3. editor_timeline on the new canvas: check titles and pictures fit the tall frame; fix any that don't with editor_clip set (place and scale).\n\
+4. editor_export start with all and preset Social (vertical), then editor_export status until it's done.\n\
+5. Say which files were made."
+                .to_owned()
         },
     },
 ];

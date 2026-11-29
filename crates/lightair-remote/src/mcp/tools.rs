@@ -628,6 +628,157 @@ pub(crate) const TOOLS: &[Tool] = &[
         effect: Effect::Destructive,
         ..BASE
     },
+    // ---- the Editor (the desktop's video editor: projects, canvases, timelines, export)
+    Tool {
+        name: "editor_projects",
+        title: "Editor projects",
+        description: "The workspace's Editor projects. list: each one (id, name, which is open, length, its first canvas's size, how many canvases); new: makes one (`name`, `size` as [w, h] or landscape, vertical, square, portrait, `fps`) and opens it; open: opens one (`project`); rename: renames one (the open one unless `project`).",
+        actions: &[
+            ("list", "editor.projects.list", ""),
+            ("new", "editor.projects.new", ""),
+            ("open", "editor.projects.open", ""),
+            ("rename", "editor.projects.rename", ""),
+        ],
+        properties: r#"{"project": {"type": "string", "description": "open, rename: a project's id or name"}, "name": {"type": "string", "description": "new, rename"}, "size": {"description": "new: [width, height], or landscape, vertical, square or portrait"}, "fps": {"type": "number", "description": "new: frames a second (default 30)"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "delete_editor_project",
+        method: "editor.projects.delete",
+        title: "Delete an Editor project",
+        description: "Deletes an Editor project's file (its media stay in the Library). Can't be undone; Lightair asks the person first.",
+        properties: r#"{"project": {"type": "string", "description": "A project's id or name"}}"#,
+        required: &["project"],
+        effect: Effect::Destructive,
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "editor_canvases",
+        title: "Editor canvases",
+        description: "The open project's canvases, each a frame with its own timeline (Landscape, Vertical, …). list: each one (id, name, size, frame rate, length, which is shown); add: a canvas at `size` ([w, h] or a shape's name), empty, or a copy of `copy_of` with its pictures refitted to fill the new size; select: shows one (later calls without `canvas` work on it).",
+        actions: &[
+            ("list", "editor.canvases.list", ""),
+            ("add", "editor.canvases.add", ""),
+            ("select", "editor.canvases.select", ""),
+        ],
+        properties: r#"{"canvas": {"type": "string", "description": "select: a canvas's id or name"}, "size": {"description": "add: [width, height], or landscape, vertical, square or portrait"}, "name": {"type": "string", "description": "add (default: named by its shape)"}, "copy_of": {"type": "string", "description": "add: a canvas to copy, its pictures refitted"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "delete_editor_canvas",
+        method: "editor.canvases.delete",
+        title: "Delete an Editor canvas",
+        description: "Deletes one of the open project's canvases and its timeline (never the last one). Undoable in the Editor; Lightair asks the person first.",
+        properties: r#"{"canvas": {"type": "string", "description": "A canvas's id or name"}}"#,
+        required: &["canvas"],
+        effect: Effect::Destructive,
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "editor_timeline",
+        method: "editor.timeline.get",
+        title: "Read the Editor's timeline",
+        description: "The canvas shown (or `canvas`): its size, frame rate, length, playhead and markers, and each track (index, name, kind, mute, solo, hidden, locked, fader dB, pan) with its clips (id, name, start_ms, end_ms, in_ms, out_ms, speed, volume, muted, media id, words). Clip ids here are what editor_clip takes.",
+        properties: r#"{"canvas": {"type": "string", "description": "A canvas's id or name (default: the one shown)"}}"#,
+        effect: Effect::Read,
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "editor_media",
+        title: "Editor media",
+        description: "The open project's media. list: each medium (id, name, kind, length, path, bin, tags, whether it's used); add: a Library item (`item`: a recording, a take, its parts placed together) or a file on this computer (`file`), onto the timeline at `at_ms` (else at the main track's end) or, with `keep`, only into the media; set: a medium's `bin`, `tags` or `name`.",
+        actions: &[("list", "editor.media.list", ""), ("add", "editor.media.add", ""), ("set", "editor.media.set", "")],
+        properties: r#"{"item": {"type": "string", "description": "add: a Library item's id or title"}, "file": {"type": "string", "description": "add: a path on this computer"}, "at_ms": {"type": "number"}, "track": {"type": "integer", "description": "add: a track's index"}, "keep": {"type": "boolean", "description": "add: only into the project's media, not onto the timeline"}, "media": {"type": "string", "description": "set: a medium's id or name"}, "bin": {"type": "string", "description": "set: its bin (empty: the top)"}, "tags": {"type": "array", "items": {"type": "string"}, "description": "set"}, "name": {"type": "string", "description": "set"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_clip",
+        title: "Edit clips",
+        description: "Edits clips on the canvas shown (or `canvas`); every change is an undo step. add: a medium at `at_ms` (on `track`); move: to `at_ms` (and `track`); trim: its new `start_ms` or `end_ms` on the timeline; split: at `at_ms` (everything under it without `clip`); set: its volume (0-4), muted, speed (0.1-16), place (x, y in pixels from the centre, scale, rotation in degrees, opacity 0-1), fades, or a text clip's words; key: a key for a property (x, y, scale, rotation, opacity, brightness, contrast, saturation, tilt.x, speed, …) at `at_ms` (default the playhead) with `value` and how it moves on (`ease`: smooth, linear, hold, ease in, ease out, ease in and out, or curve with `curve` [x1, y1, x2, y2]), or `remove` it; delete: one or several (`clips`).",
+        actions: &[
+            ("add", "editor.clip.add", ""),
+            ("move", "editor.clip.move", ""),
+            ("trim", "editor.clip.trim", ""),
+            ("split", "editor.clip.split", ""),
+            ("set", "editor.clip.set", ""),
+            ("key", "editor.clip.key", ""),
+            ("delete", "editor.clip.delete", ""),
+        ],
+        properties: r#"{"clip": {"type": "string", "description": "A clip's id (from editor_timeline)"}, "clips": {"type": "array", "items": {"type": "string"}, "description": "delete"}, "media": {"type": "string", "description": "add: a medium's id or name"}, "at_ms": {"type": "number"}, "track": {"type": "integer"}, "start_ms": {"type": "number", "description": "trim: the clip's new start"}, "end_ms": {"type": "number", "description": "trim: the clip's new end"}, "volume": {"type": "number"}, "muted": {"type": "boolean"}, "speed": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"}, "rotation": {"type": "number"}, "opacity": {"type": "number"}, "fade_in_ms": {"type": "number"}, "fade_out_ms": {"type": "number"}, "text": {"type": "string", "description": "set: a text clip's words"}, "property": {"type": "string", "description": "key: the property"}, "value": {"type": "number", "description": "key: its value there (default: as it is)"}, "ease": {"type": "string", "description": "key: how it moves on to the next key"}, "curve": {"type": "array", "items": {"type": "number"}, "description": "key with ease curve: [x1, y1, x2, y2]"}, "remove": {"type": "boolean", "description": "key: take the key there away"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_compound",
+        title: "Compound clips",
+        description: "make: the clips `clips` (ids) become one compound clip playing them, as they were placed; open: shows a compound clip's own timeline to edit; close: back to the canvas; break: puts a compound clip's contents back in its place.",
+        actions: &[
+            ("make", "editor.clip.compound", r#"{"action": "make"}"#),
+            ("open", "editor.clip.compound", r#"{"action": "open"}"#),
+            ("close", "editor.clip.compound", r#"{"action": "close"}"#),
+            ("break", "editor.clip.compound", r#"{"action": "break"}"#),
+        ],
+        properties: r#"{"clips": {"type": "array", "items": {"type": "string"}, "description": "make: the clips' ids"}, "clip": {"type": "string", "description": "open, break: a compound clip's id"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_text",
+        method: "editor.text.add",
+        title: "Add text in the Editor",
+        description: "Puts words on the canvas as a text clip at `at_ms` (default the playhead) for `duration_ms` (default 3000), styled and placed as `style` has it.",
+        properties: r#"{"text": {"type": "string"}, "at_ms": {"type": "number"}, "duration_ms": {"type": "number"}, "style": {"type": "string", "enum": ["Title", "Subtitle", "Lower third", "Label", "Neon", "Quote"]}, "track": {"type": "integer"}, "canvas": {"type": "string"}}"#,
+        required: &["text"],
+        ..BASE
+    },
+    Tool {
+        name: "editor_captions",
+        title: "Editor captions",
+        description: "make: listens to the canvas's sound on this computer and puts what's said on a captions track (needs the speech model, got once from the Captions panel; runs in the background, editor_timeline shows them when done); add: puts the given `lines` ([[start_ms, end_ms, \"words\"], …]) on the captions track instead.",
+        actions: &[("make", "editor.captions.make", ""), ("add", "editor.captions.add", "")],
+        properties: r#"{"lines": {"type": "array", "items": {"type": "array"}, "description": "add: [start_ms, end_ms, \"words\"] each"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_markers",
+        title: "Editor markers",
+        description: "list: the canvas's markers; add: one at `at_ms` (default the playhead); remove: the one there.",
+        actions: &[
+            ("list", "editor.markers.list", ""),
+            ("add", "editor.markers.add", ""),
+            ("remove", "editor.markers.remove", ""),
+        ],
+        properties: r#"{"at_ms": {"type": "number"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_export",
+        title: "Export from the Editor",
+        description: "Exports the canvas shown (or `canvas`, or every canvas with `all`, each a file named after it) into the Library, in the background. start: with `preset` (an export preset's name, e.g. Standard, YouTube, Podcast), `loudness` (off, streaming at -14 LUFS, podcast at -16, or a number of LUFS), `subtitles` (none, embed, srt, vtt or embed+srt: the captions as a subtitle track and/or a file beside it) and `folder`; status: how far it's got and the files it made; cancel: stops it.",
+        actions: &[
+            ("start", "editor.export.start", ""),
+            ("status", "editor.export.status", ""),
+            ("cancel", "editor.export.cancel", ""),
+        ],
+        properties: r#"{"preset": {"type": "string"}, "all": {"type": "boolean"}, "loudness": {"description": "off, streaming, podcast, or a number of LUFS"}, "subtitles": {"type": "string", "enum": ["none", "embed", "srt", "vtt", "embed+srt"]}, "folder": {"type": "string", "description": "a folder on this computer (default: the Library's)"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_command",
+        title: "Editor commands",
+        description: "run: one of the Editor's commands (`command`, e.g. split, marker, play, next-cut, zoom-fit) as its key would, on the playhead and the clips picked; list: every command with its name, menu and key.",
+        actions: &[("run", "editor.command", ""), ("list", "editor.commands", "")],
+        properties: r#"{"command": {"type": "string", "description": "run: a command's id from list"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_undo",
+        title: "Undo in the Editor",
+        description: "undo: takes the Editor's last change back; redo: puts it back.",
+        actions: &[("undo", "editor.undo", ""), ("redo", "editor.redo", "")],
+        ..BASE
+    },
     // ---- plugins and packages
     Tool {
         name: "plugins",
