@@ -338,6 +338,7 @@ impl SceneRenderer {
                 blend: Default::default(),
                 key: None,
                 mask: None,
+                unpremultiply: false,
             })
             .collect();
         self.compositor.layers(&layers)

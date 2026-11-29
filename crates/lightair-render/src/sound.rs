@@ -534,7 +534,18 @@ pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Track, 
 /// The sources the sequence asks to be run through a chain (voice clean-up, effects) that
 /// haven't been yet, each once.
 pub fn sounds_to_make(seq: SeqRef<'_>) -> Vec<SoundJob> {
-    let mut out: Vec<SoundJob> = Vec::new();
+    let mut out = Vec::new();
+    sounds_to_make_at(seq, 0, &mut out);
+    out
+}
+
+/// As [`sounds_to_make`], into `out`, `depth` compounds deep (compound clips' compounds too).
+fn sounds_to_make_at(seq: SeqRef<'_>, depth: u8, out: &mut Vec<SoundJob>) {
+    for (_, c) in sounding(seq) {
+        if let Some(n) = c.compound.and_then(|id| seq.nested(id)).filter(|_| depth < 8) {
+            sounds_to_make_at(n, depth + 1, out);
+        }
+    }
     for (t, c) in sounding(seq) {
         let chain = Chain::of(t, c);
         if chain.is_empty() {
@@ -557,7 +568,6 @@ pub fn sounds_to_make(seq: SeqRef<'_>) -> Vec<SoundJob> {
             }
         }
     }
-    out
 }
 
 /// Makes every chained sound the sequence asks for that isn't made yet.
@@ -591,15 +601,63 @@ fn volume_expr(c: &Clip) -> String {
 /// The sound of the whole sequence as an FFmpeg filter over `inputs` (in order, from input
 /// 1), or `None` when nothing makes a sound.
 pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
+    mix_of_at(seq, 0)
+}
+
+/// A compound's mix put inside another's: its inputs numbered from after `base`, its labels
+/// given `prefix` (so its `[aout]` is `[<prefix>aout]`).
+fn relabel(graph: &str, base: usize, prefix: &str) -> String {
+    let mut out = String::with_capacity(graph.len() + 64);
+    let mut rest = graph;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let Some(j) = after.find(']') else {
+            out.push_str(&rest[i..]);
+            return out;
+        };
+        let label = &after[..j];
+        match label.split_once(':') {
+            // an input: `[3:a]`, `[3:a:1]`
+            Some((n, tail)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => {
+                let n: usize = n.parse().unwrap_or(0);
+                out.push_str(&format!("[{}:{tail}]", n + base));
+            }
+            _ => out.push_str(&format!("[{prefix}{label}]")),
+        }
+        rest = &after[j + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mix_of_at(seq: SeqRef<'_>, depth: u8) -> (Vec<PathBuf>, Option<String>) {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut parts = Vec::new();
+    // compounds' own mixes, which parts read
+    let mut nested: Vec<String> = Vec::new();
     // which parts are turned down under the others
     let mut ducked: Vec<bool> = Vec::new();
     for (t, c) in sounding(seq) {
-        for ((f, track), ramped) in sound_files(seq, t, c, true) {
-            inputs.push(f);
-            let i = inputs.len();
-            let pick = track.map_or(String::new(), |n| format!(":{n}"));
+        // a compound clip's sound: its compound's mix, read as a file's sound would be
+        let mut feeds: Vec<(String, bool)> = Vec::new();
+        if let Some(id) = c.compound {
+            if let Some(n) = seq.nested(id).filter(|_| depth < 8)
+                && let (more, Some(graph)) = mix_of_at(n, depth + 1)
+            {
+                let prefix = format!("n{}_", nested.len());
+                nested.push(relabel(&graph, inputs.len(), &prefix));
+                inputs.extend(more);
+                feeds.push((format!("[{prefix}aout]"), false));
+            }
+        } else {
+            for ((f, track), ramped) in sound_files(seq, t, c, true) {
+                inputs.push(f);
+                let pick = track.map_or(String::new(), |n| format!(":{n}"));
+                feeds.push((format!("[{}:a{pick}]", inputs.len()), ramped));
+            }
+        }
+        for (feed, ramped) in feeds {
             let len = c.len_ms() as f64 / 1000.0;
             // a ramp made: the clip's sound from its start, as it plays; not made yet: at its
             // average speed, so it fits
@@ -629,7 +687,7 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
                 shape.push_str(&format!(",aformat=channel_layouts=stereo,pan=stereo|c0={l:.4}*c0|c1={r:.4}*c1"));
             }
             parts.push(format!(
-                "[{i}:a{pick}]atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,{tempo},{shape},adelay={}|{}[s{}]",
+                "{feed}atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,{tempo},{shape},adelay={}|{}[s{}]",
                 c.start_ms,
                 c.start_ms,
                 parts.len()
@@ -640,6 +698,8 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
     if parts.is_empty() {
         return (inputs, None);
     }
+    // the compounds' mixes first, then the parts that read them
+    let body: String = nested.iter().chain(&parts).cloned().collect::<Vec<_>>().join(";");
     let labels = |pick: &dyn Fn(bool) -> bool| -> (String, usize) {
         let l: Vec<String> = (0..parts.len()).filter(|k| pick(ducked[*k])).map(|k| format!("[s{k}]")).collect();
         (l.concat(), l.len())
@@ -649,13 +709,13 @@ pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
     let d = seq.ducking;
     let f = if nv == 0 || nm == 0 {
         let (all, n) = labels(&|_| true);
-        format!("{};{all}amix=inputs={n}:normalize=0:dropout_transition=0[aout]", parts.join(";"))
+        format!("{};{all}amix=inputs={n}:normalize=0:dropout_transition=0[aout]", body)
     } else {
         // the music pressed down by the voices (their sound as the key, padded so the music
         // carries on after them)
         format!(
             "{};{voices}amix=inputs={nv}:normalize=0:dropout_transition=0,asplit=2[vmix][vkey];[vkey]apad[vk];{music}amix=inputs={nm}:normalize=0:dropout_transition=0[music];[music][vk]sidechaincompress=threshold={:.6}:ratio={}:attack={:.2}:release={:.1}:mix={:.5}[ducked];[vmix][ducked]amix=inputs=2:normalize=0:dropout_transition=0[aout]",
-            parts.join(";"),
+            body,
             d.threshold().max(0.001),
             d.ratio(),
             d.attack(),

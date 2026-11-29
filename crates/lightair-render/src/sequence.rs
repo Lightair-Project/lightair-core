@@ -556,6 +556,10 @@ pub struct Clip {
     /// Shapes showing only part of its picture, in order (each joining the ones before).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub masks: Vec<Mask>,
+    /// A compound clip: it plays that compound's sequence (the project's `compounds`), picture
+    /// and sound, as a medium (`media` unused; `in_ms`/`out_ms` its stretch of the compound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compound: Option<Id>,
 }
 
 fn is_uncropped(c: &(f32, f32, f32, f32)) -> bool {
@@ -932,6 +936,7 @@ impl Clip {
             blend: BlendMode::Normal,
             key: None,
             masks: Vec::new(),
+            compound: None,
         }
     }
 
@@ -1304,6 +1309,26 @@ impl Sequence {
 }
 
 impl Media {
+    /// A stand-in of `size` with no file (where something is placed as a picture that big).
+    pub(crate) fn sized(size: (u32, u32)) -> Media {
+        Media {
+            id: Id::nil(),
+            name: String::new(),
+            kind: MediaKind::Video,
+            path: PathBuf::new(),
+            duration_ms: 0,
+            width: size.0,
+            height: size.1,
+            audio: Vec::new(),
+            studio_take: None,
+            item: None,
+            look: None,
+            transcript: None,
+            tracks: Vec::new(),
+            zooms: None,
+        }
+    }
+
     /// Whether it's worth editing through a proxy: a video larger than 1080p (a studio_take's: its
     /// screen recording).
     pub fn wants_proxy(&self) -> bool {
@@ -2064,8 +2089,11 @@ impl SeqMut<'_> {
         let Some((t, c)) = self.find(clip) else { return };
         let next_start = self.tracks[t].clips.get(c + 1).map_or(u64::MAX, |n| n.start_ms);
         let media = self.tracks[t].clips[c].media;
-        let (limit, image) =
-            self.media(media).map_or((u64::MAX, false), |m| (m.duration_ms, m.kind == MediaKind::Image));
+        let compound = self.tracks[t].clips[c].compound.and_then(|id| self.compounds.iter().find(|k| k.id == id));
+        let (limit, image) = match compound {
+            Some(k) => (k.sequence.duration_ms(), false),
+            None => self.media(media).map_or((u64::MAX, false), |m| (m.duration_ms, m.kind == MediaKind::Image)),
+        };
         let cl = &mut self.tracks[t].clips[c];
         let at = at.clamp(cl.start_ms + 100, next_start);
         let out = cl.in_ms + cl.advance((at - cl.start_ms) as f64) as u64;
@@ -2140,11 +2168,27 @@ impl SeqMut<'_> {
 pub struct SeqRef<'a> {
     pub media: &'a [Media],
     pub seq: &'a Sequence,
+    /// The project's compounds, which its compound clips play.
+    pub compounds: &'a [Canvas],
 }
 
 impl<'a> SeqRef<'a> {
     pub fn new(media: &'a [Media], seq: &'a Sequence) -> SeqRef<'a> {
-        SeqRef { media, seq }
+        SeqRef { media, seq, compounds: &[] }
+    }
+
+    /// It, its compound clips playing `compounds`.
+    pub fn with_compounds(self, compounds: &'a [Canvas]) -> SeqRef<'a> {
+        SeqRef { compounds, ..self }
+    }
+
+    pub fn compound(&self, id: Id) -> Option<&'a Canvas> {
+        self.compounds.iter().find(|c| c.id == id)
+    }
+
+    /// A compound's sequence, with the same media and compounds.
+    pub fn nested(&self, id: Id) -> Option<SeqRef<'a>> {
+        Some(SeqRef { media: self.media, seq: &self.compound(id)?.sequence, compounds: self.compounds })
     }
 
     pub fn media(&self, id: Id) -> Option<&'a Media> {
@@ -2172,11 +2216,13 @@ impl std::ops::Deref for SeqRef<'_> {
 pub struct SeqMut<'a> {
     pub media: &'a mut Vec<Media>,
     pub seq: &'a mut Sequence,
+    /// The project's compounds (not the one being changed, when it's a compound's).
+    pub compounds: &'a [Canvas],
 }
 
 impl<'a> SeqMut<'a> {
     pub fn new(media: &'a mut Vec<Media>, seq: &'a mut Sequence) -> SeqMut<'a> {
-        SeqMut { media, seq }
+        SeqMut { media, seq, compounds: &[] }
     }
 
     pub fn media(&self, id: Id) -> Option<&Media> {
@@ -2194,12 +2240,12 @@ impl<'a> SeqMut<'a> {
 
     /// It read-only.
     pub fn view(&self) -> SeqRef<'_> {
-        SeqRef { media: self.media, seq: self.seq }
+        SeqRef { media: self.media, seq: self.seq, compounds: self.compounds }
     }
 
     /// It again, for a call that takes it by value.
     pub fn reborrow(&mut self) -> SeqMut<'_> {
-        SeqMut { media: self.media, seq: self.seq }
+        SeqMut { media: self.media, seq: self.seq, compounds: self.compounds }
     }
 }
 
@@ -2408,6 +2454,9 @@ pub struct Project {
     pub proxies: bool,
     /// In the order their tabs show; never empty.
     pub canvases: Vec<Canvas>,
+    /// Sequences played by compound clips (not shown as canvases).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compounds: Vec<Canvas>,
 }
 
 /// A project as the list shows it.
@@ -2440,6 +2489,7 @@ impl Project {
             media: Vec::new(),
             proxies: true,
             canvases: vec![Canvas::new(Canvas::shape_name(size), size, fps as f64)],
+            compounds: Vec::new(),
         }
     }
 
@@ -2458,26 +2508,128 @@ impl Project {
         self.canvases.iter().position(|c| c.id == id)
     }
 
-    /// A canvas's sequence with the project's media.
+    /// A canvas's sequence (or a compound's, by its id) with the project's media and compounds.
     pub fn seq(&self, canvas: Id) -> Option<SeqRef<'_>> {
-        let c = self.canvases.iter().find(|c| c.id == canvas)?;
-        Some(SeqRef { media: &self.media, seq: &c.sequence })
+        let c = self.canvases.iter().chain(&self.compounds).find(|c| c.id == canvas)?;
+        Some(SeqRef { media: &self.media, seq: &c.sequence, compounds: &self.compounds })
     }
 
-    /// A canvas's sequence with the project's media, to change.
+    /// A canvas's sequence (or a compound's) with the project's media, to change. A compound
+    /// being changed sees no compounds (the compound clips inside it draw nothing there).
     pub fn seq_mut(&mut self, canvas: Id) -> Option<SeqMut<'_>> {
-        let c = self.canvases.iter_mut().find(|c| c.id == canvas)?;
-        Some(SeqMut { media: &mut self.media, seq: &mut c.sequence })
+        if let Some(c) = self.canvases.iter_mut().find(|c| c.id == canvas) {
+            return Some(SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &self.compounds });
+        }
+        let c = self.compounds.iter_mut().find(|c| c.id == canvas)?;
+        Some(SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &[] })
     }
 
     /// The first canvas's sequence (a project always has one).
     pub fn first(&self) -> SeqRef<'_> {
-        SeqRef { media: &self.media, seq: &self.canvases.first().expect("a project has a canvas").sequence }
+        SeqRef {
+            media: &self.media,
+            seq: &self.canvases.first().expect("a project has a canvas").sequence,
+            compounds: &self.compounds,
+        }
     }
 
     pub fn first_mut(&mut self) -> SeqMut<'_> {
         let c = self.canvases.first_mut().expect("a project has a canvas");
-        SeqMut { media: &mut self.media, seq: &mut c.sequence }
+        SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &self.compounds }
+    }
+
+    pub fn compound(&self, id: Id) -> Option<&Canvas> {
+        self.compounds.iter().find(|c| c.id == id)
+    }
+
+    /// Makes the clips `clips` of a canvas (or a compound) one compound clip: they move, as
+    /// they were placed and on tracks as theirs were, into a new compound named `name` (the
+    /// canvas's size, rate and background), and a clip playing it takes their place, from the
+    /// first one's start to the last one's end, on the lowest video track they were on (or a
+    /// free one). The compound's id and the new clip's.
+    pub fn make_compound(&mut self, canvas: Id, clips: &[Id], name: &str) -> Option<(Id, Id)> {
+        let mut s = self.seq_mut(canvas)?;
+        let mut picked: Vec<(usize, Clip)> = Vec::new();
+        for id in clips {
+            if let Some((t, c)) = s.find(*id) {
+                picked.push((t, s.tracks[t].clips[c].clone()));
+            }
+        }
+        let start = picked.iter().map(|(_, c)| c.start_ms).min()?;
+        let end = picked.iter().map(|(_, c)| c.end_ms()).max()?;
+        let mut used: Vec<usize> = picked.iter().map(|(t, _)| *t).collect();
+        used.sort();
+        used.dedup();
+        let mut nested = Sequence::new(s.size, 30);
+        nested.fps = s.fps;
+        nested.background = s.background.clone();
+        nested.tracks = used
+            .iter()
+            .map(|t| {
+                let from = &s.tracks[*t];
+                let mut track = Track { name: from.name.clone(), ..Track::new(from.kind) };
+                track.clips = picked
+                    .iter()
+                    .filter(|(pt, _)| pt == t)
+                    .map(|(_, c)| Clip { start_ms: c.start_ms - start, ..c.clone() })
+                    .collect();
+                track.sort();
+                track
+            })
+            .collect();
+        for (_, c) in &picked {
+            s.remove(c.id);
+        }
+        let lowest_video = used.iter().rev().copied().find(|t| s.tracks[*t].kind == TrackKind::Video);
+        let mut clip = Clip::new(Id::nil(), start, end - start);
+        let compound = Canvas { id: Id::new(), name: name.into(), sequence: nested };
+        clip.compound = Some(compound.id);
+        let t = s.free_track(TrackKind::Video, lowest_video, start, end);
+        let clip_id = clip.id;
+        s.tracks[t].clips.push(clip);
+        s.tracks[t].sort();
+        let id = compound.id;
+        self.compounds.push(compound);
+        Some((id, clip_id))
+    }
+
+    /// Puts a compound clip's contents back in its place, as they play in it (moved to where it
+    /// starts, cut to its stretch), on free tracks of their kinds; the compound stays in the
+    /// project. Only for a clip at its compound's own speed. The clips put back.
+    pub fn break_apart(&mut self, canvas: Id, clip: Id) -> Vec<Id> {
+        let Some(s) = self.seq(canvas) else { return Vec::new() };
+        let Some(c) = s.clip(clip).cloned() else { return Vec::new() };
+        let Some(nested) = c.compound.and_then(|id| s.compound(id)).map(|n| n.sequence.clone()) else {
+            return Vec::new();
+        };
+        if c.speed != 1.0 || c.speed_ramped() {
+            return Vec::new();
+        }
+        let Some(mut s) = self.seq_mut(canvas) else { return Vec::new() };
+        s.remove(clip);
+        let (from, to) = (c.in_ms, c.out_ms);
+        let mut out = Vec::new();
+        for track in &nested.tracks {
+            for inner in track.clips.iter().filter(|k| k.start_ms < to && k.end_ms() > from) {
+                let mut k = inner.clone();
+                k.id = Id::new();
+                let id = k.id;
+                k.start_ms = (c.start_ms + k.start_ms).saturating_sub(from);
+                let (a, b) = (k.start_ms, k.end_ms());
+                let t = s.free_track(track.kind, None, a, b);
+                s.tracks[t].clips.push(k);
+                s.tracks[t].sort();
+                // cut to the compound clip's stretch
+                if inner.start_ms < from {
+                    s.trim_start(id, c.start_ms);
+                }
+                if inner.end_ms() > to {
+                    s.trim_end(id, c.end_ms());
+                }
+                out.push(id);
+            }
+        }
+        out
     }
 
     /// `base`, or "`base` 2", "`base` 3"… whichever no canvas is called yet.
@@ -2567,13 +2719,14 @@ impl Project {
     pub fn media_used(&self, id: Id) -> bool {
         self.canvases
             .iter()
+            .chain(&self.compounds)
             .any(|c| c.sequence.tracks.iter().any(|t| t.clips.iter().any(|k| k.media == id && k.content.is_none())))
     }
 
     /// Removes a medium and its clips from every canvas; how many clips went.
     pub fn remove_media(&mut self, id: Id) -> usize {
         let mut gone = 0;
-        for t in self.canvases.iter_mut().flat_map(|c| c.sequence.tracks.iter_mut()) {
+        for t in self.canvases.iter_mut().chain(self.compounds.iter_mut()).flat_map(|c| c.sequence.tracks.iter_mut()) {
             let before = t.clips.len();
             t.clips.retain(|k| k.media != id || k.content.is_some());
             gone += before - t.clips.len();
@@ -2593,7 +2746,7 @@ impl Project {
     /// The fonts any canvas's text names, each face once.
     pub fn fonts_used(&self) -> Vec<lightair_fonts::FontRef> {
         let mut out: Vec<lightair_fonts::FontRef> = Vec::new();
-        for font in self.canvases.iter().flat_map(|c| c.sequence.fonts_used()) {
+        for font in self.canvases.iter().chain(&self.compounds).flat_map(|c| c.sequence.fonts_used()) {
             if !out.iter().any(|f| f.same_face(&font) && f.weight == font.weight) {
                 out.push(font);
             }
@@ -2643,7 +2796,7 @@ impl Project {
         if p.canvases.is_empty() {
             p.canvases.push(Canvas::new("Landscape", (1920, 1080), 30.0));
         }
-        for c in &mut p.canvases {
+        for c in p.canvases.iter_mut().chain(p.compounds.iter_mut()) {
             c.sequence.name_effect_keys();
         }
         Ok(p)

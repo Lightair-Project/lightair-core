@@ -11,7 +11,7 @@ use crate::compose::{Compositor, Layer, Pixels, fit};
 use crate::edit::{Edit, Look};
 use crate::export::{Renderer, Source};
 use crate::media::{self, Codec, Encoder, MediaError, Picture, Stream};
-use crate::sequence::{Clip, Media, MediaKind, SeqRef, Sequence, TrackKind, TransitionKind, media_of};
+use crate::sequence::{Canvas, Clip, Media, MediaKind, SeqRef, Sequence, TrackKind, TransitionKind, media_of};
 
 /// A layer, before it's handed to the compositor.
 struct Pic {
@@ -34,6 +34,8 @@ struct Pic {
     key: Option<crate::sequence::Keyer>,
     /// Its masks, drawn (by their id, in `SequenceRenderer::mask_images`).
     mask: Option<u64>,
+    /// A picture that comes premultiplied, drawn as pictures are (a compound's frame).
+    unpremultiply: bool,
 }
 
 /// How a transition draws one of its two clips: faded, moved (frame widths and heights),
@@ -96,6 +98,11 @@ pub struct SequenceRenderer {
     media: Vec<Media>,
     /// A preview reads proxies where there are (a project's `proxies`).
     use_proxies: bool,
+    /// The compounds its compound clips play, and a renderer for each such clip (its frames kept
+    /// on the GPU, drawn as the clip's picture); how deep in compounds this one is.
+    compounds: Vec<Canvas>,
+    nested: HashMap<Id, SequenceRenderer>,
+    depth: u8,
     compositor: Compositor,
     fps: f64,
     /// Videos read in time order, by clip (one clip, one reader: two clips of a file at once).
@@ -164,6 +171,9 @@ impl SequenceRenderer {
             seq: seq.seq.clone(),
             media: seq.media.to_vec(),
             use_proxies: true,
+            compounds: seq.compounds.to_vec(),
+            nested: HashMap::new(),
+            depth: 0,
             compositor,
             fps: seq.fps.max(1.0),
             streams: HashMap::new(),
@@ -378,9 +388,11 @@ impl SequenceRenderer {
         }
         self.seq = seq.seq.clone();
         self.media = seq.media.to_vec();
+        self.compounds = seq.compounds.to_vec();
         self.proxies.clear();
         let alive: Vec<Id> = seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
         self.streams.retain(|id, _| alive.contains(id));
+        self.nested.retain(|id, _| alive.contains(id));
         Ok(())
     }
 
@@ -395,7 +407,7 @@ impl SequenceRenderer {
 
     /// The sequence it draws, with its media.
     pub fn seq(&self) -> SeqRef<'_> {
-        SeqRef::new(&self.media, &self.seq)
+        SeqRef::new(&self.media, &self.seq).with_compounds(&self.compounds)
     }
 
     /// Where a clip's picture sits (its centre and drawn size, result pixels) at `t`: by its
@@ -426,6 +438,9 @@ impl SequenceRenderer {
         if let Some(content) = clip.content_at(t) {
             let r = self.made.get(&content);
             return Some((Picture::Rgba(r.rgba), r.size, true));
+        }
+        if let Some(id) = clip.compound {
+            return self.compound_picture(clip, id, t);
         }
         let media = media_of(&self.media, clip.media)?.clone();
         let s = clip.source_held(t);
@@ -510,6 +525,7 @@ impl SequenceRenderer {
             blend: Default::default(),
             key: None,
             mask: None,
+            unpremultiply: false,
         }
     }
 
@@ -536,6 +552,7 @@ impl SequenceRenderer {
             blend: Default::default(),
             key: None,
             mask: None,
+            unpremultiply: false,
         };
         let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
         match &self.seq.background {
@@ -582,6 +599,7 @@ impl SequenceRenderer {
                     blend: Default::default(),
                     key: None,
                     mask: None,
+                    unpremultiply: false,
                 }]
             }
         }
@@ -648,7 +666,10 @@ impl SequenceRenderer {
     /// One clip as a layer at `t`, with its animations, shifted by a transition.
     fn layer_of(&mut self, clip: &Clip, t: u64, sh: Shift, out: &mut Vec<Pic>) {
         let Some((picture, size, premultiplied)) = self.picture(clip, t) else { return };
-        let media = media_of(&self.media, clip.media).cloned();
+        let media = match clip.compound.and_then(|id| self.compounds.iter().find(|c| c.id == id)) {
+            Some(c) => Some(Media::sized(c.sequence.size)),
+            None => media_of(&self.media, clip.media).cloned(),
+        };
         let made = clip.content.as_ref().map(|_| size);
         let (center, draw) = self.placement(clip, media.as_ref(), made, t);
         // its animation and the transition's move, on top of where it is
@@ -728,7 +749,46 @@ impl SequenceRenderer {
             blend: clip.blend,
             key: clip.key_at(t),
             mask,
+            unpremultiply: clip.compound.is_some(),
         });
+    }
+
+    /// A compound clip's picture at `t`: its compound drawn by a renderer of its own (at the size
+    /// this one's previews are scaled to), on see-through, kept on the GPU (premultiplied).
+    fn compound_picture(&mut self, clip: &Clip, id: Id, t: u64) -> Option<(Picture, (u32, u32), bool)> {
+        // a compound inside itself, however deep: drawn no further
+        if self.depth >= 8 {
+            return None;
+        }
+        let k = self.k();
+        let (use_proxies, depth) = (self.use_proxies, self.depth);
+        let comp = self.compounds.iter().find(|c| c.id == id)?;
+        let preview = self.preview.map(|_| {
+            let (w, h) = comp.sequence.size;
+            (((w as f32 * k).ceil() as u32).max(2), ((h as f32 * k).ceil() as u32).max(2))
+        });
+        let seq = SeqRef { media: &self.media, seq: &comp.sequence, compounds: &self.compounds };
+        let child = match self.nested.entry(clip.id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut r = SequenceRenderer::new_with(seq, preview).ok()?;
+                r.depth = depth + 1;
+                r.compositor.keep_on_gpu(true);
+                r.compositor.set_transparent(true);
+                v.insert(r)
+            }
+        };
+        if child.seq != comp.sequence || child.media != self.media || child.compounds != self.compounds {
+            child.set(seq).ok()?;
+        }
+        child.set_proxies(use_proxies);
+        if child.preview != preview {
+            child.set_preview(preview);
+            child.compositor.keep_on_gpu(true);
+            child.compositor.set_transparent(true);
+        }
+        child.draw_frame(clip.source_held(t));
+        Some((Picture::Texture(child.compositor.target().clone()), child.out, false))
     }
 
     /// Where each clip's picture landed in the last frame.
@@ -884,6 +944,7 @@ impl SequenceRenderer {
                 blend: p.blend,
                 key: p.key,
                 mask: p.mask.and_then(|id| self.mask_images.get(&id)),
+                unpremultiply: p.unpremultiply,
             })
             .collect();
         let out = self.compositor.layers(&layers);

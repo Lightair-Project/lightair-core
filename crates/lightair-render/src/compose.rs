@@ -51,6 +51,7 @@ struct U {
     // spill; luma: low, high, softness
     key_a: vec4<f32>,
     key_b: vec4<f32>,
+    // x: the picture comes premultiplied
     spare: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -294,6 +295,10 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             }
             c = sum / 13.0;
         }
+        // a premultiplied picture (another compositor's frame) made straight
+        if (u.spare.x > 0.5 && c.a > 0.0) {
+            c = vec4(c.rgb / c.a, c.a);
+        }
         c = keyed(c);
         var rgb = c.rgb + vec3(u.c0.x);
         rgb = (rgb - vec3(0.5)) * u.c0.y + vec3(0.5);
@@ -457,6 +462,9 @@ pub struct Layer<'a> {
     pub key: Option<crate::sequence::Keyer>,
     /// Its masks, drawn ([`crate::mask::draw`]): its alpha multiplied by them, over the picture.
     pub mask: Option<&'a crate::mask::MaskImage>,
+    /// The picture comes premultiplied (a frame drawn by another compositor) and is drawn as a
+    /// picture (filter, key, masks).
+    pub unpremultiply: bool,
 }
 
 /// A cut-out of a layer's picture, as Lightair's libobs shape mask makes it: a rounded box in
@@ -1256,6 +1264,7 @@ impl Compositor {
                     u[43] = offset;
                 }
                 u[64..66].copy_from_slice(&[l.blend.index() as f32, if l.mask.is_some() { 1.0 } else { 0.0 }]);
+                u[76] = if l.unpremultiply { 1.0 } else { 0.0 };
                 match l.key {
                     Some(crate::sequence::Keyer::Chroma { color, similarity, smoothness, spill })
                         if !l.premultiplied =>

@@ -28,12 +28,13 @@ const CHANNELS: usize = 2;
 const WINDOW_S: u64 = 10;
 const WINDOWS_KEPT: usize = 3;
 
-/// A source's sound, read in windows as it's needed.
+/// A source's sound, read in windows as it's needed; or a compound's own mix.
 struct Source {
     source: sound::Source,
     rate: u32,
     /// Windows read, by index, most recently used last.
     windows: Mutex<Vec<(u64, Arc<Vec<f32>>)>>,
+    nested: Option<Mix>,
 }
 
 impl Source {
@@ -67,6 +68,9 @@ impl Source {
 
     /// Frames `lo..hi` of the source in one piece (silence past its end).
     fn view(&self, lo: u64, hi: u64) -> Vec<f32> {
+        if let Some(m) = &self.nested {
+            return m.mixed(lo as f64, (hi - lo) as usize, None);
+        }
         let n = self.window_frames();
         let mut out = Vec::with_capacity(((hi - lo) as usize) * CHANNELS);
         let mut at = lo;
@@ -121,9 +125,37 @@ impl Mix {
     /// Each source's first window is read now, so an unreadable one says so here; the rest as
     /// it's played.
     pub fn new(seq: SeqRef<'_>, rate: u32) -> Result<Option<Mix>, MediaError> {
+        Self::new_at(seq, rate, 0)
+    }
+
+    /// As [`Mix::new`], `depth` compounds deep (a compound in itself goes no deeper than 8).
+    fn new_at(seq: SeqRef<'_>, rate: u32, depth: u8) -> Result<Option<Mix>, MediaError> {
         let mut read: HashMap<sound::Source, Arc<Source>> = HashMap::new();
         let mut parts = Vec::new();
         for (t, c) in sound::sounding(seq) {
+            // a compound clip: its compound's own mix, read as a source
+            if let Some(id) = c.compound {
+                let nested = match seq.nested(id).filter(|_| depth < 8) {
+                    Some(n) => Self::new_at(n, rate, depth + 1)?,
+                    None => None,
+                };
+                if let Some(m) = nested {
+                    parts.push(Part {
+                        source: Arc::new(Source {
+                            source: (std::path::PathBuf::new(), None),
+                            rate,
+                            windows: Mutex::new(Vec::new()),
+                            nested: Some(m),
+                        }),
+                        clip: c.clone(),
+                        ducked: c.duck,
+                        track: t.id,
+                        gain: t.gain(),
+                        pan: t.balance(),
+                    });
+                }
+                continue;
+            }
             for (source, _) in sound::sound_files(seq, t, c, false) {
                 let s = match read.get(&source) {
                     Some(s) => s.clone(),
@@ -140,6 +172,7 @@ impl Mix {
                             source: source.clone(),
                             rate,
                             windows: Mutex::new(vec![(0, Arc::new(first))]),
+                            nested: None,
                         });
                         read.insert(source, s.clone());
                         s
@@ -204,7 +237,7 @@ impl Mix {
         while at < to_ms {
             let ms = (to_ms - at).min(1_000);
             let frames = (ms * self.rate as u64 / 1000) as usize;
-            meter.push(&self.mixed(at, frames, None));
+            meter.push(&self.mixed(self.frames_of(at), frames, None));
             at += ms;
         }
         meter.loudness()
@@ -218,14 +251,14 @@ impl Mix {
     pub fn render(&self, from_ms: u64, frames: usize) -> Vec<f32> {
         match self.normalize {
             Some(n) => self.normalized(from_ms, frames, n),
-            None => self.mixed(from_ms, frames, None),
+            None => self.mixed(self.frames_of(from_ms), frames, None),
         }
     }
 
     /// As [`Mix::render`], with each track's level over the stretch (for meters).
     pub fn render_levels(&self, from_ms: u64, frames: usize) -> (Vec<f32>, Vec<TrackLevel>) {
         let mut levels = Vec::new();
-        let mut out = self.mixed(from_ms, frames, Some(&mut levels));
+        let mut out = self.mixed(self.frames_of(from_ms), frames, Some(&mut levels));
         if let Some(n) = self.normalize {
             out = self.normalized(from_ms, frames, n);
         }
@@ -233,7 +266,13 @@ impl Mix {
     }
 
     /// The mix (after the master fader, before normalising), and each track's level when asked.
-    fn mixed(&self, from_ms: u64, frames: usize, levels: Option<&mut Vec<TrackLevel>>) -> Vec<f32> {
+    /// Frames from the start at `ms`.
+    fn frames_of(&self, ms: u64) -> f64 {
+        ms as f64 / 1000.0 * self.rate as f64
+    }
+
+    /// The mix from frame `first`, `frames` long.
+    fn mixed(&self, first: f64, frames: usize, levels: Option<&mut Vec<TrackLevel>>) -> Vec<f32> {
         let mut voices = vec![0f32; frames * CHANNELS];
         let mut music = vec![0f32; frames * CHANNELS];
         let any_music = self.parts.iter().any(|p| p.ducked);
@@ -243,11 +282,11 @@ impl Mix {
             // music only ducks under voices; without either, everything is one plain mix
             let into = if p.ducked && any_voice { &mut music } else { &mut voices };
             if levels.is_none() {
-                self.add(p, from_ms, into);
+                self.add(p, first, into);
                 continue;
             }
             let mut own = vec![0f32; frames * CHANNELS];
-            self.add(p, from_ms, &mut own);
+            self.add(p, first, &mut own);
             for (o, v) in into.iter_mut().zip(&own) {
                 *o += v;
             }
@@ -257,7 +296,7 @@ impl Mix {
             }
         }
         if any_music && any_voice {
-            self.duck(from_ms, &voices, &mut music);
+            self.duck(first, &voices, &mut music);
             for (v, m) in voices.iter_mut().zip(&music) {
                 *v += m;
             }
@@ -285,7 +324,7 @@ impl Mix {
         use lightair_audio::dsp::{Ctx, LimiterParams, Params};
         let g = 10f32.powf(n.gain_db / 20.0);
         if !n.limit {
-            let mut v = self.mixed(from_ms, frames, None);
+            let mut v = self.mixed(self.frames_of(from_ms), frames, None);
             v.iter_mut().for_each(|s| *s *= g);
             return v;
         }
@@ -295,7 +334,7 @@ impl Mix {
         let lat = limiter.latency();
         let lead_ms = from_ms.min(200);
         let lead = (lead_ms * self.rate as u64 / 1000) as usize;
-        let mut v = self.mixed(from_ms - lead_ms, lead + frames + lat, None);
+        let mut v = self.mixed(self.frames_of(from_ms - lead_ms), lead + frames + lat, None);
         let ctx = Ctx { sample_rate: rate, key: None };
         let (mut l, mut r) = (vec![0f32; lightair_audio::MAX_BLOCK], vec![0f32; lightair_audio::MAX_BLOCK]);
         for block in v.chunks_mut(lightair_audio::MAX_BLOCK * CHANNELS) {
@@ -313,13 +352,12 @@ impl Mix {
         v[(lead + lat) * CHANNELS..(lead + lat + frames) * CHANNELS].to_vec()
     }
 
-    /// Adds one part's sound into `out` (`from_ms` onwards).
-    fn add(&self, p: &Part, from_ms: u64, out: &mut [f32]) {
+    /// Adds one part's sound into `out` (frame `first` onwards).
+    fn add(&self, p: &Part, first: f64, out: &mut [f32]) {
         let rate = self.rate as f64;
         let c = &p.clip;
         let (start, end) = (c.start_ms, c.end_ms());
         let frames = out.len() / CHANNELS;
-        let first = from_ms as f64 / 1000.0 * rate;
         // the clip's stretch of this render (frames into the clip), and the source it reads
         let clip_from = start as f64 / 1000.0 * rate;
         let clip_to = end as f64 / 1000.0 * rate;
@@ -362,7 +400,7 @@ impl Mix {
     /// sequence's ducking (as the graph's: threshold, ratio, attack, release, and the dry part
     /// that holds how far it goes down). Its envelope starts settled half a
     /// second before `from_ms`, so a stretch sounds the same rendered alone or in a run.
-    fn duck(&self, from_ms: u64, voices: &[f32], music: &mut [f32]) {
+    fn duck(&self, first: f64, voices: &[f32], music: &mut [f32]) {
         let rate = self.rate as f32;
         let d = self.ducking;
         let (threshold, ratio, mix) = (d.threshold().max(0.001), d.ratio(), d.mix());
@@ -375,9 +413,9 @@ impl Mix {
             env
         };
         // the voices just before, to settle the envelope
-        let lead = (rate as u64 / 2).min(from_ms * self.rate as u64 / 1000) as usize;
+        let lead = (rate as f64 / 2.0).min(first).floor() as usize;
         if lead > 0 {
-            let before = self.voices_only(from_ms - (lead as u64 * 1000 / self.rate as u64), lead);
+            let before = self.voices_only(first - lead as f64, lead);
             for f in before.as_chunks::<CHANNELS>().0 {
                 follow(f[0].abs().max(f[1].abs()));
             }
@@ -393,10 +431,10 @@ impl Mix {
         }
     }
 
-    fn voices_only(&self, from_ms: u64, frames: usize) -> Vec<f32> {
+    fn voices_only(&self, first: f64, frames: usize) -> Vec<f32> {
         let mut out = vec![0f32; frames * CHANNELS];
         for p in self.parts.iter().filter(|p| !p.ducked) {
-            self.add(p, from_ms, &mut out);
+            self.add(p, first, &mut out);
         }
         out
     }
