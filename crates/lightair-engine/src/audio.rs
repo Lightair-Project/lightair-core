@@ -39,6 +39,11 @@ fn params(e: &Effect) -> Option<Params> {
         "audio.noise" => Params::Noise(NoiseParams {
             strength: num(e, "strength", 1.0).clamp(0.0, 1.0),
             vad_threshold: num(e, "vad_threshold", 0.0),
+            model: if num(e, "model", 0.0) as i64 == lightair_model::catalog::NOISE_ISOLATION {
+                la::dsp::NoiseModel::Isolation
+            } else {
+                la::dsp::NoiseModel::Light
+            },
         }),
         "audio.gain" => Params::Gain(la::dsp::GainParams { db: num(e, "db", 0.0), ..Default::default() }),
         _ => return None,

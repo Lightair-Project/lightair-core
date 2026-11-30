@@ -807,7 +807,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_sound",
         title: "Editor sound",
-        description: "A clip's sound and the canvas's ducking. effect_add: a sound effect on `clip` (one with sound; `kind`, audio.* or its name, e.g. EQ, Compressor, Noise gate; `settings`; `on`); effect_set: changes one (`effect`, its id or kind); effect_remove: takes one off; voice: voice clean-up (`amount` 0 light to 1 strong, or off; `podcast`); ducking: how music is turned down under voices on the canvas (on, amount_db 1-40, threshold_db -80 to -6, attack_ms, hold_ms, release_ms; `reset` for the defaults); duck_as_keys: a ducked clip's curve written as its volume keys, to fix by hand (it's no longer ducked). editor_status sound reads a clip's.",
+        description: "A clip's sound and the canvas's ducking. effect_add: a sound effect on `clip` (one with sound; `kind`, audio.* or its name, e.g. EQ, Compressor, Noise gate; `settings`; `on`); effect_set: changes one (`effect`, its id or kind); effect_remove: takes one off; voice: voice clean-up (`amount` 0 light to 1 strong, or off; `podcast`; `isolate`: the neural voice isolator first, keeping only the voice, once its model is downloaded in Settings); ducking: how music is turned down under voices on the canvas (on, amount_db 1-40, threshold_db -80 to -6, attack_ms, hold_ms, release_ms; `reset` for the defaults); duck_as_keys: a ducked clip's curve written as its volume keys, to fix by hand (it's no longer ducked). editor_status sound reads a clip's.",
         actions: &[
             ("effect_add", "editor.sound.effect.add", ""),
             ("effect_set", "editor.sound.effect.set", ""),
@@ -816,7 +816,7 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("ducking", "editor.sound.ducking", ""),
             ("duck_as_keys", "editor.sound.duck_as_keys", ""),
         ],
-        properties: r#"{"clip": {"type": "string"}, "kind": {"type": "string"}, "effect": {"type": "string"}, "settings": {"type": "object"}, "on": {"type": "boolean", "description": "effect: switched on; ducking: ducking on"}, "amount": {"description": "voice: 0-1, or off"}, "podcast": {"type": "boolean"}, "amount_db": {"type": "number"}, "threshold_db": {"type": "number"}, "attack_ms": {"type": "number"}, "hold_ms": {"type": "number"}, "release_ms": {"type": "number"}, "reset": {"type": "boolean"}, "canvas": {"type": "string"}}"#,
+        properties: r#"{"clip": {"type": "string"}, "kind": {"type": "string"}, "effect": {"type": "string"}, "settings": {"type": "object"}, "on": {"type": "boolean", "description": "effect: switched on; ducking: ducking on"}, "amount": {"description": "voice: 0-1, or off"}, "podcast": {"type": "boolean"}, "isolate": {"type": "boolean"}, "amount_db": {"type": "number"}, "threshold_db": {"type": "number"}, "attack_ms": {"type": "number"}, "hold_ms": {"type": "number"}, "release_ms": {"type": "number"}, "reset": {"type": "boolean"}, "canvas": {"type": "string"}}"#,
         ..BASE
     },
     Tool {

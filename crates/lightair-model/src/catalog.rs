@@ -437,6 +437,11 @@ const fn colour(key: &'static str, label: &'static str, default: u32) -> Control
 const FEATHER: Control = s("bg_feather", "Edge softness", 30.0);
 const SHIFT: Control = sb("bg_shift", "Edge shift");
 /// Which model finds the person, and how hard it looks (Apple Vision's levels).
+/// Noise suppression's models: RNNoise on the CPU, or the neural voice isolator on the GPU (a
+/// downloaded model, about 93 ms of delay).
+pub const NOISE_LIGHT: i64 = 0;
+pub const NOISE_ISOLATION: i64 = 1;
+
 const SEGMENTATION: Control = Control::Heading("Segmentation");
 /// With macOS's own camera effect too: Portrait blurs, Backgrounds replaces, and for Background
 /// removal Backgrounds paints green (Lightair sets its picture) and Lightair Effect Stack keys it out.
@@ -1517,10 +1522,16 @@ pub const AUDIO: &[EffectDef] = &[
         kind: "audio.noise",
         name: "Noise suppression",
         category: Category::Voice,
-        description: "Removes fans, hum, keyboards and room noise (neural)",
+        description: "Removes fans, hum, keyboards and room noise (neural); Voice isolation keeps only the voice",
         icon: "audio-waveform",
         needs: Nothing,
         controls: &[
+            Control::Choice {
+                key: "model",
+                label: "Model",
+                options: &[("Light", Pick::Int(NOISE_LIGHT)), ("Voice isolation", Pick::Int(NOISE_ISOLATION))],
+                default: Pick::Int(NOISE_LIGHT),
+            },
             a("strength", "Strength", 0.0, 1.0, 1.0, Unit::Percent),
             a("vad_threshold", "Voice gate", 0.0, 0.95, 0.0, Unit::Percent),
         ],

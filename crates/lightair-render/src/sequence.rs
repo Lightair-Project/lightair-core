@@ -927,11 +927,15 @@ pub struct VoiceClean {
     /// Warmer and denser, for narration.
     #[serde(default)]
     pub podcast: bool,
+    /// The neural voice isolator first (a downloaded model): only the voice is kept, in place of
+    /// Voice Clarity's own noise suppression.
+    #[serde(default)]
+    pub isolate: bool,
 }
 
 impl Default for VoiceClean {
     fn default() -> Self {
-        VoiceClean { amount: 0.5, podcast: false }
+        VoiceClean { amount: 0.5, podcast: false, isolate: false }
     }
 }
 

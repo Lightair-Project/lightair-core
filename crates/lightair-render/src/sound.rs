@@ -225,6 +225,11 @@ pub fn effect_params(e: &ClipEffect) -> Option<Params> {
         "audio.noise" => Params::Noise(NoiseParams {
             strength: num("strength", 1.0).clamp(0.0, 1.0),
             vad_threshold: num("vad_threshold", 0.0).clamp(0.0, 0.95),
+            model: if num("model", 0.0) as i64 == lightair_model::catalog::NOISE_ISOLATION {
+                NoiseModel::Isolation
+            } else {
+                NoiseModel::Light
+            },
         }),
         "audio.eq" => {
             let mut p = EqParams::default();
@@ -337,17 +342,35 @@ impl Chain {
         self.voice.is_none() && self.effects.is_empty()
     }
 
-    /// The audio engine's params, in order.
+    /// The audio engine's params, in order. Voice isolation isn't among them: it runs first, over
+    /// the whole file ([`Chain::isolates`]).
     pub fn params(&self) -> Vec<Params> {
-        use lightair_audio::dsp::VoiceParams;
+        use lightair_audio::dsp::{NoiseModel, VoiceParams};
         let voice = self.voice.map(|v| {
             Params::Voice(VoiceParams {
                 amount: v.amount.clamp(0.0, 1.0),
                 podcast: v.podcast,
+                noise: !v.isolate,
                 ..VoiceParams::default()
             })
         });
-        voice.into_iter().chain(self.effects.iter().filter_map(effect_params)).collect()
+        voice
+            .into_iter()
+            .chain(self.effects.iter().filter_map(effect_params))
+            .filter(|p| !matches!(p, Params::Noise(n) if n.model == NoiseModel::Isolation))
+            .collect()
+    }
+
+    /// Whether the sound goes through the voice isolator first: voice clean-up asks for it, or a
+    /// Noise suppression effect set to Voice isolation does.
+    pub fn isolates(&self) -> bool {
+        use lightair_audio::dsp::NoiseModel;
+        self.voice.is_some_and(|v| v.isolate)
+            || self
+                .effects
+                .iter()
+                .filter_map(effect_params)
+                .any(|p| matches!(p, Params::Noise(n) if n.model == NoiseModel::Isolation))
     }
 
     /// What names its result: the settings, not the effects' ids (copies share what's made).
@@ -355,6 +378,7 @@ impl Chain {
         if let Some(v) = self.voice {
             ((v.amount * 100.0).round() as i32).hash(h);
             v.podcast.hash(h);
+            v.isolate.hash(h);
         }
         for e in &self.effects {
             e.kind.hash(h);
@@ -382,6 +406,9 @@ pub fn processed_path(file: &Path, track: Option<u32>, chain: &Chain) -> PathBuf
 pub fn process_track(file: &Path, track: Option<u32>, chain: &Chain, out: &Path) -> Result<(), MediaError> {
     use lightair_audio::dsp::Ctx;
     let mut audio = decode_track(file, track, RATE, 2)?;
+    if chain.isolates() {
+        isolate_voice(&mut audio)?;
+    }
     let mut chain: Vec<Box<dyn lightair_audio::dsp::Processor>> =
         chain.params().iter().map(|p| p.make(RATE as f32)).collect();
     let ctx = Ctx { sample_rate: RATE as f32, key: None };
@@ -411,6 +438,19 @@ pub fn process_track(file: &Path, track: Option<u32>, chain: &Chain, out: &Path)
     let part = part_beside(out);
     write_wav(&part, &audio[(lat * 2).min(audio.len())..][..frames_in * 2], RATE)?;
     std::fs::rename(&part, out)?;
+    Ok(())
+}
+
+/// Keeps only the voice of interleaved stereo `audio` at [`RATE`]: the offline voice isolator
+/// over its mono mix, the result on both channels.
+fn isolate_voice(audio: &mut [f32]) -> Result<(), MediaError> {
+    let model = lightair_isolate::shared::offline().map_err(|e| MediaError::Isolation(e.to_string()))?;
+    let mono: Vec<f32> = audio.as_chunks::<2>().0.iter().map(|f| 0.5 * (f[0] + f[1])).collect();
+    let voice = model.isolate(&mono, |_| {}).map_err(|e| MediaError::Isolation(e.to_string()))?;
+    for (f, v) in audio.as_chunks_mut::<2>().0.iter_mut().zip(voice) {
+        f[0] = v;
+        f[1] = v;
+    }
     Ok(())
 }
 

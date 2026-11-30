@@ -11,6 +11,9 @@
 
 pub mod dsp;
 mod engine;
+/// The neural voice isolator behind Noise suppression's Voice isolation model: its model files
+/// and where they're kept.
+pub use lightair_isolate as isolate;
 mod graph;
 pub mod meter;
 mod smooth;

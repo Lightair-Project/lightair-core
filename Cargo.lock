@@ -1730,6 +1730,7 @@ name = "lightair-audio"
 version = "0.1.0"
 dependencies = [
  "ebur128",
+ "lightair-isolate",
  "nnnoiseless",
  "rtrb",
 ]
@@ -1898,6 +1899,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightair-isolate"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "realfft",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lightair-live"
 version = "0.1.0"
 dependencies = [
@@ -2030,6 +2045,7 @@ dependencies = [
  "cosmic-text",
  "lightair-audio",
  "lightair-fonts",
+ "lightair-isolate",
  "lightair-model",
  "lightair-store",
  "objc2",
@@ -2599,6 +2615,7 @@ dependencies = [
  "bitflags 2.13.2",
  "block2",
  "objc2",
+ "objc2-core-foundation",
  "objc2-foundation",
  "objc2-io-surface",
 ]

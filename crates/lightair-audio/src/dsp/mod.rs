@@ -5,6 +5,7 @@ pub mod biquad;
 mod dynamics;
 pub mod eq;
 mod gain;
+mod isolate;
 mod noise;
 mod pitch;
 mod plugin;
@@ -14,7 +15,8 @@ mod voice;
 pub use dynamics::{CompressorParams, DeEsserParams, DuckerParams, GateParams, LimiterParams, compression_db};
 pub use eq::{Band, BandKind, EqParams};
 pub use gain::GainParams;
-pub use noise::NoiseParams;
+pub use isolate::DELAY as ISOLATION_DELAY;
+pub use noise::{NoiseModel, NoiseParams};
 pub use pitch::PitchParams;
 pub use plugin::{Plugin, PluginParams};
 pub use space::{ChannelParams, DelayParams, ReverbParams};
@@ -72,6 +74,7 @@ impl Params {
             &Params::Limiter(p) => Box::new(dynamics::Limiter::new(p, sample_rate)),
             &Params::DeEsser(p) => Box::new(dynamics::DeEsser::new(p, sample_rate)),
             &Params::Ducker(p) => Box::new(dynamics::Ducker::new(p, sample_rate)),
+            &Params::Noise(p) if p.model == NoiseModel::Isolation => Box::new(isolate::Isolate::new(p, sample_rate)),
             &Params::Noise(p) => Box::new(noise::Noise::new(p, sample_rate)),
             &Params::Reverb(p) => Box::new(space::Reverb::new(p, sample_rate)),
             &Params::Delay(p) => Box::new(space::Delay::new(p, sample_rate)),

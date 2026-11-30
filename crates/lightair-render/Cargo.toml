@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 lightair-model.workspace = true
+lightair-isolate.workspace = true
 lightair-audio.workspace = true
 lightair-store.workspace = true
 lightair-fonts.workspace = true

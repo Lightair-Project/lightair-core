@@ -11,13 +11,26 @@ const FRAME: usize = DenoiseState::FRAME_SIZE;
 pub struct NoiseParams {
     /// 0 (off) .. 1 (fully denoised).
     pub strength: f32,
-    /// Below this voice probability, turn down further (0: off). Cuts what isn't speech.
+    /// Below this voice probability, turn down further (0: off). Cuts what isn't speech. The
+    /// light model only.
     pub vad_threshold: f32,
+    pub model: NoiseModel,
+}
+
+/// Which network removes the noise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoiseModel {
+    /// RNNoise on the CPU: 10 ms of delay, light.
+    #[default]
+    Light,
+    /// The neural voice isolator on the GPU (a downloaded model): keeps only the foreground
+    /// voice, about 93 ms of delay.
+    Isolation,
 }
 
 impl Default for NoiseParams {
     fn default() -> Self {
-        Self { strength: 1.0, vad_threshold: 0.0 }
+        Self { strength: 1.0, vad_threshold: 0.0, model: NoiseModel::Light }
     }
 }
 

@@ -25,6 +25,8 @@ pub enum MediaError {
     Io(#[from] std::io::Error),
     #[error("FFmpeg stopped: {0}")]
     Failed(String),
+    #[error("voice isolation: {0}")]
+    Isolation(String),
 }
 
 /// Where media are read from: what a file holds, its frames in time order, its sound.

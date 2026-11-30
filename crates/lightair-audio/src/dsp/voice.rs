@@ -38,7 +38,7 @@ impl Default for VoiceParams {
 
 impl VoiceParams {
     fn noise(&self) -> Params {
-        Params::Noise(NoiseParams { strength: 0.5 + 0.5 * self.amount, vad_threshold: 0.0 })
+        Params::Noise(NoiseParams { strength: 0.5 + 0.5 * self.amount, ..NoiseParams::default() })
     }
     fn gate(&self) -> Params {
         Params::Gate(GateParams {

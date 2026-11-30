@@ -44,6 +44,7 @@ work, except a few permissively licensed files that carry their notices (§3).
 | `crates/lightair-widgets/assets/jquery-3.7.1.min.js` | MIT | Keep its header; list it in the apps' licences screen. Source and hash in `assets/SOURCE.md` |
 | `crates/lightair-fonts/tests/data/Inter-Variable.ttf` | SIL OFL 1.1 (`Inter-OFL.txt` beside it) | Test data only; keep the licence with it |
 | `crates/lightair-fonts/catalog/fonts-catalog.json` | Facts about Google Fonts' families (names, designers, files, hashes) from `google/fonts` | Factual data; the fonts themselves are downloaded, each with its own licence (docs/fonts.md §2) |
+| `crates/lightair-isolate/src/` (the voice isolator's network and its selective-scan kernel, rewritten in Rust and Metal; added 30 November 2026) | Apache-2.0 (follows the Inworld Voice Isolator, https://github.com/inworld-ai/voice-isolator; the weights are downloaded at runtime, not in the repository) | Keep the notice in `crates/lightair-isolate/NOTICE.md` and the licence's text in `crates/lightair-isolate/LICENSE-APACHE-2.0`; list it in the apps' licences screen, and show the weights' licence where the download is offered |
 | `crates/lightair-engine/assets/effect-stack/makeup/face-{paint,liner,normal}.png`, the mesh tables in `src/looks/mesh.rs` and regions in `src/looks/face.rs` | Apache-2.0 (generated from Google MediaPipe's canonical face model) | Keep the attribution in `crates/lightair-engine/NOTICE.md` and the licence's text in `assets/effect-stack/LICENSE-APACHE-2.0`; list it in the apps' licences screen |
 
 ## 4. Dependencies
