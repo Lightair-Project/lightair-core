@@ -632,12 +632,13 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_projects",
         title: "Editor projects",
-        description: "The workspace's Editor projects. list: each one (id, name, which is open, length, its first canvas's size, how many canvases); new: makes one (`name`, `size` as [w, h] or landscape, vertical, square, portrait, `fps`) and opens it; open: opens one (`project`); rename: renames one (the open one unless `project`).",
+        description: "The workspace's Editor projects. list: each one (id, name, which is open, length, its first canvas's size, how many canvases, whether a newer Lightair made it); new: makes one (`name`, `size` as [w, h] or landscape, vertical, square, portrait, `fps`) and opens it; open: opens one (`project`); rename: renames one (the open one unless `project`); save_copy: saves the open project as a new one (\"… (copy)\"), the way to keep changes to a project a newer Lightair made, which opens read-only.",
         actions: &[
             ("list", "editor.projects.list", ""),
             ("new", "editor.projects.new", ""),
             ("open", "editor.projects.open", ""),
             ("rename", "editor.projects.rename", ""),
+            ("save_copy", "editor.projects.save_copy", ""),
         ],
         properties: r#"{"project": {"type": "string", "description": "open, rename: a project's id or name"}, "name": {"type": "string", "description": "new, rename"}, "size": {"description": "new: [width, height], or landscape, vertical, square or portrait"}, "fps": {"type": "number", "description": "new: frames a second (default 30)"}}"#,
         ..BASE
@@ -656,13 +657,13 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_canvases",
         title: "Editor canvases",
-        description: "The open project's canvases, each a frame with its own timeline (Landscape, Vertical, …). list: each one (id, name, size, frame rate, length, which is shown); add: a canvas at `size` ([w, h] or a shape's name), empty, or a copy of `copy_of` with its pictures refitted to fill the new size; select: shows one (later calls without `canvas` work on it).",
+        description: "The open project's canvases, each a frame with its own timeline (Landscape, Vertical, …). list: each one (id, name, size, frame rate, length, which is shown); add: a canvas at `size` ([w, h] or a shape's name), empty, or a copy of `copy_of` with its pictures refitted to fill the new size (without `size`, a duplicate at its own size, \"Landscape copy\"); select: shows one (later calls without `canvas` work on it).",
         actions: &[
             ("list", "editor.canvases.list", ""),
             ("add", "editor.canvases.add", ""),
             ("select", "editor.canvases.select", ""),
         ],
-        properties: r#"{"canvas": {"type": "string", "description": "select: a canvas's id or name"}, "size": {"description": "add: [width, height], or landscape, vertical, square or portrait"}, "name": {"type": "string", "description": "add (default: named by its shape)"}, "copy_of": {"type": "string", "description": "add: a canvas to copy, its pictures refitted"}}"#,
+        properties: r#"{"canvas": {"type": "string", "description": "select: a canvas's id or name"}, "size": {"description": "add: [width, height], or landscape, vertical, square or portrait (optional with copy_of: its own size)"}, "name": {"type": "string", "description": "add (default: named by its shape, or \"… copy\")"}, "copy_of": {"type": "string", "description": "add: a canvas to copy (refitted to `size`, or duplicated)"}}"#,
         ..BASE
     },
     Tool {
@@ -697,7 +698,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_clip",
         title: "Edit clips",
-        description: "Edits clips on the canvas shown (or `canvas`); every change is an undo step. add: a medium at `at_ms` (on `track`); move: to `at_ms` (and `track`); trim: its new `start_ms` or `end_ms` on the timeline; split: at `at_ms` (everything under it without `clip`); set: its volume (0-4), muted, speed (0.1-16), place (x, y in pixels from the centre, scale, rotation in degrees, opacity 0-1), fades, or a text clip's words; key: a key for a property (x, y, scale, rotation, opacity, brightness, contrast, saturation, tilt.x, speed, …) at `at_ms` (default the playhead) with `value` and how it moves on (`ease`: smooth, linear, hold, ease in, ease out, ease in and out, or curve with `curve` [x1, y1, x2, y2]), or `remove` it; delete: one or several (`clips`).",
+        description: "Edits clips on the canvas shown (or `canvas`); every change is an undo step. add: a medium at `at_ms` (on `track`); move: to `at_ms` (and `track`); trim: its new `start_ms` or `end_ms` on the timeline; split: at `at_ms` (everything under it without `clip`; a clip with its linked clips unless `alone`); set: its volume (0-4), muted, duck (turned down under voices by the canvas's ducking), speed (0.1-16), place (x, y in pixels from the centre, scale, rotation in degrees, opacity 0-1), tilt ([around the horizontal axis, around the vertical], degrees, ±89), grade (lift, gamma and gain wheels, each {r, g, b, master} about -1 to 1, and curves {master, red, green, blue} as [[x, y], …] in 0-1; null: none), fades, or a text clip's words; adjustment: an adjustment layer over everything at `at_ms` (default the playhead) for `duration_ms` (default 5000), whose filter, effects, masks, grade and opacity apply to all under it; key: a key for a property (x, y, scale, rotation, opacity, brightness, contrast, saturation, tilt.x, speed, …) at `at_ms` (default the playhead) with `value` and how it moves on (`ease`: smooth, linear, hold, ease in, ease out, ease in and out, or curve with `curve` [x1, y1, x2, y2]), or `remove` it; delete: one or several (`clips`).",
         actions: &[
             ("add", "editor.clip.add", ""),
             ("move", "editor.clip.move", ""),
@@ -705,9 +706,64 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("split", "editor.clip.split", ""),
             ("set", "editor.clip.set", ""),
             ("key", "editor.clip.key", ""),
+            ("adjustment", "editor.adjustment.add", ""),
             ("delete", "editor.clip.delete", ""),
         ],
-        properties: r#"{"clip": {"type": "string", "description": "A clip's id (from editor_timeline)"}, "clips": {"type": "array", "items": {"type": "string"}, "description": "delete"}, "media": {"type": "string", "description": "add: a medium's id or name"}, "at_ms": {"type": "number"}, "track": {"type": "integer"}, "start_ms": {"type": "number", "description": "trim: the clip's new start"}, "end_ms": {"type": "number", "description": "trim: the clip's new end"}, "volume": {"type": "number"}, "muted": {"type": "boolean"}, "speed": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"}, "rotation": {"type": "number"}, "opacity": {"type": "number"}, "fade_in_ms": {"type": "number"}, "fade_out_ms": {"type": "number"}, "text": {"type": "string", "description": "set: a text clip's words"}, "property": {"type": "string", "description": "key: the property"}, "value": {"type": "number", "description": "key: its value there (default: as it is)"}, "ease": {"type": "string", "description": "key: how it moves on to the next key"}, "curve": {"type": "array", "items": {"type": "number"}, "description": "key with ease curve: [x1, y1, x2, y2]"}, "remove": {"type": "boolean", "description": "key: take the key there away"}, "canvas": {"type": "string"}}"#,
+        properties: r#"{"clip": {"type": "string", "description": "A clip's id (from editor_timeline)"}, "clips": {"type": "array", "items": {"type": "string"}, "description": "delete"}, "media": {"type": "string", "description": "add: a medium's id or name"}, "at_ms": {"type": "number"}, "track": {"type": "integer"}, "start_ms": {"type": "number", "description": "trim: the clip's new start"}, "end_ms": {"type": "number", "description": "trim: the clip's new end"}, "volume": {"type": "number"}, "muted": {"type": "boolean"}, "speed": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"}, "rotation": {"type": "number"}, "opacity": {"type": "number"}, "fade_in_ms": {"type": "number"}, "fade_out_ms": {"type": "number"}, "text": {"type": "string", "description": "set: a text clip's words"}, "duck": {"type": "boolean", "description": "set: turned down under voices"}, "tilt": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "set: [degrees around the horizontal axis, around the vertical]"}, "grade": {"type": ["object", "null"], "description": "set: {lift, gamma, gain: {r, g, b, master}, curves: {master, red, green, blue: [[x, y], …]}}; null takes it off", "properties": {"lift": {"type": "object"}, "gamma": {"type": "object"}, "gain": {"type": "object"}, "curves": {"type": "object"}}}, "alone": {"type": "boolean", "description": "split: only this clip, not its linked clips"}, "duration_ms": {"type": "number", "description": "adjustment: how long (default 5000)"}, "property": {"type": "string", "description": "key: the property"}, "value": {"type": "number", "description": "key: its value there (default: as it is)"}, "ease": {"type": "string", "description": "key: how it moves on to the next key"}, "curve": {"type": "array", "items": {"type": "number"}, "description": "key with ease curve: [x1, y1, x2, y2]"}, "remove": {"type": "boolean", "description": "key: take the key there away"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_tracks",
+        method: "editor.track.set",
+        title: "Editor tracks",
+        description: "Sets a track (`track`, its index from editor_timeline) on the canvas shown: muted, solo (while any track is, only soloed ones sound), gain_db (its fader, -60 to 12), a colour filter on all its clips (`filter`, a filter's name, e.g. Vivid, Warm, Mono), picture effects on all its clips (`effects_add`, `effects_remove`: catalog kinds like fx.vhs), and sound effects on all its clips (`audio_effects_add`: each a kind like audio.eq, audio.compressor, audio.gate, audio.noise, or {kind, …settings} with the catalog's defaults for the rest; `audio_effects_remove`: kinds). What it has after.",
+        properties: r#"{"track": {"type": "integer", "description": "The track's index"}, "muted": {"type": "boolean"}, "solo": {"type": "boolean"}, "gain_db": {"type": "number"}, "filter": {"type": "string"}, "effects_add": {"type": "array", "items": {"type": "string"}}, "effects_remove": {"type": "array", "items": {"type": "string"}}, "audio_effects_add": {"type": "array", "items": {}, "description": "kinds, or {kind, …settings}"}, "audio_effects_remove": {"type": "array", "items": {"type": "string"}}, "canvas": {"type": "string"}}"#,
+        required: &["track"],
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "editor_multicam",
+        title: "Editor multicam",
+        description: "Cameras of one moment lined up by their sound and cut between. make: the clips `clips` (two or more, ids) lined up into one multicam clip (in the background; editor_status multicams shows it when done); cut: the multicam clip under the playhead (or `at_ms`) switched to `angle` (its number from 1, or its name) from there on; sound: every cut of that multicam plays `angle`'s sound.",
+        actions: &[
+            ("make", "editor.multicam.make", ""),
+            ("cut", "editor.multicam.cut", ""),
+            ("sound", "editor.multicam.sound", ""),
+        ],
+        properties: r#"{"clips": {"type": "array", "items": {"type": "string"}, "description": "make: the clips' ids"}, "angle": {"description": "cut, sound: an angle's number (from 1) or name"}, "at_ms": {"type": "number", "description": "cut, sound: where (default the playhead)"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_tracking",
+        title: "Editor motion tracking",
+        description: "Follows something moving in a video clip, so a mask or another clip can stay on it. start: tracks `region` ([centre x, centre y, width, height], fractions of the clip's picture; pick something with texture) of `clip` from the playhead (or `at_ms`) to the clip's end, or back to its start with `direction` back; it runs in the background (editor_status tracking shows its progress and where it may have lost it); follow: once done, makes the clip's mask (`mask`, its index) or another clip (`follower`, a title or a picture) follow the path as keys.",
+        actions: &[("start", "editor.tracking.start", ""), ("follow", "editor.tracking.follow", "")],
+        properties: r#"{"clip": {"type": "string", "description": "start: the tracked clip's id"}, "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}, "at_ms": {"type": "number"}, "direction": {"type": "string", "enum": ["forward", "back"]}, "mask": {"type": "integer", "description": "follow: the tracked clip's mask"}, "follower": {"type": "string", "description": "follow: a clip's id"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_seek",
+        method: "editor.seek",
+        title: "Move the Editor's playhead",
+        description: "Moves the playhead of the canvas shown (or `canvas`) to `at_ms` (within its length). Where it ends up.",
+        properties: r#"{"at_ms": {"type": "number"}, "canvas": {"type": "string"}}"#,
+        required: &["at_ms"],
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "editor_status",
+        title: "The Editor's state of play",
+        description: "Reads, changing nothing. levels: the meters while playing (each track's peak and the master's, left and right, dBFS; whether it plays); tracking: motion tracking's stage (picking, running, done), progress, points, least sure match and where it may have been lost; export: the export in progress and the files the last one made; multicams: the project's multicams with their angles (number, name, medium, offset) and which one's sound plays.",
+        actions: &[
+            ("levels", "editor.levels", ""),
+            ("tracking", "editor.tracking.status", ""),
+            ("export", "editor.export.status", ""),
+            ("multicams", "editor.multicams.list", ""),
+        ],
+        effect: Effect::Read,
+        idempotent: true,
         ..BASE
     },
     Tool {
