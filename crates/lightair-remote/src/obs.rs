@@ -387,10 +387,11 @@ impl Session {
         Ok(match kind {
             "GetVersion" => {
                 let v = self.call("app.version", json!({}))?;
-                let version = v["version"].as_str().unwrap_or("0.0.0");
-                // the protocol's field for the app's version: Lightair's own, never another app's
+                let version = v["version"].as_str().unwrap_or("");
+                // Lightair isn't OBS, so it has no OBS version: "0.0.0", the usual "none", which
+                // tools that parse it or split it on dots still read (leaving it out crashes some)
                 json!({
-                    "obsVersion": version,
+                    "obsVersion": "0.0.0",
                     "obsWebSocketVersion": VERSION,
                     "rpcVersion": RPC,
                     "availableRequests": REQUESTS,
