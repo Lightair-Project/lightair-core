@@ -3235,7 +3235,11 @@ mod tests {
     fn a_proxy_made_under_its_old_name_is_found_and_renamed() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("big.mp4");
-        std::fs::write(&file, vec![7u8; 300 << 10]).unwrap();
+        // contents of this run's own: the proxy's name is the content's, and the cache is shared
+        // by every test (and test program) running at once
+        let mut contents = vec![7u8; 300 << 10];
+        contents[..36].copy_from_slice(Id::new().to_string().as_bytes());
+        std::fs::write(&file, contents).unwrap();
         let mut s_project = Project::new("", (1920, 1080), 30);
         let mut s = s_project.first_mut();
         let id = video(&mut s, "big", 1_000);
