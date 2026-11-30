@@ -12,6 +12,19 @@
 pub mod files;
 pub mod shared;
 
+/// What an app built with this crate must carry (Apache-2.0 §4): the original's notice and the
+/// licence's text. Show them wherever the app lists its third-party notices.
+pub mod notice {
+    /// The attribution notice (the original network's, with its training data's credits).
+    pub const NOTICE: &str = include_str!("../NOTICE.md");
+    /// The Apache License 2.0, in full.
+    pub const LICENCE: &str = include_str!("../LICENSE-APACHE-2.0");
+    /// Both, as one text.
+    pub fn text() -> String {
+        format!("{NOTICE}\n\n{LICENCE}")
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)]
 pub mod bench;
