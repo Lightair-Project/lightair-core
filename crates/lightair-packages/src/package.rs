@@ -126,11 +126,6 @@ impl Package {
         }
     }
 
-    /// Whether it was read from a `.airpkg` (rather than a folder).
-    pub fn is_archive(&self) -> bool {
-        matches!(self.origin, Origin::Archive { .. })
-    }
-
     /// The bytes of one of its files (`rel` as in [`Package::files`]), checked against the
     /// checksum read when the package was opened.
     pub fn read(&self, rel: &str) -> Result<Vec<u8>> {

@@ -154,13 +154,6 @@ impl Frame {
     pub fn image(&self) -> &Image {
         &self.image
     }
-
-    /// Gives up the picture, for what keeps it beyond the frame (a texture stays the capture's
-    /// to reuse once the image is dropped).
-    #[cfg(windows)]
-    pub fn into_image(self) -> Image {
-        self.image
-    }
 }
 
 impl std::fmt::Debug for Frame {

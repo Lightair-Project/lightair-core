@@ -1747,7 +1747,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
  "ureq",
 ]
 
@@ -1832,7 +1831,6 @@ dependencies = [
  "image",
  "lightair-audio",
  "lightair-feed",
- "lightair-fonts",
  "lightair-live",
  "lightair-model",
  "lightair-overlay",
@@ -1942,7 +1940,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
  "uuid",
 ]
 

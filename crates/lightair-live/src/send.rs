@@ -59,28 +59,6 @@ pub fn send(platform: &str, channel: &str, text: &str, reply_to: Option<&str>) -
     }
 }
 
-/// Signs in to Twitch's chat server as the signed-in person and joins `channel`, sending
-/// nothing: what Twitch answered (a check).
-pub fn check_twitch(channel: &str) -> Result<String, String> {
-    let token = pages::cookie("https://www.twitch.tv", "auth-token").ok_or("no Twitch sign-in")?;
-    let nick = pages::cookie("https://www.twitch.tv", "login").unwrap_or_else(|| "lightair".into());
-    let mut socket = net::connect("wss://irc-ws.chat.twitch.tv:443", Duration::from_millis(500))?;
-    for line in
-        [format!("PASS oauth:{token}"), format!("NICK {nick}"), format!("JOIN #{}", crate::twitch::login(channel))]
-    {
-        socket.send(Message::text(line)).map_err(|e| e.to_string())?;
-    }
-    let mut heard = Vec::new();
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(6) {
-        if let Some(Message::Text(t)) = net::read(&mut socket)? {
-            heard.extend(t.lines().map(|l| l.chars().take(120).collect::<String>()));
-        }
-    }
-    let _ = socket.close(None);
-    Ok(format!("as {nick}: {}", heard.join(" | ")))
-}
-
 fn twitch(channel: &str, text: &str, reply_to: Option<&str>) -> Result<(), String> {
     let token = pages::cookie("https://www.twitch.tv", "auth-token")
         .ok_or("sign in to Twitch first (Outputs › the destination › Sign in)")?;

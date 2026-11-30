@@ -103,20 +103,6 @@ pub fn append_sample(out: &mut Vec<u8>, data: &[u8], layout: NalLayout, hevc: bo
     out.len() - before
 }
 
-/// A picture as Annex B, optionally with the parameter sets in front (a keyframe for a stream).
-pub fn to_annex_b(data: &[u8], layout: NalLayout, parameter_sets: Option<&[Vec<u8>]>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 64);
-    for p in parameter_sets.unwrap_or(&[]) {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(p);
-    }
-    for unit in split(data, layout) {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(unit);
-    }
-    out
-}
-
 /// A NAL unit's payload without its emulation prevention bytes (`00 00 03` → `00 00`).
 pub fn unescape(unit: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(unit.len());

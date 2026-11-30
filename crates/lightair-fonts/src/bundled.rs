@@ -126,8 +126,3 @@ pub fn files_to_bundle(family: &crate::Family) -> Vec<&crate::FontFile> {
     }
     out
 }
-
-/// Whether a family is bundled.
-pub fn is_bundled(family: &str) -> bool {
-    FAMILIES.iter().any(|f| f.eq_ignore_ascii_case(family))
-}

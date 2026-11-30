@@ -10,7 +10,7 @@ use crate::edit::Edit;
 use crate::media::{self, Codec, Decoder, Encoder, MediaError, Probe};
 use crate::pointer::Track;
 use crate::timeline;
-use crate::zoom::{Camera, View};
+use crate::zoom::Camera;
 
 /// What's rendered: the screen's video, the audio to mix, and the input log (takes).
 #[derive(Debug, Clone)]
@@ -56,11 +56,6 @@ impl Source {
             .unwrap_or_default();
         let log = folder.join("input.bin");
         Some(Source { video: folder.join(video["file"].as_str()?), audio, log: log.exists().then_some(log) })
-    }
-
-    /// An ordinary recording: its own audio, no pointer (it's in the picture already).
-    pub fn of_file(path: &Path) -> Source {
-        Source { video: path.to_path_buf(), audio: vec![path.to_path_buf()], log: None }
     }
 }
 
@@ -112,21 +107,6 @@ impl Renderer {
         Camera::build(&edit.zooms, probe.duration_ms, |t| pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y)))
     }
 
-    /// Takes a changed edit (zooms, cuts, look).
-    pub fn set_edit(&mut self, edit: &Edit) -> Result<(), MediaError> {
-        if edit.size != self.edit.size || edit.look != self.edit.look {
-            self.compositor = Compositor::new(edit.size, edit.look).map_err(MediaError::Failed)?;
-        }
-        if edit.pointer.smoothing != self.edit.pointer.smoothing
-            && let Some(l) = self.source.log.as_ref().and_then(|p| Log::read(p).ok())
-        {
-            self.pointer = Some(Track::build(&l, self.probe.duration_ms, edit.pointer.smoothing));
-        }
-        self.camera = Self::camera_of(edit, &self.probe, self.pointer.as_ref());
-        self.edit = edit.clone();
-        Ok(())
-    }
-
     /// Takes changed zooms (only the camera is made again).
     pub fn set_zooms(&mut self, zooms: &[crate::edit::Zoom]) {
         self.edit.zooms = zooms.to_vec();
@@ -135,10 +115,6 @@ impl Renderer {
 
     pub fn duration_ms(&self) -> u64 {
         timeline::duration_ms(&self.edit)
-    }
-
-    pub fn view_at(&self, source_ms: u64) -> View {
-        self.camera.at(source_ms)
     }
 
     /// Where a point of the result (pixels) is on the screen (fractions) at result time `t_ms`,

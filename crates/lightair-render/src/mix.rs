@@ -4,7 +4,7 @@
 //! its pitch kept, shaped by its volume keys and fades, through its track's fader and pan,
 //! placed where it starts; music pressed down under the voices by a sidechain compressor with
 //! the sequence's ducking, as the graph does; the master fader; and, for an export, brought to a
-//! loudness with a limiter holding its peaks ([`Mix::set_normalize`]). Sources are read through the media backend
+//! loudness with a limiter holding its peaks ([`Mix::normalize_to`]). Sources are read through the media backend
 //! ([`crate::media::backend`]), so a phone mixes with its own decoders, a few seconds at a time
 //! as they're played: an hour's recording isn't decoded whole to play a minute of it.
 //!
@@ -197,11 +197,6 @@ impl Mix {
             master: 10f32.powf(seq.master_db.clamp(-96.0, 24.0) / 20.0),
             normalize: None,
         }))
-    }
-
-    /// Brings what it renders to a loudness (see [`Loudness::normalize_to`]); `None`: as mixed.
-    pub fn set_normalize(&mut self, n: Option<Normalize>) {
-        self.normalize = n;
     }
 
     /// Measures `from_ms..to_ms` as it's mixed (before any normalising) and brings what it

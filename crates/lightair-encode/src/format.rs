@@ -137,17 +137,6 @@ impl VideoFormat {
     pub fn frame_ns(&self) -> i64 {
         (self.fps_den as i64 * 1_000_000_000) / self.fps_num.max(1) as i64
     }
-
-    /// The parameter sets as Annex B (start codes before each), as a stream's first keyframe
-    /// carries them.
-    pub fn parameter_sets_annex_b(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for p in &self.parameter_sets {
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(p);
-        }
-        out
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

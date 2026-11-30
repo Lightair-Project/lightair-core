@@ -11,7 +11,6 @@ lightair-model.workspace = true
 lightair-store.workspace = true
 lightair-render.workspace = true
 lightair-audio.workspace = true
-lightair-fonts.workspace = true
 lightair-feed.workspace = true
 lightair-overlay.workspace = true
 lightair-remote.workspace = true

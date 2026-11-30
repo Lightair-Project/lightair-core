@@ -64,14 +64,6 @@ pub struct Window {
     pub layer: i64,
 }
 
-impl Window {
-    /// An ordinary window someone would pick: in the normal layer, with a title or an app, not
-    /// tiny (status items and invisible helpers are).
-    pub fn is_ordinary(&self) -> bool {
-        self.layer == 0 && (self.app.is_some() || !self.title.is_empty()) && self.size.0 >= 40 && self.size.1 >= 40
-    }
-}
-
 /// Everything there is to capture now.
 #[derive(Debug, Clone, Default)]
 pub struct Shareable {

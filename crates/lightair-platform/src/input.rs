@@ -29,22 +29,6 @@ pub enum Shape {
     Move = 8,
 }
 
-impl Shape {
-    pub fn from_u8(v: u8) -> Shape {
-        match v {
-            1 => Shape::IBeam,
-            2 => Shape::Hand,
-            3 => Shape::Crosshair,
-            4 => Shape::ResizeHorizontal,
-            5 => Shape::ResizeVertical,
-            6 => Shape::Wait,
-            7 => Shape::NotAllowed,
-            8 => Shape::Move,
-            _ => Shape::Arrow,
-        }
-    }
-}
-
 /// Modifier bits for keys.
 pub mod modifiers {
     pub const SHIFT: u16 = 1;

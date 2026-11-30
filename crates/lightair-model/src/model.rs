@@ -527,16 +527,6 @@ impl Layout {
             scale_y: 1.0,
         }
     }
-
-    /// Whether the object has a shape, a flip or a 3D tilt to draw.
-    pub fn needs_filters(&self) -> bool {
-        self.shape.is_some() || self.has_transform()
-    }
-
-    /// Flip or 3D tilt.
-    pub fn has_transform(&self) -> bool {
-        self.flip_h || self.flip_v || self.tilt_x.abs() > 0.01 || self.tilt_y.abs() > 0.01
-    }
 }
 
 impl Layout {

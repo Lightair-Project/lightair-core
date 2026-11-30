@@ -1048,11 +1048,6 @@ impl Clip {
         self.volume_at(t) * self.fade_at(t)
     }
 
-    /// Whether the volume ever changes along the clip (keys, fades).
-    pub fn sound_shaped(&self) -> bool {
-        !self.volume_keys.is_empty() || self.fade_in_ms > 0 || self.fade_out_ms > 0
-    }
-
     /// Its transform at timeline time `t` (its keyframes eased between, or its one transform).
     pub fn transform_at(&self, t: u64) -> Transform {
         let mut tr = self.transform_of_keyframes(t);
@@ -1077,22 +1072,6 @@ impl Clip {
                 let (a, b) = (&k[i - 1], &k[i]);
                 let span = (b.at_ms - a.at_ms).max(1) as f32;
                 mix_transform(&a.transform, &b.transform, ease((at - a.at_ms) as f32 / span))
-            }
-        }
-    }
-
-    /// Sets its transform at `t`: a keyframe there when it has keyframes, else the transform.
-    pub fn set_transform_at(&mut self, t: u64, tr: Transform) {
-        if self.keyframes.is_empty() {
-            self.transform = tr;
-            return;
-        }
-        let at = t.saturating_sub(self.start_ms).min(self.len_ms());
-        match self.keyframes.iter_mut().find(|k| k.at_ms.abs_diff(at) < 40) {
-            Some(k) => k.transform = tr,
-            None => {
-                self.keyframes.push(Keyframe { at_ms: at, transform: tr });
-                self.keyframes.sort_by_key(|k| k.at_ms);
             }
         }
     }
