@@ -387,14 +387,16 @@ impl Session {
         Ok(match kind {
             "GetVersion" => {
                 let v = self.call("app.version", json!({}))?;
+                let version = v["version"].as_str().unwrap_or("0.0.0");
+                // the protocol's field for the app's version: Lightair's own, never another app's
                 json!({
-                    "obsVersion": "31.0.0",
+                    "obsVersion": version,
                     "obsWebSocketVersion": VERSION,
                     "rpcVersion": RPC,
                     "availableRequests": REQUESTS,
                     "supportedImageFormats": ["png"],
                     "platform": std::env::consts::OS,
-                    "platformDescription": format!("Lightair {}", v["version"].as_str().unwrap_or("")),
+                    "platformDescription": format!("Lightair {version}"),
                 })
             }
             "GetStats" => {
