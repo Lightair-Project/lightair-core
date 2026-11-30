@@ -19,6 +19,14 @@ copyright. The licence audit (`docs/licence-audit.md`) records that the reposito
 from a few files under permissive licences that keep their own notices (jQuery, MIT; the Inter
 font used by tests, SIL OFL 1.1).
 
+## Trademarks
+
+"Lightair" and the Lightair logo and app icon are trademarks of Bregas S. Wicaksono (MoonGoblin).
+Neither licence above grants any right to use them (the GPL's section 7(e) allows declining
+trademark rights, and this is that). You may use, change and share Lightair Core under the GPL,
+but a product built on it that isn't the owner's must not carry the Lightair name or logo as its
+own; saying factually that it's built on Lightair Core is fine.
+
 ## How Lightair uses it
 
 | Product | Licence it uses Lightair Core under |
