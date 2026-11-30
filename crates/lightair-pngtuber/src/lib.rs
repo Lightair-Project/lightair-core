@@ -7,7 +7,7 @@
 //! - [`runtime`]: the avatar moving, frame by frame, from the mic's level.
 //!
 //! Written for Lightair from nothing: no other app's code or files. Drawing is the app's (the
-//! desktop's libobs source, the phones' own renderers).
+//! desktop's avatar renderer, the phones' own renderers).
 
 pub mod file;
 pub mod model;

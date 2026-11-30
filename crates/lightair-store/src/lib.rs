@@ -203,7 +203,7 @@ pub fn load_snapshot(dir: &Path) -> Result<Workspace, StoreError> {
         stinger: manifest.stinger,
         show: manifest.show,
     };
-    // canvas 1 stored libobs's macOS ids
+    // canvas 1 stored OBS's macOS capture ids
     lightair_model::kinds::migrate(&mut workspace);
     Ok(workspace)
 }
@@ -388,7 +388,7 @@ impl Package {
         if journal_path.exists() {
             recovered += replay(&journal_path, &mut workspace)?;
         }
-        // a journal from before portable kinds adds libobs ids
+        // a journal from before portable kinds adds OBS's capture ids
         let migrated = lightair_model::kinds::migrate(&mut workspace);
         let journal = OpenOptions::new().create(true).append(true).open(&journal_path).map_err(io(&journal_path))?;
         let mut package = Package {

@@ -84,8 +84,8 @@ fn vs(@builtin(vertex_index) i: u32) -> V {
     out.pos = vec4(p.x / u.out_size.x * 2.0 - 1.0, 1.0 - p.y / u.out_size.y * 2.0, 0.0, 1.0);
     out.local = local;
     out.px = p;
-    // a picture or made layer tilted in 3D, with perspective (as Lightair's libobs transform filter):
-    // around the horizontal axis, then the vertical, the eye two picture-sizes away
+    // a picture or made layer tilted in 3D, with perspective: around the horizontal axis, then
+    // the vertical, the eye two picture-sizes away
     let tilt = u.dir_shadow.xy;
     if (u.mode.x > 1.5 && u.mode.x < 4.5 && abs(tilt.x) + abs(tilt.y) > 0.0001) {
         let q = (local - vec2(0.5, 0.5)) * u.rect.zw;
@@ -103,8 +103,8 @@ fn vs(@builtin(vertex_index) i: u32) -> V {
     return out;
 }
 
-// sRGB-encoded colour to linear light (a compositor that blends as libobs does: in linear
-// light, into an sRGB target that encodes again)
+// sRGB-encoded colour to linear light (a compositor that blends in linear light, into an sRGB
+// target that encodes again)
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow((max(c, vec3(0.0)) + vec3(0.055)) / 1.055, vec3(2.4));
@@ -336,8 +336,8 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             rgb = to_linear(rgb);
         }
         var alpha = c.a;
-        // a cut-out (as Lightair's libobs shape mask): a rounded box around the crop window,
-        // in the picture's pixels, its soft edge and its border the outermost pixels
+        // a cut-out: a rounded box around the crop window, in the picture's pixels, its soft
+        // edge and its border the outermost pixels
         if (u.c2.x > 0.5) {
             let d = rounded_box(uv0 * dims - u.pivot.zw, u.dir_shadow.zw, u.c2.y);
             let edge = max(u.c2.z, 0.75);
@@ -496,8 +496,7 @@ pub struct Layer<'a> {
     pub curves: Option<&'a crate::grade::CurveTable>,
 }
 
-/// A cut-out of a layer's picture, as Lightair's libobs shape mask makes it: a rounded box in
-/// the picture's own pixels.
+/// A cut-out of a layer's picture: a rounded box in the picture's own pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cut {
     /// The box's centre and half size, in the picture's pixels (its crop window).
@@ -801,9 +800,10 @@ impl Compositor {
         Self::new_in(size, look, bgra, false)
     }
 
-    /// A compositor that blends picture layers in linear light, as libobs does (a scene's
-    /// see-through objects and soft edges come out as on the desktop). Its frames are still
-    /// sRGB-encoded bytes. Reads frames back or presents into a layer; no IOSurface or visual.
+    /// A compositor that blends picture layers in linear light (the scene renderer's, so a
+    /// scene's see-through objects and soft edges come out the same in every app). Its frames
+    /// are still sRGB-encoded bytes. Reads frames back or presents into a layer; no IOSurface or
+    /// visual.
     pub fn new_linear(size: (u32, u32), bgra: bool) -> Result<Compositor, String> {
         Self::new_in(size, Look::default(), bgra, true)
     }

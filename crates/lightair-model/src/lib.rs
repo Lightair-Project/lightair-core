@@ -1,4 +1,4 @@
-//! Lightair's document model. Pure: no I/O, no libobs.
+//! Lightair's document model. Pure: no I/O.
 
 pub mod catalog;
 pub mod clipboard;

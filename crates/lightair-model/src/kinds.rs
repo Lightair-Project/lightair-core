@@ -1,8 +1,7 @@
 //! Lightair's own kinds for what's captured from the machine (docs/plans/windows.md, "Portable
-//! workspace kinds"). A workspace stores these, not libobs's ids, so it opens on macOS and Windows
-//! alike; the engine maps each to the platform's libobs source when it plays
-//! (`lightair_engine::kinds`). Kinds libobs has on both platforms (colour, image, media, text,
-//! browser) keep libobs's ids.
+//! workspace kinds"). A workspace stores these, not a platform's capture ids, so it opens on
+//! macOS and Windows alike; the app plays each with its platform's own capture. Kinds that are
+//! the same on both platforms (colour, image, media, text, browser) keep OBS's source ids.
 //!
 //! Settings use the names below. Which display, window, app or device is machine-specific: on
 //! another machine (or platform) it may not exist, and the Inspector asks for another.
@@ -22,13 +21,14 @@ pub const CAMERA: &str = "lightair_camera";
 pub const MIC: &str = "lightair_mic";
 /// Everything the computer plays. Settings: `device` (output device; "default").
 pub const DESKTOP_AUDIO: &str = "lightair_desktop_audio";
-/// One app's sound. Settings: `app` (macOS: bundle id; Windows: libobs's window string).
+/// One app's sound. Settings: `app` (macOS: bundle id; Windows: OBS's window string).
 pub const APP_AUDIO: &str = "lightair_app_audio";
 /// A microphone or audio interface the audio engine captures itself (low latency; what the
 /// mixer's "Audio input" adds). Settings: `device` (its name; "" for the system's default).
 pub const AUDIO_DEVICE: &str = "lightair_audio_device";
 
-/// libobs's own sound-only source types (sources made outside Lightair's kinds).
+/// OBS's sound-only source ids (sources made outside Lightair's kinds: older workspaces, OBS
+/// imports).
 const LIBOBS_AUDIO: [&str; 7] = [
     "coreaudio_input_capture",
     "coreaudio_output_capture",
@@ -72,8 +72,8 @@ pub fn device_key(kind: &str, settings: &Value) -> Option<&'static str> {
     }
 }
 
-/// The portable kind and settings for a libobs source of either platform (workspaces from before
-/// portable kinds, and OBS imports), or `None` for kinds that are already portable.
+/// The portable kind and settings for an OBS capture source of either platform (workspaces from
+/// before portable kinds, and OBS imports), or `None` for kinds that are already portable.
 pub fn from_libobs(kind: &str, settings: &Value) -> Option<(&'static str, Value)> {
     /// Moves `from` to `to` (when present).
     fn take(rest: &mut Map<String, Value>, from: &str, to: &str) {
@@ -141,7 +141,7 @@ pub fn from_libobs(kind: &str, settings: &Value) -> Option<(&'static str, Value)
     Some((out, Value::Object(rest)))
 }
 
-/// Converts a workspace's libobs capture sources to portable kinds. Returns whether any changed.
+/// Converts a workspace's OBS capture sources to portable kinds. Returns whether any changed.
 pub fn migrate(workspace: &mut Workspace) -> bool {
     let mut changed = false;
     for source in workspace.sources.values_mut() {

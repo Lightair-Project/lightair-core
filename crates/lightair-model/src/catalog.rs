@@ -1,5 +1,5 @@
 //! The effect catalog (docs/plans/effects-revamp.md): every effect a source can have, with its
-//! category, description and controls, and how the stack becomes libobs filters.
+//! category, description and controls, and how the stack becomes the filters the engine runs.
 //!
 //! Three families share one model:
 //! - **Face and background effects** (`studio.*`) are separate effects in the stack, but the
@@ -7,7 +7,8 @@
 //!   ([`lower`]), so they share one face tracker and one segmenter.
 //! - **Shader effects** (`fx.*`) run on the `lightair_fx` filter, one shader each; their settings
 //!   are the shader's uniforms.
-//! - **libobs filters** keep their own ids and settings.
+//! - **Filters in OBS's format** (colour correction, keys, masks, LUTs…) keep OBS's filter ids
+//!   and settings.
 
 use serde_json::{Map, Value, json};
 
@@ -17,7 +18,7 @@ use crate::model::{Effect, Id};
 pub const STUDIO_FILTER: &str = "lightair_camera_studio";
 /// The data-driven shader filter `fx.*` effects run on.
 pub const FX_FILTER: &str = "lightair_fx";
-/// libobs's image mask (obs-filters).
+/// The image mask, under OBS's filter id.
 pub const IMAGE_MASK_KIND: &str = "mask_filter_v2";
 /// Lightair's mask made from another source's picture (`source`: that source's id).
 pub const OBJECT_MASK_KIND: &str = "lightair_source_mask";
@@ -424,7 +425,7 @@ const fn sb(key: &'static str, label: &'static str) -> Control {
 }
 
 const fn f(key: &'static str, label: &'static str, min: f64, max: f64, default: f64, unit: Unit) -> Control {
-    // Shader and libobs values: floats
+    // Shader and filter values: floats
     Control::Slider(Slider { key, label, min, max, step: (max - min) / 100.0, default, unit, int: false, log: false })
 }
 
@@ -1264,7 +1265,7 @@ pub const CATALOG: &[EffectDef] = &[
         kind: SHADER_KIND,
         name: "Custom shader",
         category: Category::Stylize,
-        description: "Your own WGSL shader (OBS Shaderfilter files still work for now)",
+        description: "Your own WGSL shader",
         icon: "code",
         needs: Nothing,
         controls: &[
@@ -1732,12 +1733,12 @@ pub fn search(query: &str) -> impl Iterator<Item = &'static EffectDef> + '_ {
 /// so face effects coming and going update it instead of rebuilding it (and its tracker).
 pub const STUDIO_ID: Id = Id(uuid::Uuid::from_u128(0x6c69_6768_7461_6972_2d73_7475_6469_6f00));
 
-/// The libobs filters for a source's effect stack:
+/// The filters that run a source's effect stack:
 /// - `studio.*` effects merge into one Lightair Effect Stack filter at the first one's place (each
 ///   effect turned off, or not in the stack, leaves its part of the picture alone);
 /// - `fx.<name>` become `lightair_fx` with `fx` set;
-/// - everything else (libobs filters, and a whole Lightair Effect Stack from older workspaces) passes
-///   through.
+/// - everything else (filters in OBS's format, and a whole Lightair Effect Stack from older
+///   workspaces) passes through.
 pub fn lower(effects: &[Effect]) -> Vec<Effect> {
     let mut out = Vec::with_capacity(effects.len());
     let mut studio_at = None;
@@ -1898,7 +1899,7 @@ pub fn split_camera_studio(e: &Effect) -> Option<Vec<Effect>> {
     Some(out)
 }
 
-/// An older track effect (a libobs audio filter) as the audio engine's equivalent, keeping its
+/// An older track effect (an OBS audio filter id) as the audio engine's equivalent, keeping its
 /// id, name and switch; `None` when it already is one, or has no equivalent.
 pub fn migrate_audio_effect(e: &Effect) -> Option<Effect> {
     let s = &e.settings;
@@ -1938,8 +1939,8 @@ pub fn migrate_audio_effect(e: &Effect) -> Option<Effect> {
     Some(Effect { kind: kind.into(), settings, ..e.clone() })
 }
 
-/// Commands that turn tracks' libobs audio filters into the audio engine's effects. Run once the
-/// engine plays the mixer (until then the libobs filters are what process the sound).
+/// Commands that turn tracks' older audio filters (OBS filter ids) into the audio engine's
+/// effects, for a workspace as it opens.
 pub fn migrate_audio(workspace: &crate::model::Workspace) -> Vec<crate::command::Command> {
     use crate::command::Command;
     let mut out = Vec::new();

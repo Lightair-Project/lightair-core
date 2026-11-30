@@ -1,4 +1,4 @@
-//! Lightair's own captures of what's on the machine, without libobs: displays, windows and apps
+//! Lightair's own captures of what's on the machine: displays, windows and apps
 //! (ScreenCaptureKit), cameras and capture cards (AVFoundation), and the sound the computer or
 //! one app plays (Core Audio process taps).
 //!

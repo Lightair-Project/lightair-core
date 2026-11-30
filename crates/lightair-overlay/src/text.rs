@@ -1,16 +1,17 @@
-//! Text and timer layers as the desktop stores them (libobs `text_ft2`, Lightair's timer), as
-//! text styles to draw: shared by the engine and the broadcast extension.
+//! Text and timer layers as the desktop stores them (OBS's text source format, `text_ft2`, and
+//! Lightair's timer), as text styles to draw: shared by the engine and the broadcast extension.
 
 use lightair_render::sequence::TextStyle;
 use serde_json::Value;
 
-/// libobs's 0xAABBGGRR as 0xRRGGBB.
+/// OBS's colour order (0xAABBGGRR) as 0xRRGGBB.
 fn rgb_of(abgr: u64) -> u32 {
     let v = abgr as u32;
     ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF)
 }
 
-/// A text source's settings (libobs `text_ft2`, as the desktop writes them) as a text style.
+/// A text source's settings (OBS's text source format, `text_ft2`, as the desktop writes them)
+/// as a text style.
 pub fn text_style(s: &Value, text: String) -> TextStyle {
     let font = &s["font"];
     let family = font["face"]

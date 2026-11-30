@@ -1714,7 +1714,7 @@ fn facing_name(f: Facing) -> &'static str {
 
 // ── A layer's settings read back, for the Inspector ──────────────────────────────────────────
 
-/// libobs's 0xAABBGGRR as 0xAARRGGBB.
+/// OBS's colour order (0xAABBGGRR) as 0xAARRGGBB.
 fn argb_of(abgr: u32) -> u32 {
     (abgr & 0xFF00_FF00) | ((abgr & 0xFF) << 16) | ((abgr >> 16) & 0xFF)
 }

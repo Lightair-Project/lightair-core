@@ -1,6 +1,6 @@
 //! Snapshot diffing: the minimal set of patches that turns one workspace into another.
 //!
-//! The engine's reconciler applies patches to libobs. Because patches are computed from
+//! The engine's reconciler applies patches to the running show. Because patches are computed from
 //! snapshots rather than recorded per command, applying `diff(empty, p)` to an empty engine
 //! produces the same state as any sequence of commands that ends at `p` (the reconciler is
 //! idempotent by construction).

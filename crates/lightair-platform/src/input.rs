@@ -111,7 +111,7 @@ pub fn display_frame(display: &str) -> Option<(f32, f32, f32, f32)> {
 }
 
 /// A window's frame in global points now, by the id its window capture uses (macOS: the
-/// window's number; Windows: libobs's `title:class:exe`); `None` when it's gone.
+/// window's number; Windows: OBS's `title:class:exe` window string); `None` when it's gone.
 pub fn window_frame(window: &str) -> Option<(f32, f32, f32, f32)> {
     imp::window_frame(window)
 }
@@ -569,7 +569,7 @@ mod imp {
     pub fn window_frame(window: &str) -> Option<(f32, f32, f32, f32)> {
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
-        // libobs's `title:class:exe`, `#3A` for ":" and `#22` for "#" inside each part
+        // OBS's `title:class:exe` window string, `#3A` for ":" and `#22` for "#" inside each part
         let mut parts = window.splitn(3, ':').map(|p| p.replace("#3A", ":").replace("#22", "#"));
         let (title, class) = (parts.next()?, parts.next()?);
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();

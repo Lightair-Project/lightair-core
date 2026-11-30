@@ -4,16 +4,16 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct App {
     pub name: String,
-    /// macOS: the bundle id (ScreenCaptureKit's `application`). Windows: libobs's window string
+    /// macOS: the bundle id (ScreenCaptureKit's `application`). Windows: OBS's window string
     /// (`title:class:executable`, with `#` and `:` escaped), as per-app audio capture expects.
     pub id: String,
 }
 
 /// Whether a window in a capture's window list is one to leave out: Lightair's own (a mirror),
 /// or the system's (the Dock, the menu bar, Control Centre, the desktop…). `window` is the value
-/// the platform's window capture lists: macOS, the window's number; Windows, libobs's
-/// `title:class:exe` string. Decided by the window's owner (its process, its kind of app, its
-/// program file), never by the names people see, which change with the language.
+/// the platform's window capture lists: macOS, the window's number; Windows, OBS's
+/// `title:class:exe` window string. Decided by the window's owner (its process, its kind of app,
+/// its program file), never by the names people see, which change with the language.
 pub fn hide_window(window: &str) -> bool {
     imp::hide_window(window)
 }
@@ -130,7 +130,7 @@ mod imp {
         GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
     };
 
-    /// libobs's escaping for its `title:class:exe` window strings.
+    /// The escaping in OBS's `title:class:exe` window strings.
     fn encode(s: &str) -> String {
         s.replace('#', "#22").replace(':', "#3A")
     }
@@ -199,7 +199,7 @@ mod imp {
     }
 
     pub fn hide_window(window: &str) -> bool {
-        // libobs's `title:class:exe`, `#3A` for ":" and `#22` for "#" inside each part
+        // OBS's `title:class:exe` window string, `#3A` for ":" and `#22` for "#" inside each part
         let exe = window.rsplit(':').next().unwrap_or("").replace("#3A", ":").replace("#22", "#").to_lowercase();
         let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
         SHELL.contains(&exe.as_str()) || own.as_deref() == Some(exe.as_str())

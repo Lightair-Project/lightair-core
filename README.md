@@ -17,7 +17,7 @@ Editor all use them, so a fix here reaches all three.
 | `lightair-remote` | The remote-control API: JSON-RPC, obs-websocket, MCP |
 | `lightair-platform` | Paths, credentials and OS integration, per platform |
 
-None of them depend on libobs, GPUI or Chromium; those stay in the desktop app.
+None of them depend on GPUI or Chromium; those stay in the desktop app.
 
 ## Using it
 

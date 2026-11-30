@@ -14,7 +14,8 @@
 //! - How the tracks travel: Veovera's Enhanced RTMP v2, "Multitrack Streaming via Enhanced RTMP".
 //!
 //! This module only asks for and reads the plan, and works out the ingest address and key. The
-//! app runs the encoders and the connection (on the desktop, libobs's RTMP output).
+//! app runs the encoders and the connection (on the desktop, its engine's own encoders and RTMP
+//! output).
 
 use std::time::Duration;
 
@@ -160,7 +161,8 @@ pub enum Verdict {
 /// One video encode of the plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoTrack {
-    /// The encoder, as libobs names it (`com.apple.videotoolbox.videoencoder.ave.avc`, `obs_x264`…).
+    /// The encoder, by the id the service gives it (OBS's encoder ids:
+    /// `com.apple.videotoolbox.videoencoder.ave.avc`, `obs_x264`…).
     pub encoder: String,
     pub width: u32,
     pub height: u32,

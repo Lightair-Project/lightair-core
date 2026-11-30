@@ -1,7 +1,8 @@
 //! The Editor's model and Lightair's offline renderer (docs/plans/screen-studio.md, 4.2 and 4.3).
 //!
-//! libobs composites live; it can't seek or render faster than real time, deterministically.
-//! This crate turns a take or a recording, plus an edit, into frames and a finished file:
+//! Live compositing draws the show as it happens, so it can't seek or render faster than real
+//! time, deterministically. This crate turns a take or a recording, plus an edit, into frames
+//! and a finished file:
 //!
 //! - [`edit`]: the edit document (`edit.json` beside the take): cuts, speed, zooms, the look.
 //! - [`timeline`]: output time ↔ source time through cuts and speed.

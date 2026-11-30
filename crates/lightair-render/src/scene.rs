@@ -1,12 +1,11 @@
-//! A whole `lightair-model` scene drawn per frame: Lightair Live's Studio draws its scenes with
-//! it, and the desktop checks it against libobs (golden frames). The objects as the desktop
-//! draws them (lightair-live's docs/03 §1):
+//! A whole `lightair-model` scene drawn per frame: Lightair Live's Studio and the desktop's
+//! compositor draw their scenes with it. The objects as the desktop draws them (lightair-live's
+//! docs/03 §1):
 //!
 //! - the hierarchy flattened ([`Scene::flatten`]): each picture at its world layout, a parent's
 //!   visibility and opacity passed down;
 //! - the box, fitted (fit, fill, stretch, original), cropped, turned, flipped, tilted in 3D with
-//!   perspective, and cut out (rounded box, circle, pill, soft edge, border), as Lightair's
-//!   libobs filters do;
+//!   perspective, and cut out (rounded box, circle, pill, soft edge, border);
 //! - the source's effects: the catalog's shader effects (`fx.*`), and the colour filter
 //!   (`color_filter_v2`: brightness, contrast, saturation, opacity). The others (keys, LUTs,
 //!   sharpening, the Studio effects that need a model) aren't drawn: [`unsupported`] lists them
@@ -82,13 +81,14 @@ pub fn unsupported(workspace: &Workspace, scene: Id) -> Vec<Unsupported> {
 }
 
 /// Whether the renderer draws an effect: the shader effects, the colour filter, a LUT from a
-/// `.cube` file (libobs's `clut_filter`; its `.png` strips aren't read), and a custom shader
-/// from a `.wgsl` file.
+/// `.cube` file (`clut_filter`, OBS's LUT filter id; its `.png` strips aren't read), and a custom
+/// shader from a `.wgsl` file.
 fn drawn(e: &lightair_model::Effect) -> bool {
     e.kind.starts_with("fx.") || e.kind == "color_filter_v2" || cube_of(e).is_some() || wgsl_of(e).is_some()
 }
 
-/// A custom shader's `.wgsl` file (`.shader` and `.effect` files are libobs's).
+/// A custom shader's `.wgsl` file (`.shader` and `.effect` files, in OBS's shader format, aren't
+/// drawn here).
 pub fn wgsl_of(e: &lightair_model::Effect) -> Option<&str> {
     let path = e.settings.get("path")?.as_str()?;
     (e.kind == lightair_model::catalog::SHADER_KIND && path.to_ascii_lowercase().ends_with(".wgsl")).then_some(path)
@@ -370,7 +370,7 @@ fn placed(object: Object, l: Layout, source: &Source, shot: Shot, k: f32, folder
             (vw * s, vh * s)
         }
         Fit::Fill => {
-            // covers the box, the overflow cut off (after a tilt: as libobs crops to the bounds)
+            // covers the box, the overflow cut off (after a tilt too: cropped to the bounds)
             let s = (bw / vw).max(bh / vh);
             (vw * s, vh * s)
         }
@@ -430,7 +430,7 @@ fn effects_of(source: &Source, folder: Option<&std::path::Path>) -> (Filter, f32
     for e in source.effects.iter().filter(|e| e.enabled) {
         let num = |k: &str, d: f64| e.settings.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
         if e.kind == "color_filter_v2" {
-            // libobs's colour correction: brightness added, contrast and saturation around 1
+            // colour correction: brightness added, contrast and saturation around 1
             filter.brightness = (filter.brightness + num("brightness", 0.0)).clamp(-1.0, 1.0);
             filter.contrast *= (num("contrast", 0.0) + 1.0).max(0.0);
             filter.saturation *= (num("saturation", 0.0) + 1.0).max(0.0);
@@ -443,7 +443,7 @@ fn effects_of(source: &Source, folder: Option<&std::path::Path>) -> (Filter, f32
             }
             effects.push(ClipEffect::new(e.kind.clone(), settings));
         } else if let Some(cube) = cube_of(e) {
-            // libobs's LUT filter: lightair-render's own (a relative path: in the workspace's
+            // the LUT filter: lightair-render's own (a relative path: in the workspace's
             // folder, as a portable copy names its assets)
             let path = std::path::Path::new(cube);
             let file = match folder {

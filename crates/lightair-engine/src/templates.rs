@@ -91,8 +91,8 @@ pub fn object_sized(ws: &Workspace, source: &Source, w: f32, h: f32) -> Object {
     Object::new(&source.name, source.id, layouts)
 }
 
-/// A text source's settings, as the desktop's text object stores them (libobs `text_ft2`:
-/// colours are 0xAABBGGRR).
+/// A text source's settings, as the desktop's text object stores them (OBS's text source format,
+/// `text_ft2`: colours in OBS's colour order, 0xAABBGGRR).
 #[allow(clippy::too_many_arguments)]
 pub fn text_settings(
     text: &str,
@@ -123,7 +123,7 @@ pub fn text_settings(
     s
 }
 
-/// A colour source's settings (0xAARRGGBB in, libobs's 0xAABBGGRR stored).
+/// A colour source's settings (0xAARRGGBB in, stored in OBS's colour order, 0xAABBGGRR).
 pub fn colour_settings(argb: u32, width: u32, height: u32) -> Value {
     let a = argb >> 24;
     let rgb = argb & 0xFF_FFFF;

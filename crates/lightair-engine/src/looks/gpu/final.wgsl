@@ -128,7 +128,7 @@ fn data(x: i32) -> vec4<f32> {
 
 const U3 = vec3<f32>(0.57735027, 0.57735027, 0.57735027);
 
-// pow for x >= 0 with pow(0, y > 0) = 0 (HLSL's on every libobs back end)
+// pow for x >= 0 with pow(0, y > 0) = 0 (as HLSL gives it on every GPU back end)
 fn powp(x: f32, y: f32) -> f32 {
     return select(pow(x, y), 0.0, x <= 0.0);
 }

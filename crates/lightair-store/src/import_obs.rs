@@ -1,9 +1,11 @@
 //! Import an OBS scene collection (docs/14-data-persistence-settings.md, "Importing from OBS").
 //!
-//! Lightair runs on libobs, so OBS sources become inputs of the same libobs type with the same
-//! settings, and OBS filters become input effects. What needs translating is geometry (OBS
-//! items are an alignment point plus scale or bounds; Lightair objects are boxes), global audio
-//! devices (they become mixer tracks), and plugins Lightair replaces with built-in features.
+//! Lightair keeps OBS's formats for the sources and filters it shares with OBS, so OBS's core
+//! sources become sources of the same kind with the same settings (its capture sources become
+//! Lightair's portable kinds), and OBS's core filters become source effects with their own ids
+//! and settings. What needs translating is geometry (OBS items are an alignment point plus
+//! scale or bounds; Lightair objects are boxes), global audio devices (they become mixer
+//! tracks), and plugins Lightair replaces with built-in features.
 
 use std::collections::{HashMap, HashSet};
 

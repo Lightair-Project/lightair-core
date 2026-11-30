@@ -42,7 +42,7 @@ impl std::fmt::Display for Id {
 pub struct Workspace {
     pub id: Id,
     pub name: String,
-    /// Output canvas shapes. The first is the primary canvas (libobs main canvas).
+    /// Output canvas shapes. The first is the primary canvas.
     #[serde(alias = "formats")]
     pub canvases: Vec<Canvas>,
     #[serde(alias = "inputs")]
@@ -294,9 +294,12 @@ impl Canvas {
 pub struct Source {
     pub id: Id,
     pub name: String,
-    /// libobs source type id (e.g. `screen_capture`, `av_capture_source_v2`, `image_source`).
+    /// The source's kind: a portable kind (`kinds`), one of Lightair's own (`lightair_timer`…)
+    /// or an OBS source id, its settings in OBS's format (`image_source`, `color_source_v3`,
+    /// `text_ft2_source_v2`…).
     pub kind: String,
-    /// Source settings as libobs `obs_data` JSON (opaque for plugin sources).
+    /// Source settings as JSON, in the kind's own shape (OBS's for its kinds; opaque for plug-in
+    /// sources).
     pub settings: serde_json::Value,
     /// Source effects: applied wherever the source appears (docs/08-video-effects.md).
     #[serde(default)]
@@ -525,7 +528,7 @@ impl Layout {
         }
     }
 
-    /// Whether libobs draws this object through a group with Lightair's filters (shape, flip, 3D).
+    /// Whether the object has a shape, a flip or a 3D tilt to draw.
     pub fn needs_filters(&self) -> bool {
         self.shape.is_some() || self.has_transform()
     }
@@ -906,7 +909,8 @@ impl AudioSetup {
     }
 }
 
-/// An audio or video processor in an effect chain. `kind` is the libobs filter id.
+/// An audio or video processor in an effect chain. `kind` is the effect's id: Lightair's own
+/// (`fx.*`, `studio.*`, `audio.*`, `lightair_*`) or an OBS filter id (`color_filter_v2`…).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Effect {
     pub id: Id,

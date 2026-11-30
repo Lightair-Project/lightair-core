@@ -305,7 +305,8 @@ fn test_pattern((w, h): (u32, u32)) -> Shot {
     Shot::rgba(rgba, (w, h))
 }
 
-/// A text source's settings (libobs `text_ft2`, as the desktop writes them) as a text style.
+/// A text source's settings (OBS's text source format, `text_ft2`, as the desktop writes them)
+/// as a text style.
 fn text_style(s: &Value, text: String) -> lightair_render::sequence::TextStyle {
     let rgb_of = |abgr: u64| {
         let v = abgr as u32;
