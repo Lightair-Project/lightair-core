@@ -13,6 +13,9 @@ pub mod files;
 pub mod shared;
 
 #[cfg(target_vendor = "apple")]
+#[doc(hidden)]
+pub mod bench;
+#[cfg(target_vendor = "apple")]
 mod dsp;
 #[cfg(target_vendor = "apple")]
 mod gpu;

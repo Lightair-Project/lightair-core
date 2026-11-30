@@ -22,6 +22,9 @@ const SOURCE: &str = include_str!("kernels.metal");
 const KERNELS: &[&str] = &[
     "gemm_tile_h",
     "gemm_tile_f",
+    "gemm_pipe_h",
+    "gemm_pipe_f",
+    "gemm_pipe_tf",
     "gemm_sk_h1",
     "gemm_sk_h6",
     "gemm_sk_f1",
@@ -84,6 +87,13 @@ impl Gpu {
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| Error::Gpu(format!("couldn't allocate {len} bytes")))?;
         Ok(Buf { raw, len })
+    }
+
+    /// A buffer of `bytes` set to zero (scratch that may be read past what was written).
+    pub(crate) fn zeroed(&self, bytes: usize) -> Result<Buf, Error> {
+        let b = self.buffer(bytes)?;
+        unsafe { std::ptr::write_bytes(b.ptr(), 0, b.len) };
+        Ok(b)
     }
 
     pub(crate) fn upload<T: Copy>(&self, data: &[T]) -> Result<Buf, Error> {

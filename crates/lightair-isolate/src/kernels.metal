@@ -140,6 +140,165 @@ template [[host_name("gemm_tile_f")]] kernel void gemm_tile<float>(
     device const float*, device const float*, device float*, device const float*, device const float*,
     constant GemmP&, uint3, uint, uint, uint);
 
+// For many rows (K a multiple of BK, A's rows 16-byte aligned; N a multiple of 32 WN, or any N with
+// B transposed, TB): simdgroups in a WM x WN grid
+// each own a 32 x 32 block of C, kept as per-lane pairs and multiplied 8 x 8 at a time. A and B
+// are staged through threadgroup memory BK deep, the next tile's loads issued before this tile's
+// multiplies so they land in registers while the simdgroups work.
+template <typename WT, int WM, int WN, int BK, bool TB>
+kernel void gemm_pipe(device const float* A [[buffer(0)]],
+                      device const WT* B [[buffer(1)]],
+                      device float* C [[buffer(2)]],
+                      device const float* bias [[buffer(3)]],
+                      device const float* R [[buffer(4)]],
+                      constant GemmP& p [[buffer(5)]],
+                      uint3 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint BM = 32 * WM, BN = 32 * WN, NT = 32 * WM * WN;
+    constexpr uint AS = BK + 4, BS = BN + 4;
+    constexpr uint NA = BM * BK / 4 / NT, NB = BK * BN / 4 / NT;   // vectors of 4 per thread
+    threadgroup float As[BM * AS];
+    threadgroup float Bs[BK * BS];
+    const uint b = tg.z;
+    A += b * p.sa;
+    B += b * p.sb;
+    C += b * p.sc;
+    R += b * p.sr;
+    bias += b * p.sbias;
+    const uint m0 = tg.y * BM, n0 = tg.x * BN;
+    const uint wm = (sg / WN) * 32, wn = (sg % WN) * 32;
+    const uint qid = lane / 4;
+    const uint sm = (qid & 4) + (lane / 2) % 4;
+    const uint sn = (qid & 2) * 2 + (lane % 2) * 2;
+    // where each thread's vectors come from and go to
+    device const float* asrc[NA];
+    uint adst[NA];
+    _Pragma("unroll") for (uint v = 0; v < NA; ++v) {
+        const uint e = tid + v * NT, r = e / (BK / 4), q = (e % (BK / 4)) * 4;
+        asrc[v] = A + min(m0 + r, p.M - 1) * p.lda + q;
+        adst[v] = r * AS + q;
+    }
+    // B as [K, N]: a row k and 4 consecutive n; as [N, K] (TB): a row n and 4 consecutive k
+    uint brow[NB], bcol[NB];
+    _Pragma("unroll") for (uint v = 0; v < NB; ++v) {
+        const uint e = tid + v * NT;
+        brow[v] = TB ? e / (BK / 4) : e / (BN / 4);
+        bcol[v] = TB ? (e % (BK / 4)) * 4 : (e % (BN / 4)) * 4;
+    }
+    float4 ra[NA], rb[NB];
+    auto fetch = [&](uint k0) {
+        _Pragma("unroll") for (uint v = 0; v < NA; ++v) {
+            ra[v] = *(device const float4*)(asrc[v] + k0);
+        }
+        _Pragma("unroll") for (uint v = 0; v < NB; ++v) {
+            if (TB) {
+                const uint n = n0 + brow[v];
+                device const WT* src = B + min(n, p.N - 1) * p.ldb + k0 + bcol[v];
+                rb[v] = n < p.N ? float4(float(src[0]), float(src[1]), float(src[2]), float(src[3])) : float4(0.0f);
+            } else {
+                device const WT* src = B + (k0 + brow[v]) * p.ldb + n0 + bcol[v];
+                rb[v] = float4(float(src[0]), float(src[1]), float(src[2]), float(src[3]));
+            }
+        }
+    };
+    float2 c[4][4];
+    _Pragma("unroll") for (int i = 0; i < 4; ++i) {
+        _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+            c[i][j] = float2(0.0f);
+        }
+    }
+    fetch(0);
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        _Pragma("unroll") for (uint v = 0; v < NA; ++v) {
+            threadgroup float* d = As + adst[v];
+            d[0] = ra[v].x;
+            d[1] = ra[v].y;
+            d[2] = ra[v].z;
+            d[3] = ra[v].w;
+        }
+        _Pragma("unroll") for (uint v = 0; v < NB; ++v) {
+            if (TB) {
+                threadgroup float* d = Bs + bcol[v] * BS + brow[v];
+                d[0] = rb[v].x;
+                d[BS] = rb[v].y;
+                d[2 * BS] = rb[v].z;
+                d[3 * BS] = rb[v].w;
+            } else {
+                threadgroup float* d = Bs + brow[v] * BS + bcol[v];
+                d[0] = rb[v].x;
+                d[1] = rb[v].y;
+                d[2] = rb[v].z;
+                d[3] = rb[v].w;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + BK < p.K) {
+            fetch(k0 + BK);
+        }
+        _Pragma("unroll") for (uint kk = 0; kk < BK; kk += 8) {
+            float2 af[4], bf[4];
+            _Pragma("unroll") for (int i = 0; i < 4; ++i) {
+                af[i] = *(threadgroup const float2*)(As + (wm + i * 8 + sm) * AS + kk + sn);
+            }
+            _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+                const threadgroup float* q = Bs + (kk + sm) * BS + wn + j * 8 + sn;
+                bf[j] = float2(q[0], q[1]);
+            }
+            _Pragma("unroll") for (int i = 0; i < 4; ++i) {
+                _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+                    simdgroup_float8x8 am, bm, cm;
+                    am.thread_elements()[0] = af[i].x;
+                    am.thread_elements()[1] = af[i].y;
+                    bm.thread_elements()[0] = bf[j].x;
+                    bm.thread_elements()[1] = bf[j].y;
+                    cm.thread_elements()[0] = c[i][j].x;
+                    cm.thread_elements()[1] = c[i][j].y;
+                    simdgroup_multiply_accumulate(cm, am, bm, cm);
+                    c[i][j] = float2(cm.thread_elements()[0], cm.thread_elements()[1]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    _Pragma("unroll") for (int i = 0; i < 4; ++i) {
+        const uint row = m0 + wm + i * 8 + sm;
+        if (row >= p.M) {
+            continue;
+        }
+        _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+            _Pragma("unroll") for (int e = 0; e < 2; ++e) {
+                const uint col = n0 + wn + j * 8 + sn + e;
+                if (col >= p.N) {
+                    continue;
+                }
+                float v = p.alpha * (e == 0 ? c[i][j].x : c[i][j].y);
+                if (p.has_bias) {
+                    v += bias[col];
+                }
+                if (p.act == 1) {
+                    v = gelu(v);
+                } else if (p.act == 2) {
+                    v = softplus(v);
+                }
+                if (p.has_res) {
+                    v += R[row * p.ldr + col];
+                }
+                C[row * p.ldc + col] = v;
+            }
+        }
+    }
+}
+
+#define GEMM_PIPE(WT, NAME, WM, WN, BK, TB)                                                        \
+    template [[host_name(NAME)]] kernel void gemm_pipe<WT, WM, WN, BK, TB>(                        \
+        device const float*, device const WT*, device float*, device const float*,                \
+        device const float*, constant GemmP&, uint3, uint, uint, uint);
+GEMM_PIPE(half, "gemm_pipe_h", 2, 2, 16, false)
+GEMM_PIPE(float, "gemm_pipe_f", 2, 2, 16, false)
+GEMM_PIPE(float, "gemm_pipe_tf", 2, 2, 16, true)
+
 // For few rows (a frame or a few of 46 bands): the same register blocks, the K loop split between
 // the 8 simdgroups of a threadgroup, which all work on one (8 MF) x 16 block and add their partial
 // sums in threadgroup memory. Every weight is read once and the GPU still has enough simdgroups.
@@ -586,15 +745,19 @@ kernel void attn_ring_q8(device const float* Q [[buffer(0)]],         // [bh, T,
     o[lane + 32] = o2 - coef * c2;
 }
 
-// Offline: softmax along rows of length n (in place), one simdgroup per row.
+// Offline: softmax along rows of length n (in place), one simdgroup per row; the padding to the
+// row stride becomes zeros.
 kernel void softmax_rows(device float* S [[buffer(0)]],
-                         constant uint2& p [[buffer(1)]],   // rows, n
+                         constant uint4& p [[buffer(1)]],   // rows, n, row stride; past n is zeroed
                          uint row [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
     if (row >= p.x) {
         return;
     }
-    device float* s = S + row * p.y;
+    device float* s = S + row * p.z;
+    for (uint i = p.y + lane; i < p.z; i += 32) {
+        s[i] = 0.0f;
+    }
     float mx = -INFINITY;
     for (uint i = lane; i < p.y; i += 32) {
         mx = max(mx, s[i]);

@@ -8,7 +8,7 @@ use realfft::num_complex::Complex32;
 use crate::Error;
 use crate::dsp::{Fft, correction};
 use crate::gpu::Gpu;
-use crate::net::{HEADS, Mm, Net, RopeP, mm};
+use crate::net::{HEADS, Mm, Net, RopeP, Scratch, mm};
 use crate::weights::Checkpoint;
 
 /// Heads whose attention scores are held at once (4 bands' worth).
@@ -42,8 +42,10 @@ impl Offline {
         if n == 0 {
             return Ok(Vec::new());
         }
+        let frames = 1 + n.min(chunk) / self.net.cfg.hop_length;
+        let s = self.net.scratch(frames, SCORE_BATCH)?;
         if n <= chunk {
-            let out = self.forward(audio)?;
+            let out = self.forward(audio, &s)?;
             progress(1.0);
             return Ok(out);
         }
@@ -66,7 +68,7 @@ impl Offline {
                     w[chunk - overlap + k] = 1.0 - k as f64 / (overlap - 1).max(1) as f64;
                 }
             }
-            let y = self.forward(&audio[start..end])?;
+            let y = self.forward(&audio[start..end], &s)?;
             for k in 0..chunk {
                 out[start + k] += y[k] as f64 * w[k];
                 weight[start + k] += w[k];
@@ -77,7 +79,7 @@ impl Offline {
     }
 
     /// One window, seen whole.
-    fn forward(&self, audio: &[f32]) -> Result<Vec<f32>, Error> {
+    fn forward(&self, audio: &[f32], s: &Scratch) -> Result<Vec<f32>, Error> {
         let net = &self.net;
         let (n_fft, hop, bins) = (net.cfg.n_fft, net.cfg.hop_length, net.bins);
         let len = audio.len();
@@ -115,7 +117,6 @@ impl Offline {
                 comps[f * row + 2 * b + 1] = c.im;
             }
         }
-        let s = net.scratch(t, SCORE_BATCH)?;
         s.comps.write(0, &comps);
         let mut cos = vec![0f32; t * 32];
         let mut sin = vec![0f32; t * 32];
@@ -130,15 +131,15 @@ impl Offline {
         let sin_b = net.gpu.upload(&sin)?;
         let bh = net.bands.n * HEADS;
         net.gpu.run(|pass| {
-            net.encode(pass, &s, t);
+            net.encode(pass, s, t);
             net.blocks(
                 pass,
-                &s,
+                s,
                 t,
                 |pass, _| {
-                    let (q, k, v, att) = net.qkvo(&s);
+                    let (q, k, v, att) = net.qkvo(s);
                     pass.kernel("rope_split")
-                        .buf(0, net.qkv(&s), 0)
+                        .buf(0, net.qkv(s), 0)
                         .buf(1, &cos_b, 0)
                         .buf(2, &sin_b, 0)
                         .buf(3, q, 0)
@@ -146,8 +147,11 @@ impl Offline {
                         .buf(5, v, 0)
                         .val(6, &RopeP { t: t as u32, heads: HEADS as u32, r: 0, kv_f32: 0 })
                         .groups([t, HEADS, net.bands.n], [32, 1, 1]);
-                    let scores = net.scores(&s);
+                    let scores = net.scores(s);
                     let head = t * 64;
+                    // score rows padded to a multiple of 16, the padding zeroed by the softmax, so
+                    // both multiplies take the prefetching kernel
+                    let tp = t.next_multiple_of(16);
                     for g0 in (0..bh).step_by(SCORE_BATCH) {
                         let nb = SCORE_BATCH.min(bh - g0);
                         let at = g0 * head * 4;
@@ -161,7 +165,7 @@ impl Offline {
                                 half_b: false,
                                 trans_b: true,
                                 c: (scores, 0),
-                                ldc: t,
+                                ldc: tp,
                                 bias: None,
                                 res: None,
                                 m: t,
@@ -172,20 +176,20 @@ impl Offline {
                                 batch: nb,
                                 sa: head,
                                 sb: head,
-                                sc: t * t,
+                                sc: t * tp,
                                 sr: 0,
                                 sbias: 0,
                             },
                         );
                         pass.kernel("softmax_rows")
                             .buf(0, scores, 0)
-                            .val(1, &[(nb * t) as u32, t as u32])
+                            .val(1, &[(nb * t) as u32, t as u32, tp as u32, 0])
                             .groups([nb * t, 1, 1], [32, 1, 1]);
                         mm(
                             pass,
                             &Mm {
                                 a: (scores, 0),
-                                lda: t,
+                                lda: tp,
                                 b: (v, at),
                                 ldb: 64,
                                 half_b: false,
@@ -196,11 +200,11 @@ impl Offline {
                                 res: None,
                                 m: t,
                                 n: 64,
-                                k: t,
+                                k: tp,
                                 act: 0,
                                 alpha: 1.0,
                                 batch: nb,
-                                sa: t * t,
+                                sa: t * tp,
                                 sb: head,
                                 sc: head,
                                 sr: 0,
@@ -211,13 +215,13 @@ impl Offline {
                     pass.kernel("exclusive_out")
                         .buf(0, att, 0)
                         .buf(1, v, 0)
-                        .buf(2, net.att_out(&s), 0)
+                        .buf(2, net.att_out(s), 0)
                         .val(3, &[t as u32, HEADS as u32])
                         .groups([t, bh, 1], [32, 1, 1]);
                 },
                 None,
             );
-            net.decode(pass, &s, t);
+            net.decode(pass, s, t);
         })?;
         let mut raw = vec![0f32; t * bins * 4];
         s.raw.read(0, &mut raw);

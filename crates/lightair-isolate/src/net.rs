@@ -123,24 +123,24 @@ pub(crate) struct Scratch {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct GemmP {
-    m: u32,
-    n: u32,
-    k: u32,
-    lda: u32,
-    ldb: u32,
-    ldc: u32,
-    ldr: u32,
-    sa: u32,
-    sb: u32,
-    sc: u32,
-    sr: u32,
-    sbias: u32,
-    act: u32,
-    has_bias: u32,
-    has_res: u32,
-    trans_b: u32,
-    alpha: f32,
+pub(crate) struct GemmP {
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+    pub(crate) lda: u32,
+    pub(crate) ldb: u32,
+    pub(crate) ldc: u32,
+    pub(crate) ldr: u32,
+    pub(crate) sa: u32,
+    pub(crate) sb: u32,
+    pub(crate) sc: u32,
+    pub(crate) sr: u32,
+    pub(crate) sbias: u32,
+    pub(crate) act: u32,
+    pub(crate) has_bias: u32,
+    pub(crate) has_res: u32,
+    pub(crate) trans_b: u32,
+    pub(crate) alpha: f32,
 }
 
 #[repr(C)]
@@ -284,10 +284,21 @@ pub(crate) fn mm(pass: &Pass, x: &Mm) {
                 (false, false) => (6, "gemm_sk_f6"),
             };
             (name, [x.n / 16, x.m.div_ceil(8 * mf), x.batch])
+        } else if x.k.is_multiple_of(16)
+            && x.lda.is_multiple_of(4)
+            && x.a.1.is_multiple_of(16)
+            && (if x.trans_b { !x.half_b && x.ldb.is_multiple_of(4) } else { x.n.is_multiple_of(64) })
+        {
+            let name = match (x.trans_b, x.half_b) {
+                (true, _) => "gemm_pipe_tf",
+                (false, true) => "gemm_pipe_h",
+                (false, false) => "gemm_pipe_f",
+            };
+            (name, [x.n.div_ceil(64), x.m.div_ceil(64), x.batch])
         } else {
             (if x.half_b { "gemm_tile_h" } else { "gemm_tile_f" }, [x.n.div_ceil(64), x.m.div_ceil(64), x.batch])
         };
-    let threads = 256;
+    let threads = if name.starts_with("gemm_pipe") { 128 } else { 256 };
     pass.kernel(name)
         .buf(0, x.a.0, x.a.1)
         .buf(1, x.b.0, x.b.1)
@@ -424,7 +435,7 @@ impl Net {
         let widths: Vec<usize> = edges.iter().map(|(s, e)| e - s).collect();
         let max_w = *widths.iter().max().unwrap_or(&1);
         // padded to the multiply's alignment (the padding is zeros)
-        let (inputs, outputs) = ((2 * max_w).next_multiple_of(8), (4 * max_w).next_multiple_of(16));
+        let (inputs, outputs) = ((2 * max_w).next_multiple_of(8), (4 * max_w).next_multiple_of(64));
         let bins = cfg.n_fft / 2 + 1;
         let mut gather = vec![(2 * bins) as i32; n * inputs];
         let mut counts = vec![0f32; n];
@@ -530,7 +541,7 @@ impl Net {
     pub(crate) fn scratch(&self, t_max: usize, score_batch: usize) -> Result<Scratch, Error> {
         let g = &self.gpu;
         let rows = self.bands.n * t_max;
-        let f = |n: usize| g.buffer(n * 4);
+        let f = |n: usize| g.zeroed(n * 4);
         Ok(Scratch {
             f: f(rows * WIDTH)?,
             n: f(rows * WIDTH)?,
@@ -547,7 +558,7 @@ impl Net {
             dec_h: f(rows * WIDTH)?,
             dec_o: f(rows * self.bands.outputs)?,
             raw: f(t_max * self.bins * 4)?,
-            scores: if score_batch > 0 { Some(f(score_batch * t_max * t_max)?) } else { None },
+            scores: if score_batch > 0 { Some(f(score_batch * t_max * t_max.next_multiple_of(16))?) } else { None },
         })
     }
 
