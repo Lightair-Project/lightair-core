@@ -822,13 +822,13 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_words",
         title: "Editor words",
-        description: "Editing by what's said. transcribe: listens to `clip` on this computer (in the background; needs the speech model; editor_status transcribing shows when it's done, editor_status words reads them); cut: takes `words` (their numbers from editor_status words) or `ranges` ([start_ms, end_ms] in the file) out of `clip`, what's left closing up; tighten: takes fillers (um, uh, …) and shortens pauses longer than `pause_ms` (900) to `keep_ms` (300). cut and tighten split the clip into pieces: its first piece keeps its id. They answer the time taken out and the ranges.",
+        description: "Editing by what's said. transcribe: listens to `clip` on this computer (in the background; needs the speech model; editor_status transcribing shows when it's done, editor_status words reads them); cut: takes `words` (their numbers from editor_status words) or `ranges` ([start_ms, end_ms] in the file) out of `clip`, what's left closing up; tighten: takes fillers (um, uh, …) and shortens pauses longer than `pause_ms` (900) to `keep_ms` (300). cut and tighten split the clip into pieces (its first piece keeps its id), and cut its linked clips (a video's sound) the same way, unless `alone`. They answer the time taken out and the ranges.",
         actions: &[
             ("transcribe", "editor.words.transcribe", ""),
             ("cut", "editor.words.cut", ""),
             ("tighten", "editor.words.tighten", ""),
         ],
-        properties: r#"{"clip": {"type": "string"}, "words": {"type": "array", "items": {"type": "integer"}}, "ranges": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "fillers": {"type": "boolean", "description": "tighten (default true)"}, "pauses": {"type": "boolean", "description": "tighten (default true)"}, "pause_ms": {"type": "number"}, "keep_ms": {"type": "number"}, "canvas": {"type": "string"}}"#,
+        properties: r#"{"clip": {"type": "string"}, "words": {"type": "array", "items": {"type": "integer"}}, "ranges": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "fillers": {"type": "boolean", "description": "tighten (default true)"}, "pauses": {"type": "boolean", "description": "tighten (default true)"}, "pause_ms": {"type": "number"}, "keep_ms": {"type": "number"}, "alone": {"type": "boolean", "description": "cut, tighten: only this clip, not its linked clips"}, "canvas": {"type": "string"}}"#,
         required: &["clip"],
         ..BASE
     },
