@@ -134,7 +134,7 @@ impl Offline {
                 s,
                 t,
                 |pass, _| {
-                    let (q, k, v, _) = net.qkvo(s);
+                    let (q, k, v) = net.qkv3(s);
                     pass.kernel("rope_split")
                         .buf(0, net.qkv(s), 0)
                         .buf(1, &cos_b, 0)

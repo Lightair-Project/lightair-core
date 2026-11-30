@@ -211,7 +211,7 @@ impl Stream {
                 s,
                 count,
                 |pass, ai| {
-                    let (q, _, v, _) = net.qkvo(s);
+                    let (q, _, v) = net.qkv3(s);
                     let [kq, ks, vq, vs] = &kv[ai];
                     pass.kernel("rope_cache_q8")
                         .buf(0, net.qkv(s), 0)
@@ -226,7 +226,8 @@ impl Stream {
                         .buf(9, vs, 0)
                         .val(10, &RopeP { t: count as u32, heads: HEADS as u32, r: ring, kv_f32 })
                         .groups([count, HEADS, net.bands.n], [32, 1, 1]);
-                    pass.kernel("attn_ring_q8")
+                    // the float32 cache (for checking) is read the older way, a dimension per lane
+                    pass.kernel(if kv_f32 == 0 { "attn_ring_lanes" } else { "attn_ring_q8" })
                         .buf(0, q, 0)
                         .buf(1, kq, 0)
                         .buf(2, ks, 0)

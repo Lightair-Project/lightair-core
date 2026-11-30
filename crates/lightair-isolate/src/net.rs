@@ -30,7 +30,8 @@ pub(crate) struct MambaW {
     conv_w: Buf, // [4, C]
     conv_b: Buf,
     x_w: Lin,
-    dt: Lin,
+    dt_w: Buf, // [C, 32]: the step's projection, applied inside the scan
+    dt_b: Buf,
     a: Buf, // [C, 16], negative
     d: Buf,
     out_w: Lin,
@@ -109,8 +110,8 @@ pub(crate) struct Scratch {
     delta: Buf,
     y: Buf,
     dbc: Buf,
-    ga: Buf,
-    gb: Buf,
+    /// Two directions' Mamba outputs side by side [rows, 2 * width], projected together.
+    gab: Buf,
     pub(crate) comps: Buf,
     enc_x: Buf,
     dec_h: Buf,
@@ -231,7 +232,6 @@ struct EncP {
 
 pub(crate) const ACT_NONE: u32 = 0;
 pub(crate) const ACT_GELU: u32 = 1;
-pub(crate) const ACT_SOFTPLUS: u32 = 2;
 
 /// One multiply: C = R + act(alpha * A·B + bias), batched.
 pub(crate) struct Mm<'a> {
@@ -282,26 +282,30 @@ pub(crate) fn mm(pass: &Pass, x: &Mm) {
     let (res, res_off) = x.res.map_or(x.c, |r| (r.0, r.1));
     // Few rows (a stream's frames, aligned shapes): K split between simdgroups so each weight is
     // read once and the GPU still has work for every core. Many rows (a recording): 64 x 64 tiles.
-    let (name, groups): (&'static str, [usize; 3]) =
+    let (name, groups, threads): (&'static str, [usize; 3], usize) =
         if !x.trans_b && x.k.is_multiple_of(8) && x.n.is_multiple_of(16) && x.m <= 192 {
-            let (mf, name) = match (x.m <= 8, x.half_b) {
-                (true, true) => (1, "gemm_sk_h1"),
-                (true, false) => (1, "gemm_sk_f1"),
-                (false, true) => (6, "gemm_sk_h6"),
-                (false, false) => (6, "gemm_sk_f6"),
+            // (rows per threadgroup, the K split's simdgroups, kernel)
+            let (mf, sk, name) = match (x.m <= 8, x.half_b) {
+                (true, true) => (1, 8, "gemm_sk_h1"),
+                (true, false) => (1, 8, "gemm_sk_f1"),
+                (false, true) => (3, 16, "gemm_sk_h3"),
+                (false, false) => (6, 8, "gemm_sk_f6"),
             };
-            (name, [x.n / 16, x.m.div_ceil(8 * mf), x.batch])
-        } else if !x.trans_b
-            && x.k.is_multiple_of(16)
-            && x.n.is_multiple_of(64)
-            && x.lda.is_multiple_of(4)
-            && x.a.1.is_multiple_of(16)
-        {
-            (if x.half_b { "gemm_pipe_h" } else { "gemm_pipe_f" }, [x.n / 64, x.m.div_ceil(64), x.batch])
+            (name, [x.n / 16, x.m.div_ceil(8 * mf), x.batch], sk * 32)
         } else {
-            (if x.half_b { "gemm_tile_h" } else { "gemm_tile_f" }, [x.n.div_ceil(64), x.m.div_ceil(64), x.batch])
+            // half weights are panelled for the few-row kernel only (the live model)
+            assert!(!x.half_b, "half-precision weights need few rows and aligned shapes");
+            if !x.trans_b
+                && x.k.is_multiple_of(16)
+                && x.n.is_multiple_of(64)
+                && x.lda.is_multiple_of(4)
+                && x.a.1.is_multiple_of(16)
+            {
+                ("gemm_pipe_f", [x.n / 64, x.m.div_ceil(64), x.batch], 128)
+            } else {
+                ("gemm_tile_f", [x.n.div_ceil(64), x.m.div_ceil(64), x.batch], 256)
+            }
         };
-    let threads = if name.starts_with("gemm_pipe") { 128 } else { 256 };
     pass.kernel(name)
         .buf(0, x.a.0, x.a.1)
         .buf(1, x.b.0, x.b.1)
@@ -324,13 +328,23 @@ fn transpose(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
-fn upload_w(gpu: &Gpu, data: &[f32], half: bool) -> Result<Buf, Error> {
-    if half {
-        let h: Vec<u16> = data.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
-        gpu.upload(&h)
-    } else {
-        gpu.upload(data)
+/// Weights as the multiplies read them: float32 [K, N] row-major; or, in half precision (the live
+/// model, whose multiplies have few rows), in 16-column panels [N / 16][K][16], so a simdgroup's
+/// eight rows of a panel are one contiguous run. `data` holds one or more [k, n] matrices.
+fn upload_w(gpu: &Gpu, data: &[f32], half: bool, k: usize, n: usize) -> Result<Buf, Error> {
+    if !half {
+        return gpu.upload(data);
     }
+    let mut out = vec![0u16; data.len()];
+    for (m, src) in data.chunks_exact(k * n).enumerate() {
+        let dst = &mut out[m * k * n..(m + 1) * k * n];
+        for row in 0..k {
+            for col in 0..n {
+                dst[((col / 16) * k + row) * 16 + col % 16] = half::f16::from_f32(src[row * n + col]).to_bits();
+            }
+        }
+    }
+    gpu.upload(&out)
 }
 
 struct Loader<'a> {
@@ -348,7 +362,7 @@ impl Loader<'_> {
     fn lin(&self, weight: &str, bias: Option<&str>) -> Result<Lin, Error> {
         let t = self.ck.get(weight)?;
         let (n, k) = (t.shape[0], t.shape[1]);
-        let w = upload_w(self.gpu, &transpose(&t.data, n, k), self.half)?;
+        let w = upload_w(self.gpu, &transpose(&t.data, n, k), self.half, k, n)?;
         let b = match bias {
             Some(b) => Some(self.raw(b)?),
             None => None,
@@ -375,7 +389,8 @@ impl Loader<'_> {
             conv_w: self.gpu.upload(&conv_w)?,
             conv_b: self.raw(&format!("{p}conv1d.bias"))?,
             x_w: self.lin(&format!("{p}x_proj.weight"), None)?,
-            dt: self.lin(&format!("{p}dt_proj.weight"), Some(&format!("{p}dt_proj.bias")))?,
+            dt_w: self.raw(&format!("{p}dt_proj.weight"))?,
+            dt_b: self.raw(&format!("{p}dt_proj.bias"))?,
             a: self.gpu.upload(&a)?,
             d: self.raw(&format!("{p}D"))?,
             out_w: self.lin(&format!("{p}out_proj.weight"), None)?,
@@ -522,23 +537,19 @@ impl Net {
             counts: g.upload(&counts)?,
             nw: g.upload(&nw)?,
             nb: g.upload(&nb)?,
-            enc_w: upload_w(g, &enc_w, l.half)?,
+            enc_w: upload_w(g, &enc_w, l.half, inputs, WIDTH)?,
             enc_b: g.upload(&enc_b)?,
             pre_w: g.upload(&pre_w)?,
             pre_b: g.upload(&pre_b)?,
             h_nw: g.upload(&h_nw)?,
             h_nb: g.upload(&h_nb)?,
-            h_w: upload_w(g, &h_w, l.half)?,
+            h_w: upload_w(g, &h_w, l.half, WIDTH, WIDTH)?,
             h_b: g.upload(&h_b)?,
-            o_w: upload_w(g, &o_w, l.half)?,
+            o_w: upload_w(g, &o_w, l.half, WIDTH, outputs)?,
             o_b: g.upload(&o_b)?,
             bin_band: g.upload(&bin_band)?,
             bin_start: g.upload(&bin_start)?,
         })
-    }
-
-    fn wsize(&self) -> usize {
-        if self.half { 2 } else { 4 }
     }
 
     pub(crate) fn scratch(&self, t_max: usize) -> Result<Scratch, Error> {
@@ -554,8 +565,7 @@ impl Net {
             delta: f(rows * INNER)?,
             y: f(rows * INNER)?,
             dbc: f(rows * DBC)?,
-            ga: f(rows * WIDTH)?,
-            gb: f(rows * WIDTH)?,
+            gab: f(rows * 2 * WIDTH)?,
             comps: f(t_max * (2 * self.bins + 1))?,
             enc_x: f(rows * self.bands.inputs)?,
             dec_h: f(rows * WIDTH)?,
@@ -605,8 +615,8 @@ impl Net {
             &Mm {
                 a: x,
                 lda: ldx,
-                b: (&l.w, k0 * l.n * self.wsize()),
-                ldb: l.n,
+                b: if self.half { (&l.w, k0 * 16 * 2) } else { (&l.w, k0 * l.n * 4) },
+                ldb: if self.half { l.k * 16 } else { l.n },
                 half_b: self.half,
                 trans_b: false,
                 c: out,
@@ -673,7 +683,7 @@ impl Net {
                 a: (&s.enc_x, 0),
                 lda: b.inputs,
                 b: (&b.enc_w, 0),
-                ldb: WIDTH,
+                ldb: if self.half { b.inputs * 16 } else { WIDTH },
                 half_b: self.half,
                 trans_b: false,
                 c: (&s.f, 0),
@@ -726,7 +736,7 @@ impl Net {
                     a: (a, 0),
                     lda: k,
                     b: (w, 0),
-                    ldb: n,
+                    ldb: if self.half { k * 16 } else { n },
                     half_b: self.half,
                     trans_b: false,
                     c: (c, 0),
@@ -775,15 +785,13 @@ impl Net {
         for block in &self.blocks {
             match block {
                 Block::Attn(w) => {
-                    self.ln(pass, &s.f, &s.n, rows, Some(&w.n1), false);
-                    self.lin(pass, &w.qkv, (&s.n, 0), WIDTH, (&s.h, 0), 3 * WIDTH, rows, ACT_NONE, None);
+                    self.norm_lin(pass, s, &w.n1, &w.qkv, (&s.h, 0), 3 * WIDTH, rows, ACT_NONE);
                     time_attn(pass, ai);
                     ai += 1;
                     self.lin(pass, &w.proj, (&s.o, 0), WIDTH, (&s.f, 0), WIDTH, rows, ACT_NONE, Some((&s.f, 0, WIDTH)));
                     self.ffn(pass, s, rows, &w.n2, &w.f1, &w.f2);
                     // across bands
-                    self.ln(pass, &s.f, &s.n, rows, Some(&w.bn1), false);
-                    self.lin(pass, &w.b_in, (&s.n, 0), WIDTH, (&s.h, 0), 3 * WIDTH, rows, ACT_NONE, None);
+                    self.norm_lin(pass, s, &w.bn1, &w.b_in, (&s.h, 0), 3 * WIDTH, rows, ACT_NONE);
                     let bp = BandP { t: t as u32, bands: self.bands.n as u32, heads: HEADS as u32, scale: 0.125 };
                     pass.kernel("band_attn")
                         .buf(0, &s.h, 0)
@@ -808,19 +816,19 @@ impl Net {
                     match &w.tb {
                         None => {
                             let state = carry.map(|c| &c[mi]);
-                            self.mamba(pass, s, &w.t, time, false, state, &s.ga);
-                            self.lin(pass, &w.t_out, (&s.ga, 0), WIDTH, (&s.n, 0), WIDTH, rows, ACT_NONE, None);
+                            self.mamba(pass, s, &w.t, time, false, state, 0);
+                            self.lin(pass, &w.t_out, (&s.gab, 0), 2 * WIDTH, (&s.n, 0), WIDTH, rows, ACT_NONE, None);
                         }
                         Some(tb) => {
-                            self.mamba(pass, s, &w.t, time, false, None, &s.ga);
-                            self.mamba(pass, s, tb, time, true, None, &s.gb);
+                            self.mamba(pass, s, &w.t, time, false, None, 0);
+                            self.mamba(pass, s, tb, time, true, None, WIDTH);
                             self.pair_out(pass, s, &w.t_out, rows);
                         }
                     }
                     self.ln(pass, &s.n, &s.f, rows, Some(&w.t_norm), true);
                     let bands = SeqView { s: t, l: self.bands.n, seq_stride: 1, elem_stride: t };
-                    self.mamba(pass, s, &w.ff, bands, false, None, &s.ga);
-                    self.mamba(pass, s, &w.fb, bands, true, None, &s.gb);
+                    self.mamba(pass, s, &w.ff, bands, false, None, 0);
+                    self.mamba(pass, s, &w.fb, bands, true, None, WIDTH);
                     self.pair_out(pass, s, &w.f_out, rows);
                     self.ln(pass, &s.n, &s.f, rows, Some(&w.f_norm), true);
                     mi += 1;
@@ -829,33 +837,37 @@ impl Net {
         }
     }
 
-    /// n = [ga, gb] · W + bias (the projection of two concatenated directions).
+    /// n = [forward, backward] · W + bias: both directions' outputs, side by side in `s.gab`,
+    /// through the one projection.
     fn pair_out(&self, pass: &Pass, s: &Scratch, l: &Lin, rows: usize) {
-        self.lin_part(pass, l, 0, WIDTH, true, (&s.ga, 0), WIDTH, (&s.n, 0), WIDTH, rows, ACT_NONE, None);
-        self.lin_part(
-            pass,
-            l,
-            WIDTH,
-            WIDTH,
-            false,
-            (&s.gb, 0),
-            WIDTH,
-            (&s.n, 0),
-            WIDTH,
-            rows,
-            ACT_NONE,
-            Some((&s.n, 0, WIDTH)),
-        );
+        self.lin(pass, l, (&s.gab, 0), 2 * WIDTH, (&s.n, 0), WIDTH, rows, ACT_NONE, None);
+    }
+
+    /// out = act(W · norm(f) + bias).
+    #[allow(clippy::too_many_arguments)]
+    fn norm_lin(
+        &self,
+        pass: &Pass,
+        s: &Scratch,
+        norm: &Ln,
+        l: &Lin,
+        out: (&Buf, usize),
+        ldo: usize,
+        rows: usize,
+        act: u32,
+    ) {
+        self.ln(pass, &s.f, &s.n, rows, Some(norm), false);
+        self.lin(pass, l, (&s.n, 0), WIDTH, out, ldo, rows, act, None);
     }
 
     /// f += W2 · gelu(W1 · norm(f)).
     fn ffn(&self, pass: &Pass, s: &Scratch, rows: usize, norm: &Ln, w1: &Lin, w2: &Lin) {
-        self.ln(pass, &s.f, &s.n, rows, Some(norm), false);
-        self.lin(pass, w1, (&s.n, 0), WIDTH, (&s.h, 0), 4 * WIDTH, rows, ACT_GELU, None);
+        self.norm_lin(pass, s, norm, w1, (&s.h, 0), 4 * WIDTH, rows, ACT_GELU);
         self.lin(pass, w2, (&s.h, 0), 4 * WIDTH, (&s.f, 0), WIDTH, rows, ACT_NONE, Some((&s.f, 0, WIDTH)));
     }
 
-    /// One Mamba over the sequences `seq` of `s.f`: out = Mamba(f) + f.
+    /// One Mamba over the sequences `seq` of `s.f`: Mamba(f) + f, into `s.gab`'s columns from
+    /// `col` (0 for the forward direction, the width for the backward one).
     #[allow(clippy::too_many_arguments)]
     fn mamba(
         &self,
@@ -865,7 +877,7 @@ impl Net {
         seq: SeqView,
         reverse: bool,
         carry: Option<&(Buf, Buf)>,
-        out: &Buf,
+        col: usize,
     ) {
         let rows = seq.s * seq.l;
         self.lin(pass, &w.in_w, (&s.f, 0), WIDTH, (&s.h, 0), 2 * INNER, rows, ACT_NONE, None);
@@ -889,7 +901,6 @@ impl Net {
             .val(5, &sp)
             .groups([INNER / 64, seq.s, 1], [64, 1, 1]);
         self.lin(pass, &w.x_w, (&s.u, 0), INNER, (&s.dbc, 0), DBC, rows, ACT_NONE, None);
-        self.lin_part(pass, &w.dt, 0, DT_RANK, true, (&s.dbc, 0), DBC, (&s.delta, 0), INNER, rows, ACT_SOFTPLUS, None);
         let scan = ScanP {
             s: sp.s,
             l: sp.l,
@@ -904,7 +915,7 @@ impl Net {
         };
         pass.kernel("selective_scan")
             .buf(0, &s.u, 0)
-            .buf(1, &s.delta, 0)
+            .buf(1, &w.dt_w, 0)
             .buf(2, &s.dbc, 0)
             .buf(3, &s.h, INNER * 4)
             .buf(4, &w.a, 0)
@@ -912,8 +923,19 @@ impl Net {
             .buf(6, state, 0)
             .buf(7, &s.y, 0)
             .val(8, &scan)
+            .buf(9, &w.dt_b, 0)
             .groups([INNER / 64, seq.s, 1], [64, 1, 1]);
-        self.lin(pass, &w.out_w, (&s.y, 0), INNER, (out, 0), WIDTH, rows, ACT_NONE, Some((&s.f, 0, WIDTH)));
+        self.lin(
+            pass,
+            &w.out_w,
+            (&s.y, 0),
+            INNER,
+            (&s.gab, col * 4),
+            2 * WIDTH,
+            rows,
+            ACT_NONE,
+            Some((&s.f, 0, WIDTH)),
+        );
     }
 
     /// Fresh carried state for each causal Mamba block: (conv tail [bands, 3, C], scan state
@@ -938,10 +960,10 @@ impl Net {
     pub(crate) fn att_out<'a>(&self, s: &'a Scratch) -> &'a Buf {
         &s.o
     }
-    /// Four [bands*heads, T, 64] buffers for queries, keys, values and attention outputs (they
-    /// reuse Mamba's scratch, idle during attention).
-    pub(crate) fn qkvo<'a>(&self, s: &'a Scratch) -> (&'a Buf, &'a Buf, &'a Buf, &'a Buf) {
-        (&s.u, &s.delta, &s.y, &s.ga)
+    /// Three [bands*heads, T, 64] buffers for queries, keys and values (they reuse Mamba's
+    /// scratch, idle during attention).
+    pub(crate) fn qkv3<'a>(&self, s: &'a Scratch) -> (&'a Buf, &'a Buf, &'a Buf) {
+        (&s.u, &s.delta, &s.y)
     }
 }
 

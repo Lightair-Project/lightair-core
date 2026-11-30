@@ -20,12 +20,10 @@ use crate::Error;
 const SOURCE: &str = include_str!("kernels.metal");
 
 const KERNELS: &[&str] = &[
-    "gemm_tile_h",
     "gemm_tile_f",
-    "gemm_pipe_h",
     "gemm_pipe_f",
     "gemm_sk_h1",
-    "gemm_sk_h6",
+    "gemm_sk_h3",
     "gemm_sk_f1",
     "gemm_sk_f6",
     "layernorm",
@@ -34,6 +32,7 @@ const KERNELS: &[&str] = &[
     "rope_cache_q8",
     "rope_split",
     "attn_ring_q8",
+    "attn_ring_lanes",
     "flash_attn",
     "band_attn",
     "conv_silu",
@@ -102,6 +101,8 @@ impl Gpu {
 
     fn begin(&self) -> Result<(Cb, Enc), Error> {
         let cb = self.queue.commandBuffer().ok_or_else(|| Error::Gpu("no command buffer".into()))?;
+        // the serial encoder: each dispatch sees the ones before (measured faster for this chain of
+        // dependent dispatches than a concurrent encoder with a barrier after each)
         let enc = cb.computeCommandEncoder().ok_or_else(|| Error::Gpu("no compute encoder".into()))?;
         Ok((cb, enc))
     }
