@@ -140,12 +140,11 @@ template [[host_name("gemm_tile_f")]] kernel void gemm_tile<float>(
     device const float*, device const float*, device float*, device const float*, device const float*,
     constant GemmP&, uint3, uint, uint, uint);
 
-// For many rows (K a multiple of BK, A's rows 16-byte aligned; N a multiple of 32 WN, or any N with
-// B transposed, TB): simdgroups in a WM x WN grid
+// For many rows (K a multiple of BK, N of 32 WN, A's rows 16-byte aligned): simdgroups in a WM x WN grid
 // each own a 32 x 32 block of C, kept as per-lane pairs and multiplied 8 x 8 at a time. A and B
 // are staged through threadgroup memory BK deep, the next tile's loads issued before this tile's
 // multiplies so they land in registers while the simdgroups work.
-template <typename WT, int WM, int WN, int BK, bool TB>
+template <typename WT, int WM, int WN, int BK>
 kernel void gemm_pipe(device const float* A [[buffer(0)]],
                       device const WT* B [[buffer(1)]],
                       device float* C [[buffer(2)]],
@@ -180,12 +179,12 @@ kernel void gemm_pipe(device const float* A [[buffer(0)]],
         asrc[v] = A + min(m0 + r, p.M - 1) * p.lda + q;
         adst[v] = r * AS + q;
     }
-    // B as [K, N]: a row k and 4 consecutive n; as [N, K] (TB): a row n and 4 consecutive k
+    // B: a row k and 4 consecutive n per vector
     uint brow[NB], bcol[NB];
     _Pragma("unroll") for (uint v = 0; v < NB; ++v) {
         const uint e = tid + v * NT;
-        brow[v] = TB ? e / (BK / 4) : e / (BN / 4);
-        bcol[v] = TB ? (e % (BK / 4)) * 4 : (e % (BN / 4)) * 4;
+        brow[v] = e / (BN / 4);
+        bcol[v] = (e % (BN / 4)) * 4;
     }
     float4 ra[NA], rb[NB];
     auto fetch = [&](uint k0) {
@@ -193,14 +192,8 @@ kernel void gemm_pipe(device const float* A [[buffer(0)]],
             ra[v] = *(device const float4*)(asrc[v] + k0);
         }
         _Pragma("unroll") for (uint v = 0; v < NB; ++v) {
-            if (TB) {
-                const uint n = n0 + brow[v];
-                device const WT* src = B + min(n, p.N - 1) * p.ldb + k0 + bcol[v];
-                rb[v] = n < p.N ? float4(float(src[0]), float(src[1]), float(src[2]), float(src[3])) : float4(0.0f);
-            } else {
-                device const WT* src = B + (k0 + brow[v]) * p.ldb + n0 + bcol[v];
-                rb[v] = float4(float(src[0]), float(src[1]), float(src[2]), float(src[3]));
-            }
+            device const WT* src = B + (k0 + brow[v]) * p.ldb + n0 + bcol[v];
+            rb[v] = float4(float(src[0]), float(src[1]), float(src[2]), float(src[3]));
         }
     };
     float2 c[4][4];
@@ -219,19 +212,11 @@ kernel void gemm_pipe(device const float* A [[buffer(0)]],
             d[3] = ra[v].w;
         }
         _Pragma("unroll") for (uint v = 0; v < NB; ++v) {
-            if (TB) {
-                threadgroup float* d = Bs + bcol[v] * BS + brow[v];
-                d[0] = rb[v].x;
-                d[BS] = rb[v].y;
-                d[2 * BS] = rb[v].z;
-                d[3 * BS] = rb[v].w;
-            } else {
-                threadgroup float* d = Bs + brow[v] * BS + bcol[v];
-                d[0] = rb[v].x;
-                d[1] = rb[v].y;
-                d[2] = rb[v].z;
-                d[3] = rb[v].w;
-            }
+            threadgroup float* d = Bs + brow[v] * BS + bcol[v];
+            d[0] = rb[v].x;
+            d[1] = rb[v].y;
+            d[2] = rb[v].z;
+            d[3] = rb[v].w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (k0 + BK < p.K) {
@@ -291,13 +276,12 @@ kernel void gemm_pipe(device const float* A [[buffer(0)]],
     }
 }
 
-#define GEMM_PIPE(WT, NAME, WM, WN, BK, TB)                                                        \
-    template [[host_name(NAME)]] kernel void gemm_pipe<WT, WM, WN, BK, TB>(                        \
+#define GEMM_PIPE(WT, NAME, WM, WN, BK)                                                            \
+    template [[host_name(NAME)]] kernel void gemm_pipe<WT, WM, WN, BK>(                            \
         device const float*, device const WT*, device float*, device const float*,                \
         device const float*, constant GemmP&, uint3, uint, uint, uint);
-GEMM_PIPE(half, "gemm_pipe_h", 2, 2, 16, false)
-GEMM_PIPE(float, "gemm_pipe_f", 2, 2, 16, false)
-GEMM_PIPE(float, "gemm_pipe_tf", 2, 2, 16, true)
+GEMM_PIPE(half, "gemm_pipe_h", 2, 2, 16)
+GEMM_PIPE(float, "gemm_pipe_f", 2, 2, 16)
 
 // For few rows (a frame or a few of 46 bands): the same register blocks, the K loop split between
 // the 8 simdgroups of a threadgroup, which all work on one (8 MF) x 16 block and add their partial
@@ -745,53 +729,134 @@ kernel void attn_ring_q8(device const float* Q [[buffer(0)]],         // [bh, T,
     o[lane + 32] = o2 - coef * c2;
 }
 
-// Offline: softmax along rows of length n (in place), one simdgroup per row; the padding to the
-// row stride becomes zeros.
-kernel void softmax_rows(device float* S [[buffer(0)]],
-                         constant uint4& p [[buffer(1)]],   // rows, n, row stride; past n is zeroed
-                         uint row [[threadgroup_position_in_grid]],
-                         uint lane [[thread_index_in_simdgroup]]) {
-    if (row >= p.x) {
-        return;
-    }
-    device float* s = S + row * p.z;
-    for (uint i = p.y + lane; i < p.z; i += 32) {
-        s[i] = 0.0f;
-    }
-    float mx = -INFINITY;
-    for (uint i = lane; i < p.y; i += 32) {
-        mx = max(mx, s[i]);
-    }
-    mx = simd_max(mx);
-    float sum = 0.0f;
-    for (uint i = lane; i < p.y; i += 32) {
-        const float e = exp(s[i] - mx);
-        s[i] = e;
-        sum += e;
-    }
-    const float inv = 1.0f / simd_sum(sum);
-    for (uint i = lane; i < p.y; i += 32) {
-        s[i] *= inv;
-    }
-}
+// Offline attention along time, fused: for each (band, head) and block of 32 queries, the keys and
+// values pass through threadgroup memory 32 at a time, the scores stay in registers with an
+// online softmax, and the output gets the exclusive projection before it's written to rows
+// band*T + t, columns head*64 + d. Q, K, V are [bh, T, 64], Q and K already rotated. Four
+// simdgroups each own 8 queries; within an 8 x 8 tile lane l holds row sm, columns sn and sn + 1,
+// so a row's values sit in the lanes that differ in bits 0 and 3.
 
-// Offline: the exclusive projection of attention outputs [bh, T, 64] against their values, written
-// to rows band*T + t, columns head*64 + d. One simdgroup per (bh, t).
-kernel void exclusive_out(device const float* A [[buffer(0)]],
-                          device const float* V [[buffer(1)]],
-                          device float* O [[buffer(2)]],
-                          constant uint2& p [[buffer(3)]],   // T, heads
-                          uint2 g [[threadgroup_position_in_grid]],   // x = t, y = bh
-                          uint lane [[thread_index_in_simdgroup]]) {
-    const uint t = g.x, bh = g.y, T = p.x, heads = p.y;
-    const uint at = (bh * T + t) * 64;
-    const float o1 = A[at + lane], o2 = A[at + lane + 32];
-    const float c1 = V[at + lane], c2 = V[at + lane + 32];
-    const float coef = simd_sum(o1 * c1 + o2 * c2) / max(simd_sum(c1 * c1 + c2 * c2), 1e-6f);
-    const uint band = bh / heads, head = bh % heads;
-    device float* o = O + (band * T + t) * (heads * 64) + head * 64;
-    o[lane] = o1 - coef * c1;
-    o[lane + 32] = o2 - coef * c2;
+struct FlashP {
+    uint T, heads;
+    float scale;
+};
+
+kernel void flash_attn(device const float* Q [[buffer(0)]],
+                       device const float* K [[buffer(1)]],
+                       device const float* V [[buffer(2)]],
+                       device float* O [[buffer(3)]],
+                       constant FlashP& p [[buffer(4)]],
+                       uint2 tg [[threadgroup_position_in_grid]],   // x = query block, y = bh
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint KS = 68;
+    threadgroup float Kt[32 * KS];
+    threadgroup float Vt[32 * KS];
+    const uint T = p.T, bh = tg.y, q0 = tg.x * 32 + sg * 8;
+    device const float* Qb = Q + bh * T * 64;
+    device const float* Kb = K + bh * T * 64;
+    device const float* Vb = V + bh * T * 64;
+    const uint qid = lane / 4;
+    const uint sm = (qid & 4) + (lane / 2) % 4;
+    const uint sn = (qid & 2) * 2 + (lane % 2) * 2;
+    const uint qrow = min(q0 + sm, T - 1);
+    float2 qf[8];
+    _Pragma("unroll") for (uint d = 0; d < 8; ++d) {
+        qf[d] = *(device const float2*)(Qb + qrow * 64 + d * 8 + sn) * p.scale;
+    }
+    float2 o[8];
+    _Pragma("unroll") for (uint d = 0; d < 8; ++d) {
+        o[d] = float2(0.0f);
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (uint k0 = 0; k0 < T; k0 += 32) {
+        for (uint e = tid; e < 32 * 16; e += 128) {
+            const uint r = e / 16, c = (e % 16) * 4, key = k0 + r;
+            const float4 kv = key < T ? *(device const float4*)(Kb + key * 64 + c) : float4(0.0f);
+            const float4 vv = key < T ? *(device const float4*)(Vb + key * 64 + c) : float4(0.0f);
+            threadgroup float* kd = Kt + r * KS + c;
+            threadgroup float* vd = Vt + r * KS + c;
+            kd[0] = kv.x; kd[1] = kv.y; kd[2] = kv.z; kd[3] = kv.w;
+            vd[0] = vv.x; vd[1] = vv.y; vd[2] = vv.z; vd[3] = vv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // scores of this simdgroup's 8 queries against the 32 keys
+        float2 sc[4];
+        _Pragma("unroll") for (uint kb = 0; kb < 4; ++kb) {
+            simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
+            _Pragma("unroll") for (uint d = 0; d < 8; ++d) {
+                simdgroup_float8x8 am, bm;
+                am.thread_elements()[0] = qf[d].x;
+                am.thread_elements()[1] = qf[d].y;
+                bm.thread_elements()[0] = Kt[(kb * 8 + sn) * KS + d * 8 + sm];
+                bm.thread_elements()[1] = Kt[(kb * 8 + sn + 1) * KS + d * 8 + sm];
+                simdgroup_multiply_accumulate(acc, am, bm, acc);
+            }
+            sc[kb] = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+            if (k0 + kb * 8 + sn >= T) {
+                sc[kb].x = -INFINITY;
+            }
+            if (k0 + kb * 8 + sn + 1 >= T) {
+                sc[kb].y = -INFINITY;
+            }
+        }
+        float mx = -INFINITY;
+        _Pragma("unroll") for (uint kb = 0; kb < 4; ++kb) {
+            mx = max(mx, max(sc[kb].x, sc[kb].y));
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 8));
+        const float mn = max(m, mx);
+        const float corr = m == -INFINITY ? 0.0f : exp(m - mn);
+        float rs = 0.0f;
+        _Pragma("unroll") for (uint kb = 0; kb < 4; ++kb) {
+            sc[kb] = float2(exp(sc[kb].x - mn), exp(sc[kb].y - mn));
+            rs += sc[kb].x + sc[kb].y;
+        }
+        rs += simd_shuffle_xor(rs, 1);
+        rs += simd_shuffle_xor(rs, 8);
+        l = l * corr + rs;
+        m = mn;
+        // the output: rescaled, plus these keys' values weighted by the scores
+        _Pragma("unroll") for (uint dc = 0; dc < 8; ++dc) {
+            simdgroup_float8x8 acc;
+            acc.thread_elements()[0] = o[dc].x * corr;
+            acc.thread_elements()[1] = o[dc].y * corr;
+            _Pragma("unroll") for (uint kb = 0; kb < 4; ++kb) {
+                simdgroup_float8x8 am, bm;
+                am.thread_elements()[0] = sc[kb].x;
+                am.thread_elements()[1] = sc[kb].y;
+                bm.thread_elements()[0] = Vt[(kb * 8 + sm) * KS + dc * 8 + sn];
+                bm.thread_elements()[1] = Vt[(kb * 8 + sm) * KS + dc * 8 + sn + 1];
+                simdgroup_multiply_accumulate(acc, am, bm, acc);
+            }
+            o[dc] = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // normalise, then take out each output's component along its own query's value
+    const float inv = 1.0f / l;
+    float dot = 0.0f, vv = 0.0f;
+    float2 own[8];
+    _Pragma("unroll") for (uint dc = 0; dc < 8; ++dc) {
+        o[dc] *= inv;
+        own[dc] = *(device const float2*)(Vb + qrow * 64 + dc * 8 + sn);
+        dot += o[dc].x * own[dc].x + o[dc].y * own[dc].y;
+        vv += own[dc].x * own[dc].x + own[dc].y * own[dc].y;
+    }
+    dot += simd_shuffle_xor(dot, 1);
+    dot += simd_shuffle_xor(dot, 8);
+    vv += simd_shuffle_xor(vv, 1);
+    vv += simd_shuffle_xor(vv, 8);
+    const float coef = dot / max(vv, 1e-6f);
+    if (q0 + sm < T) {
+        const uint band = bh / p.heads, head = bh % p.heads;
+        device float* out = O + (band * T + q0 + sm) * (p.heads * 64) + head * 64;
+        _Pragma("unroll") for (uint dc = 0; dc < 8; ++dc) {
+            *(device float2*)(out + dc * 8 + sn) = o[dc] - coef * own[dc];
+        }
+    }
 }
 
 // Attention across the bands of each frame (no rotary positions, no exclusive projection).

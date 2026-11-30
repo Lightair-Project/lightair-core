@@ -110,7 +110,7 @@ impl Stream {
         let inv_freq = (0..32).map(|i| 10000f64.powf(-(i as f64) / 32.0)).collect();
         Ok(Stream {
             kv_f32,
-            s: net.scratch(MAX_BLOCK, 0)?,
+            s: net.scratch(MAX_BLOCK)?,
             kv,
             carry: net.mamba_states()?,
             ring,

@@ -8,11 +8,8 @@ use realfft::num_complex::Complex32;
 use crate::Error;
 use crate::dsp::{Fft, correction};
 use crate::gpu::Gpu;
-use crate::net::{HEADS, Mm, Net, RopeP, Scratch, mm};
+use crate::net::{FlashP, HEADS, Net, RopeP, Scratch};
 use crate::weights::Checkpoint;
-
-/// Heads whose attention scores are held at once (4 bands' worth).
-const SCORE_BATCH: usize = 32;
 
 pub struct Offline {
     net: Net,
@@ -43,7 +40,7 @@ impl Offline {
             return Ok(Vec::new());
         }
         let frames = 1 + n.min(chunk) / self.net.cfg.hop_length;
-        let s = self.net.scratch(frames, SCORE_BATCH)?;
+        let s = self.net.scratch(frames)?;
         if n <= chunk {
             let out = self.forward(audio, &s)?;
             progress(1.0);
@@ -137,7 +134,7 @@ impl Offline {
                 s,
                 t,
                 |pass, _| {
-                    let (q, k, v, att) = net.qkvo(s);
+                    let (q, k, v, _) = net.qkvo(s);
                     pass.kernel("rope_split")
                         .buf(0, net.qkv(s), 0)
                         .buf(1, &cos_b, 0)
@@ -147,77 +144,13 @@ impl Offline {
                         .buf(5, v, 0)
                         .val(6, &RopeP { t: t as u32, heads: HEADS as u32, r: 0, kv_f32: 0 })
                         .groups([t, HEADS, net.bands.n], [32, 1, 1]);
-                    let scores = net.scores(s);
-                    let head = t * 64;
-                    // score rows padded to a multiple of 16, the padding zeroed by the softmax, so
-                    // both multiplies take the prefetching kernel
-                    let tp = t.next_multiple_of(16);
-                    for g0 in (0..bh).step_by(SCORE_BATCH) {
-                        let nb = SCORE_BATCH.min(bh - g0);
-                        let at = g0 * head * 4;
-                        mm(
-                            pass,
-                            &Mm {
-                                a: (q, at),
-                                lda: 64,
-                                b: (k, at),
-                                ldb: 64,
-                                half_b: false,
-                                trans_b: true,
-                                c: (scores, 0),
-                                ldc: tp,
-                                bias: None,
-                                res: None,
-                                m: t,
-                                n: t,
-                                k: 64,
-                                act: 0,
-                                alpha: 0.125,
-                                batch: nb,
-                                sa: head,
-                                sb: head,
-                                sc: t * tp,
-                                sr: 0,
-                                sbias: 0,
-                            },
-                        );
-                        pass.kernel("softmax_rows")
-                            .buf(0, scores, 0)
-                            .val(1, &[(nb * t) as u32, t as u32, tp as u32, 0])
-                            .groups([nb * t, 1, 1], [32, 1, 1]);
-                        mm(
-                            pass,
-                            &Mm {
-                                a: (scores, 0),
-                                lda: tp,
-                                b: (v, at),
-                                ldb: 64,
-                                half_b: false,
-                                trans_b: false,
-                                c: (att, at),
-                                ldc: 64,
-                                bias: None,
-                                res: None,
-                                m: t,
-                                n: 64,
-                                k: tp,
-                                act: 0,
-                                alpha: 1.0,
-                                batch: nb,
-                                sa: t * tp,
-                                sb: head,
-                                sc: head,
-                                sr: 0,
-                                sbias: 0,
-                            },
-                        );
-                    }
-                    pass.kernel("exclusive_out")
-                        .buf(0, att, 0)
-                        .buf(1, v, 0)
-                        .buf(2, net.att_out(s), 0)
-                        .val(3, &[t as u32, HEADS as u32])
-                        .groups([t, bh, 1], [32, 1, 1]);
+                    pass.kernel("flash_attn")
+                        .buf(0, q, 0)
+                        .buf(1, k, 0)
+                        .buf(2, v, 0)
+                        .buf(3, net.att_out(s), 0)
+                        .val(4, &FlashP { t: t as u32, heads: HEADS as u32, scale: 0.125 })
+                        .groups([t.div_ceil(32), bh, 1], [128, 1, 1]);
                 },
                 None,
             );

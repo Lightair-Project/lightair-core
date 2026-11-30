@@ -116,7 +116,6 @@ pub(crate) struct Scratch {
     dec_h: Buf,
     dec_o: Buf,
     pub(crate) raw: Buf,
-    scores: Option<Buf>,
 }
 
 // ---- parameter blocks, as the kernels read them ----
@@ -207,6 +206,14 @@ pub(crate) struct AttnP {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct FlashP {
+    pub(crate) t: u32,
+    pub(crate) heads: u32,
+    pub(crate) scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct BandP {
     t: u32,
     bands: u32,
@@ -284,17 +291,13 @@ pub(crate) fn mm(pass: &Pass, x: &Mm) {
                 (false, false) => (6, "gemm_sk_f6"),
             };
             (name, [x.n / 16, x.m.div_ceil(8 * mf), x.batch])
-        } else if x.k.is_multiple_of(16)
+        } else if !x.trans_b
+            && x.k.is_multiple_of(16)
+            && x.n.is_multiple_of(64)
             && x.lda.is_multiple_of(4)
             && x.a.1.is_multiple_of(16)
-            && (if x.trans_b { !x.half_b && x.ldb.is_multiple_of(4) } else { x.n.is_multiple_of(64) })
         {
-            let name = match (x.trans_b, x.half_b) {
-                (true, _) => "gemm_pipe_tf",
-                (false, true) => "gemm_pipe_h",
-                (false, false) => "gemm_pipe_f",
-            };
-            (name, [x.n.div_ceil(64), x.m.div_ceil(64), x.batch])
+            (if x.half_b { "gemm_pipe_h" } else { "gemm_pipe_f" }, [x.n / 64, x.m.div_ceil(64), x.batch])
         } else {
             (if x.half_b { "gemm_tile_h" } else { "gemm_tile_f" }, [x.n.div_ceil(64), x.m.div_ceil(64), x.batch])
         };
@@ -538,7 +541,7 @@ impl Net {
         if self.half { 2 } else { 4 }
     }
 
-    pub(crate) fn scratch(&self, t_max: usize, score_batch: usize) -> Result<Scratch, Error> {
+    pub(crate) fn scratch(&self, t_max: usize) -> Result<Scratch, Error> {
         let g = &self.gpu;
         let rows = self.bands.n * t_max;
         let f = |n: usize| g.zeroed(n * 4);
@@ -558,7 +561,6 @@ impl Net {
             dec_h: f(rows * WIDTH)?,
             dec_o: f(rows * self.bands.outputs)?,
             raw: f(t_max * self.bins * 4)?,
-            scores: if score_batch > 0 { Some(f(score_batch * t_max * t_max.next_multiple_of(16))?) } else { None },
         })
     }
 
@@ -940,9 +942,6 @@ impl Net {
     /// reuse Mamba's scratch, idle during attention).
     pub(crate) fn qkvo<'a>(&self, s: &'a Scratch) -> (&'a Buf, &'a Buf, &'a Buf, &'a Buf) {
         (&s.u, &s.delta, &s.y, &s.ga)
-    }
-    pub(crate) fn scores<'a>(&self, s: &'a Scratch) -> &'a Buf {
-        s.scores.as_ref().expect("scratch made without attention scores")
     }
 }
 
