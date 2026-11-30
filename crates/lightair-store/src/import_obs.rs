@@ -132,7 +132,7 @@ const CORE_FILTERS: &[&str] = &[
 
 /// Filters Lightair replaces with built-in features: (OBS id, Lightair kind or None, what).
 const REPLACED_FILTERS: &[(&str, Option<&str>, &str)] = &[
-    ("obs_beauty_filter", Some("lightair_camera_studio"), "Dewy → Effects"),
+    ("obs_beauty_filter", Some("lightair_camera_studio"), "Beauty filter → Effects"),
     ("background_removal", None, "Background removal → Effects background (coming)"),
     ("vision_background_removal_filter", None, "Background removal → Effects background (coming)"),
 ];

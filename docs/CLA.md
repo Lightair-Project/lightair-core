@@ -4,8 +4,10 @@
 > used. Until it's final, outside contributions aren't merged (`CONTRIBUTING.md`).
 
 This agreement is between you (the contributor) and Bregas S. Wicaksono (MoonGoblin), the
-copyright holder of Lightair Core ("the Maintainer"). It covers every contribution you submit to
-Lightair Core: code, documentation, tests, assets and anything else.
+copyright holder of Lightair Core and of Lightair, the desktop app ("the Maintainer"). It covers
+every contribution you submit to either (Lightair-Project/lightair-core and
+Lightair-Project/lightair on GitHub, together "the Projects"): code, documentation, tests, assets
+and anything else.
 
 ## 1. You keep your copyright
 
@@ -14,7 +16,7 @@ doesn't transfer ownership.
 
 ## 2. Copyright licence
 
-You grant the Maintainer, and anyone who receives Lightair Core from the Maintainer, a
+You grant the Maintainer, and anyone who receives the Projects from the Maintainer, a
 perpetual, worldwide, non-exclusive, royalty-free, irrevocable licence to use, copy, modify,
 publish, distribute and sublicense your contributions, and to license them **under any terms,
 including the GPL and proprietary or commercial licences**.
@@ -22,9 +24,9 @@ including the GPL and proprietary or commercial licences**.
 ## 3. Patent licence
 
 If your contribution is covered by a patent you own or control, you grant the Maintainer and
-everyone who receives Lightair Core a perpetual, worldwide, non-exclusive, royalty-free,
+everyone who receives the Projects a perpetual, worldwide, non-exclusive, royalty-free,
 irrevocable licence under that patent to make, use, sell and distribute your contribution as part
-of Lightair Core and works built on it.
+of the Projects and works built on them.
 
 ## 4. What you confirm
 
@@ -38,11 +40,11 @@ of Lightair Core and works built on it.
 ## 5. No obligation
 
 The Maintainer doesn't have to use your contribution. Your contribution remains available to
-everyone under the GPL as part of Lightair Core.
+everyone under the GPL as part of the Project it went into.
 
 ## 6. Agreeing
 
 You agree by signing (the method will be set when the agreement is final, for example a
 CLA-signing service or a signed-off commit that names this agreement and its version).
 
-Version: draft 1, 20 November 2026.
+Version: draft 2, 1 December 2026 (draft 1, 20 November 2026, covered Lightair Core only).
