@@ -3,7 +3,8 @@
 //! channel's own broadcast (Private and Unlisted ones too).
 //!
 //! - YouTube Data API v3 (`liveBroadcasts`, `videos`, `liveChat/messages`, `liveChat/bans`).
-//! - Twitch Helix (`channels`, `search/categories`, `chat/messages`, `moderation/*`).
+//! - Twitch Helix (`channels`, `search/categories`, `chat/messages`, `moderation/*`) and EventSub
+//!   (channel-points redemptions, follows, subscriptions and cheers, beside the guest chat).
 //! - Kick's public API (`api.kick.com/public/v1`: `channels`, `categories`, `chat`,
 //!   `moderation/bans`).
 //! - X's Livestream API (`api.x.com/2`: `sources`, `broadcasts`, `broadcasts/:id/chat`; needs
@@ -444,9 +445,40 @@ fn yt_ban(channel_id: &str, seconds: Option<u64>) -> Result<(), String> {
 
 // ---- Twitch events (EventSub over WebSocket) ----
 
-/// Channel-points redemptions, read while signed in to Twitch officially, into `hub` as
-/// notices with the reward (kind "redeem" for automations, `{{ reward }}`). Runs until `stop`;
-/// waits while not signed in, reconnects after a failure.
+/// What's read from Twitch's EventSub while signed in to Twitch officially (type, version).
+/// Follows, subscriptions and cheers come through the guest chat too (twitch.rs), which keeps
+/// reading whether signed in or not: see [`Backstop`] and [`twitch_follows_official`].
+const TWITCH_EVENTS: &[(&str, &str)] = &[
+    ("channel.channel_points_custom_reward_redemption.add", "1"),
+    ("channel.follow", "2"),
+    ("channel.subscribe", "1"),
+    ("channel.subscription.gift", "1"),
+    ("channel.subscription.message", "1"),
+    ("channel.cheer", "1"),
+];
+
+/// The Twitch login whose follows EventSub is bringing now.
+static TWITCH_FOLLOWS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Whether EventSub is bringing `login`'s follows now (named, the moment they happen): the
+/// guest chat's follow watcher, which only sees the public count change, stands down for it.
+pub fn twitch_follows_official(login: &str) -> bool {
+    TWITCH_FOLLOWS.lock().unwrap_or_else(|e| e.into_inner()).as_deref().is_some_and(|l| l.eq_ignore_ascii_case(login))
+}
+
+/// Clears [`TWITCH_FOLLOWS`] however the EventSub connection ends.
+struct FollowsOfficial;
+
+impl Drop for FollowsOfficial {
+    fn drop(&mut self) {
+        *TWITCH_FOLLOWS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Channel-points redemptions, follows, subscriptions (new, renewed, gifted) and cheers, read
+/// while signed in to Twitch officially, into `hub` (redemptions as notices with the reward:
+/// kind "redeem" for automations, `{{ reward }}`). Runs until `stop`; waits while not signed
+/// in, reconnects after a failure.
 pub fn watch_twitch_events(hub: crate::Hub, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::Ordering;
     while !stop.load(Ordering::Acquire) {
@@ -463,11 +495,15 @@ fn twitch_events(hub: &crate::Hub, stop: &std::sync::atomic::AtomicBool) -> Resu
     use std::sync::atomic::Ordering;
     use tungstenite::Message;
     let (me, login) = oauth::account("twitch").ok_or("not signed in")?;
+    let channel = crate::Channel { platform: "twitch".into(), channel: login.clone() };
+    let mut backstop = Backstop::new(hub.clone(), channel.clone());
+    let _follows = FollowsOfficial;
     let mut url = "wss://eventsub.wss.twitch.tv/ws".to_string();
     'connect: loop {
         let mut socket = net::connect(&url, std::time::Duration::from_millis(500))?;
         let mut alive = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
+            backstop.tick();
             // Twitch sends a keepalive at least every 10 s: silence means the link is gone
             if alive.elapsed() > std::time::Duration::from_secs(30) {
                 return Err("Twitch went quiet".into());
@@ -479,22 +515,48 @@ fn twitch_events(hub: &crate::Hub, stop: &std::sync::atomic::AtomicBool) -> Resu
             match v["metadata"]["message_type"].as_str() {
                 Some("session_welcome") if url.ends_with("/ws") => {
                     let session = v["payload"]["session"]["id"].as_str().unwrap_or("").to_string();
-                    call(
-                        "twitch",
-                        "POST",
-                        &format!("{HELIX}/eventsub/subscriptions"),
-                        Some(json!({
-                            "type": "channel.channel_points_custom_reward_redemption.add",
-                            "version": "1",
-                            "condition": {"broadcaster_user_id": me},
-                            "transport": {"method": "websocket", "session_id": session},
-                        })),
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "couldn't listen for redemptions ({e}): sign in to Twitch again for the newer permissions"
-                        )
-                    })?;
+                    let mut missing = Vec::new();
+                    for (kind, version) in TWITCH_EVENTS {
+                        let mut condition = json!({"broadcaster_user_id": me});
+                        if *kind == "channel.follow" {
+                            condition["moderator_user_id"] = json!(me);
+                        }
+                        let asked = call(
+                            "twitch",
+                            "POST",
+                            &format!("{HELIX}/eventsub/subscriptions"),
+                            Some(json!({
+                                "type": kind,
+                                "version": version,
+                                "condition": condition,
+                                "transport": {"method": "websocket", "session_id": session},
+                            })),
+                        );
+                        match asked {
+                            Ok(_) if *kind == "channel.follow" => {
+                                *TWITCH_FOLLOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(login.clone())
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::debug!(kind, %e, "Twitch EventSub subscription");
+                                missing.push(*kind);
+                            }
+                        }
+                    }
+                    // signed in before Lightair asked for these permissions: what's allowed is
+                    // read, the rest comes through the guest chat alone
+                    if missing.len() == TWITCH_EVENTS.len() {
+                        return Err(
+                            "couldn't listen for Twitch events: sign in to Twitch again for the newer permissions"
+                                .into(),
+                        );
+                    }
+                    if !missing.is_empty() {
+                        tracing::warn!(
+                            ?missing,
+                            "some Twitch events come through the guest chat only: sign in to Twitch again for the newer permissions"
+                        );
+                    }
                 }
                 Some("session_reconnect") => {
                     url = v["payload"]["session"]["reconnect_url"]
@@ -504,17 +566,204 @@ fn twitch_events(hub: &crate::Hub, stop: &std::sync::atomic::AtomicBool) -> Resu
                     continue 'connect;
                 }
                 Some("notification") => {
-                    if let Some(e) = redemption(&v["payload"]["event"], &login) {
-                        hub.inject(crate::Channel { platform: "twitch".into(), channel: login.clone() }, e);
+                    let ev = &v["payload"]["event"];
+                    let id = v["metadata"]["message_id"].as_str().unwrap_or("");
+                    match v["metadata"]["subscription_type"].as_str().unwrap_or("") {
+                        "channel.channel_points_custom_reward_redemption.add" => {
+                            if let Some(e) = redemption(ev, &login) {
+                                hub.inject(channel.clone(), e);
+                            }
+                        }
+                        // the guest chat has no follows of its own: these go straight in
+                        "channel.follow" => {
+                            if let Some(e) = twitch_event("channel.follow", ev, id, &login) {
+                                hub.inject(channel.clone(), e);
+                            }
+                        }
+                        kind => {
+                            if let Some(e) = twitch_event(kind, ev, id, &login) {
+                                backstop.offer(e);
+                            }
+                        }
                     }
                 }
-                Some("revocation") => return Err("Twitch stopped sending redemptions".into()),
+                Some("revocation") => return Err("Twitch stopped sending events".into()),
                 _ => {}
             }
         }
         let _ = socket.close(None);
         return Ok(());
     }
+}
+
+/// How long a subscription or cheer from EventSub waits for the guest chat's copy of it.
+const BACKSTOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// EventSub's subscriptions and cheers, which the guest chat brings too (with the cheer's
+/// emotes, the subscriber's badges and colour). The guest chat's copy is the one kept: one from
+/// EventSub is dropped when the chat brought it already, or does within [`BACKSTOP_WAIT`], and
+/// goes in otherwise (the guest chat down, or not reading this channel).
+struct Backstop {
+    hub: crate::Hub,
+    channel: crate::Channel,
+    waiting: Vec<(std::time::Instant, crate::ChatEvent)>,
+    /// The hub's numbers of the guest chat's events already matched to one from EventSub.
+    matched: std::collections::VecDeque<u64>,
+}
+
+impl Backstop {
+    fn new(hub: crate::Hub, channel: crate::Channel) -> Backstop {
+        Backstop { hub, channel, waiting: Vec::new(), matched: Default::default() }
+    }
+
+    fn offer(&mut self, e: crate::ChatEvent) {
+        if !self.found(&e) {
+            self.waiting.push((std::time::Instant::now() + BACKSTOP_WAIT, e));
+        }
+    }
+
+    /// Settles the events whose wait is over.
+    fn tick(&mut self) {
+        let now = std::time::Instant::now();
+        if !self.waiting.iter().any(|(until, _)| *until <= now) {
+            return;
+        }
+        let (due, wait): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.waiting).into_iter().partition(|(until, _)| *until <= now);
+        self.waiting = wait;
+        for (_, e) in due {
+            self.settle(e);
+        }
+    }
+
+    fn settle(&mut self, e: crate::ChatEvent) {
+        if !self.found(&e) {
+            self.hub.inject(self.channel.clone(), e);
+        }
+    }
+
+    /// Whether the guest chat brought `e` (marking its copy matched).
+    fn found(&mut self, e: &crate::ChatEvent) -> bool {
+        let copy = self
+            .hub
+            .history()
+            .into_iter()
+            .rev()
+            .find(|c| !self.matched.contains(&c.id) && from_guest_chat(c) && same_twitch_event(e, c));
+        let Some(copy) = copy else { return false };
+        self.matched.push_back(copy.id);
+        while self.matched.len() > 200 {
+            self.matched.pop_front();
+        }
+        true
+    }
+}
+
+impl Drop for Backstop {
+    /// The connection ended: what's still waiting is settled now rather than lost.
+    fn drop(&mut self) {
+        for (_, e) in std::mem::take(&mut self.waiting) {
+            self.settle(e);
+        }
+    }
+}
+
+/// Read by the guest chat: Twitch, not made up, and not one EventSub brought (those have no
+/// colour or badges and carry EventSub's own id, which the chat's never are).
+fn from_guest_chat(e: &crate::ChatEvent) -> bool {
+    e.platform == "twitch" && !e.test && !e.native_id.as_deref().is_some_and(|id| id.starts_with(EVENTSUB_ID))
+}
+
+/// What the native id of an event EventSub brought starts with.
+const EVENTSUB_ID: &str = "eventsub:";
+
+/// The same subscription or cheer: its kind, the same person (or both anonymous), the same bits,
+/// within a minute.
+fn same_twitch_event(e: &crate::ChatEvent, c: &crate::ChatEvent) -> bool {
+    let id = |e: &crate::ChatEvent| e.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+    let login = |e: &crate::ChatEvent| e.user.as_ref().map(|u| u.login.clone()).unwrap_or_default();
+    let person = match id(e).as_str() {
+        // the chat's anonymous gifter and cheerer ("ananonymousgifter", "ananonymouscheerer")
+        "" => login(c).starts_with("ananonymous"),
+        mine => id(c) == mine,
+    };
+    let bits = |e: &crate::ChatEvent| e.paid.as_ref().map(|p| p.amount);
+    c.alert_kind() == e.alert_kind()
+        && e.alert_kind().is_some()
+        && person
+        && (e.alert_kind() != Some("cheer") || bits(c) == bits(e))
+        && (c.ts_ms - e.ts_ms).abs() <= 60_000
+}
+
+/// A follow, subscription or cheer from EventSub (`id`: its message id), as the guest chat
+/// brings it (`None` for a gifted subscription's recipient: the gift's own event says it).
+fn twitch_event(kind: &str, ev: &Value, id: &str, channel: &str) -> Option<crate::ChatEvent> {
+    use crate::{ChatEvent, Kind, Paid, User};
+    let str_of = |k: &str| ev[k].as_str().unwrap_or("").to_string();
+    let anonymous = ev["is_anonymous"].as_bool() == Some(true) || ev["user_id"].as_str().is_none();
+    let user = if anonymous {
+        User { display_name: "Anonymous".into(), ..Default::default() }
+    } else {
+        let name = str_of("user_name");
+        User {
+            id: str_of("user_id"),
+            login: str_of("user_login"),
+            display_name: if name.is_empty() { str_of("user_login") } else { name },
+            ..Default::default()
+        }
+    };
+    let name = user.display_name.clone();
+    let tier = match ev["tier"].as_str() {
+        Some("2000") => "Tier 2",
+        Some("3000") => "Tier 3",
+        _ => "Tier 1",
+    };
+    let mut e = match kind {
+        "channel.follow" => ChatEvent::new("twitch", channel, Kind::Follow),
+        "channel.subscribe" => {
+            if ev["is_gift"].as_bool() == Some(true) {
+                return None;
+            }
+            let mut e = ChatEvent::new("twitch", channel, Kind::Membership);
+            e.headline = Some(format!("{name} subscribed at {tier}"));
+            e
+        }
+        "channel.subscription.message" => {
+            let months = ev["cumulative_months"].as_u64().unwrap_or(1);
+            let message = &ev["message"];
+            let text = message["text"].as_str().unwrap_or("");
+            let emotes: Vec<String> = message["emotes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| Some(format!("{}:{}-{}", m["id"].as_str()?, m["begin"].as_u64()?, m["end"].as_u64()?)))
+                .collect();
+            let mut e = ChatEvent::new("twitch", channel, Kind::Membership).with_fragments(crate::twitch::fragments(
+                text,
+                Some(&emotes.join("/")),
+                0,
+            ));
+            e.headline = Some(format!("{name} subscribed at {tier} for {months} months"));
+            e
+        }
+        "channel.subscription.gift" => {
+            let n = ev["total"].as_u64().unwrap_or(1);
+            let mut e = ChatEvent::new("twitch", channel, Kind::Membership);
+            e.headline = Some(format!("{name} gifted {n} {tier} sub{}", if n == 1 { "" } else { "s" }));
+            e
+        }
+        "channel.cheer" => {
+            let bits = ev["bits"].as_u64()? as f64;
+            let mut e = ChatEvent::new("twitch", channel, Kind::Paid)
+                .with_fragments(crate::event::text_fragments(ev["message"].as_str().unwrap_or("")));
+            e.paid = Some(Paid { display: format!("{bits} bits"), amount: bits, currency: "BITS".into() });
+            e
+        }
+        _ => return None,
+    };
+    e.user = Some(user);
+    e.native_id = Some(format!("{EVENTSUB_ID}{id}"));
+    Some(e)
 }
 
 /// A redemption → a notice with the reward as its "payment" in channel points.

@@ -1,7 +1,9 @@
 //! Twitch chat, read anonymously (no login, no app registration): Twitch's chat over a
 //! WebSocket as a guest (`justinfan…`), with tags (emotes, badges, colours, bits, replies) and
 //! commands (subs, raids, deletions, timeouts). Sending needs an account (EventSub and Helix with
-//! the user's token: docs/plans/live-integrations.md, 2.1).
+//! the user's token: docs/plans/live-integrations.md, 2.1). Signed in to Twitch officially, its
+//! EventSub brings follows, subscriptions and cheers too (official.rs): this reader keeps going
+//! beside it, and its copy of a subscription or cheer is the one kept.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,7 +122,9 @@ fn gql(query: &str, token: Option<&str>) -> Result<serde_json::Value, String> {
 }
 
 /// New followers: the public count, checked every 20 s; names when the channel's own session
-/// (signed in to Twitch in Lightair) may see them, else "Someone".
+/// (signed in to Twitch in Lightair) may see them, else "Someone". Quiet while EventSub brings
+/// this channel's follows (signed in to it officially), which keeps the names it has seen up to
+/// date so none comes twice once it speaks again.
 fn follows(sink: &Sink, login: &str, stop: &AtomicBool) {
     let count_q = format!("query{{user(login:\"{login}\"){{followers(first:1){{totalCount}}}}}}");
     let names_q =
@@ -164,6 +168,9 @@ fn follows(sink: &Sink, login: &str, stop: &AtomicBool) {
                     });
                 }
             }
+        }
+        if crate::official::twitch_follows_official(login) {
+            continue;
         }
         let new = (now - before) as usize;
         let people: Vec<User> = if named.is_empty() {
@@ -325,7 +332,7 @@ fn user(tags: &HashMap<String, String>) -> User {
 
 /// The message with its emotes: `emotes=25:0-4,6-10/1902:12-16` (character positions in the
 /// whole trailing text; `offset` characters of it come before `text`).
-fn fragments(text: &str, emotes: Option<&str>, offset: usize) -> Vec<Fragment> {
+pub(crate) fn fragments(text: &str, emotes: Option<&str>, offset: usize) -> Vec<Fragment> {
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     for e in emotes.unwrap_or("").split('/').filter(|e| !e.is_empty()) {
         let Some((id, ranges)) = e.split_once(':') else { continue };
