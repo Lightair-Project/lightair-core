@@ -60,6 +60,10 @@ pub(crate) struct Shared {
     queues: Mutex<HashMap<String, Queue>>,
     /// Widgets showing their placeholder (set up in the Inspector), with the samples they show.
     placeholders: Mutex<HashMap<String, Vec<ChatEvent>>>,
+    /// The tests sent to one widget only, the newest last (for whatever draws it besides its page).
+    tested: Mutex<HashMap<String, VecDeque<ChatEvent>>>,
+    /// Changes whenever a placeholder or a widget's own tests do.
+    extras: AtomicU64,
     icons: Mutex<Option<Icons>>,
     next_conn: AtomicU64,
     /// Files pages may load besides their settings' (sounds automations play).
@@ -77,6 +81,18 @@ pub(crate) struct Shared {
     /// overlay the page is.
     message: Mutex<Option<MessageHook>>,
 }
+
+/// What a widget shows besides the chat hub's events ([`Widgets::extras`]).
+#[derive(Debug, Clone, Default)]
+pub struct Extras {
+    /// Its placeholder's samples, while it's on.
+    pub placeholder: Option<Vec<ChatEvent>>,
+    /// The tests sent to it alone, oldest first.
+    pub tested: Vec<ChatEvent>,
+}
+
+/// Tests for one widget kept for whatever draws it besides its page.
+const MAX_TESTED: usize = 50;
 
 pub type PointsHook = Box<dyn Fn(&str, &str, &str, f64) -> Option<f64> + Send + Sync>;
 
@@ -112,6 +128,8 @@ impl Widgets {
             sessions: Mutex::new(HashMap::new()),
             queues: Mutex::new(HashMap::new()),
             placeholders: Mutex::new(HashMap::new()),
+            tested: Mutex::new(HashMap::new()),
+            extras: AtomicU64::new(0),
             icons: Mutex::new(None),
             next_conn: AtomicU64::new(1),
             files: Mutex::new(Default::default()),
@@ -191,6 +209,7 @@ impl Widgets {
             }
             *instances = next;
             self.shared.placeholders.lock().retain(|id, _| instances.contains_key(id));
+            self.shared.tested.lock().retain(|id, _| instances.contains_key(id));
         }
         for id in changed {
             let Some(values) = self.shared.values(&id) else { continue };
@@ -224,7 +243,31 @@ impl Widgets {
     /// widget, automation or panel sees it.
     pub fn test_widget(&self, id: &str, kind: &str, platform: &str) {
         let e = crate::test_events::make(kind, platform);
+        {
+            let mut tested = self.shared.tested.lock();
+            let kept = tested.entry(id.to_string()).or_default();
+            kept.push_back(e.clone());
+            while kept.len() > MAX_TESTED {
+                kept.pop_front();
+            }
+        }
+        self.shared.extras.fetch_add(1, Ordering::Relaxed);
         self.shared.feed(&e, &|i: &str| i == id, false);
+    }
+
+    /// What a widget shows besides the chat hub's events, for whatever draws it without its page
+    /// (the compositor's own widgets): its placeholder's samples while it's on, and the tests sent
+    /// to it alone.
+    pub fn extras(&self, id: &str) -> Extras {
+        Extras {
+            placeholder: self.shared.placeholders.lock().get(id).cloned(),
+            tested: self.shared.tested.lock().get(id).map(|t| t.iter().cloned().collect()).unwrap_or_default(),
+        }
+    }
+
+    /// A number that changes whenever any widget's [`Widgets::extras`] do.
+    pub fn extras_serial(&self) -> u64 {
+        self.shared.extras.load(Ordering::Relaxed)
     }
 
     /// Shows a widget's placeholder (samples of what it shows, held on screen while it's set
@@ -246,6 +289,7 @@ impl Widgets {
                 events
             }
         };
+        self.shared.extras.fetch_add(1, Ordering::Relaxed);
         self.shared.send_to(id, &json!({"type": "placeholder", "on": on, "samples": events}).to_string());
     }
 

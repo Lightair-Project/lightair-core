@@ -204,8 +204,18 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
                 .rev()
                 .take(max)
                 .map(|e| {
-                    let body = if e.text.is_empty() { e.headline.clone().unwrap_or_default() } else { e.text.clone() };
-                    format!("{}: {body}", e.name())
+                    if !e.text.is_empty() {
+                        return format!("{}: {}", e.name(), e.text);
+                    }
+                    // an event with nothing said: its line as the page writes it
+                    match (&e.headline, &e.kind) {
+                        (Some(h), _) => format!("{}: {h}", e.name()),
+                        (None, lightair_live::Kind::Follow) => format!("{} followed", e.name()),
+                        (None, lightair_live::Kind::Raid { viewers }) => {
+                            format!("{} is raiding with {viewers} viewers", e.name())
+                        }
+                        _ => format!("{}:", e.name()),
+                    }
                 })
                 .collect();
             // newest at the bottom (or the top), as many as fit

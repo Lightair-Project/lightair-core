@@ -43,13 +43,15 @@ pub fn for_widget(kind: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 /// What a widget of `kind` shows while its placeholder is on (the events it would get): one of
-/// each test it reacts to, a few chat lines for a chat box, a message for the featured message.
+/// each test it reacts to, a few chat lines for a chat box, a message for the featured message,
+/// alerts for a label (its latest follow, sub…).
 /// Widgets that show live data rather than events make up their own.
 pub fn samples(kind: &str, platform: &str) -> Vec<ChatEvent> {
     let mut kinds: Vec<&str> = for_widget(kind).iter().map(|(k, _)| *k).filter(|k| *k != "vote").collect();
     match kind {
         "chat-box" => drop(kinds.splice(1..1, ["message", "message"])),
         "featured" => kinds.push("message"),
+        "label" => kinds = ALERTS.iter().map(|(k, _)| *k).collect(),
         _ => {}
     }
     kinds.into_iter().map(|k| make(k, platform)).collect()
@@ -75,6 +77,9 @@ fn emote(i: usize) -> Fragment {
     let (code, image) = EMOTES[i % EMOTES.len()];
     Fragment::Emote { provider: "lightair".into(), id: code.into(), code: code.into(), image: image.into() }
 }
+
+/// Where test events' own ids start (far above any the hub gives).
+const TEST_IDS: u64 = 1 << 62;
 
 const NAMES: &[&str] = &["NightOwl", "pixel_pat", "Mochi", "TurboTaco", "Sora", "lumen", "Kitsune", "Bramble"];
 const LINES: &[&str] = &[
@@ -124,6 +129,9 @@ pub fn make(kind: &str, platform: &str) -> ChatEvent {
     e.paid = paid;
     e.headline = headline;
     e.native_id = Some(format!("test-{n}"));
+    // an id of its own (the hub gives one of its own to those it carries; tests for one widget
+    // and samples keep this, so whatever tells events apart by id can)
+    e.id = TEST_IDS + n as u64;
     e.test = true;
     e
 }

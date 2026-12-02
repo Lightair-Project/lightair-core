@@ -19,7 +19,7 @@ pub mod test_events;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use server::{Icons, PORT, Widgets};
+pub use server::{Extras, Icons, PORT, Widgets};
 
 /// The scheme a widget's web page object loads (`lightair-widget://<id>?key=<key>`): resolved to
 /// the server's address when the page opens (the port can differ between runs).
