@@ -64,6 +64,8 @@ pub(crate) struct Shared {
     tested: Mutex<HashMap<String, VecDeque<ChatEvent>>>,
     /// Changes whenever a placeholder or a widget's own tests do.
     extras: AtomicU64,
+    /// What each widget's page listens to (`lightair.on` names it registered), as it last said.
+    listens: Mutex<HashMap<String, Vec<String>>>,
     icons: Mutex<Option<Icons>>,
     next_conn: AtomicU64,
     /// Files pages may load besides their settings' (sounds automations play).
@@ -130,6 +132,7 @@ impl Widgets {
             placeholders: Mutex::new(HashMap::new()),
             tested: Mutex::new(HashMap::new()),
             extras: AtomicU64::new(0),
+            listens: Mutex::new(HashMap::new()),
             icons: Mutex::new(None),
             next_conn: AtomicU64::new(1),
             files: Mutex::new(Default::default()),
@@ -210,6 +213,7 @@ impl Widgets {
             *instances = next;
             self.shared.placeholders.lock().retain(|id, _| instances.contains_key(id));
             self.shared.tested.lock().retain(|id, _| instances.contains_key(id));
+            self.shared.listens.lock().retain(|id, _| instances.contains_key(id));
         }
         for id in changed {
             let Some(values) = self.shared.values(&id) else { continue };
@@ -263,6 +267,12 @@ impl Widgets {
             placeholder: self.shared.placeholders.lock().get(id).cloned(),
             tested: self.shared.tested.lock().get(id).map(|t| t.iter().cloned().collect()).unwrap_or_default(),
         }
+    }
+
+    /// What a widget's page listens to ("event", "alert", "data"…), as its page last said: `None`
+    /// until a page of it has loaded.
+    pub fn listens(&self, id: &str) -> Option<Vec<String>> {
+        self.shared.listens.lock().get(id).cloned()
     }
 
     /// A number that changes whenever any widget's [`Widgets::extras`] do.
@@ -577,6 +587,7 @@ impl Shared {
         json!({
             "type": "load",
             "id": id,
+            "kind": instance.as_ref().map(|i| i.kind.as_str()),
             "fields": self.values(id).unwrap_or_default(),
             "session": self.session_for(id),
             "recents": recents,
@@ -803,6 +814,12 @@ fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, instance: &str) -> i
                     let Ok(m) = serde_json::from_str::<Value>(t.as_str()) else { continue };
                     match m["type"].as_str() {
                         Some("done") => shared.done(instance),
+                        Some("listens") => {
+                            let on = m["on"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect());
+                            shared.listens.lock().insert(instance.to_string(), on.unwrap_or_default());
+                        }
                         Some("message") => {
                             if let Some(hook) = shared.message.lock().as_ref() {
                                 hook(instance, m.get("message").cloned().unwrap_or(Value::Null));

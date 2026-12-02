@@ -4,6 +4,12 @@
 (function () {
   var L = window.lightair;
   function fire(name, detail) { document.dispatchEvent(new CustomEvent(name, { detail: detail })); }
+  // what the widget listens for, told to Lightair (its Inspector offers tests by it)
+  var add = document.addEventListener;
+  document.addEventListener = function (type) {
+    if (type === 'onEventReceived') L.hears('event');
+    return add.apply(this, arguments);
+  };
   function name(e) { return e.user ? e.user.display_name : ''; }
   function login(e) { return e.user ? (e.user.login || e.user.display_name) : ''; }
   function amountOf(e) {
@@ -34,7 +40,7 @@
         isTest: !!e.test, _id: String(e.id) }]
     };
   }
-  L.on('load', function () { fire('onLoad', L.fields); });
-  L.on('event', function (e) { var t = translate(e); if (t) fire('onEventReceived', t); });
-  L.on('fields', function () { location.reload(); });
+  L.adapt('load', function () { fire('onLoad', L.fields); });
+  L.adapt('event', function (e) { var t = translate(e); if (t) fire('onEventReceived', t); });
+  L.adapt('fields', function () { location.reload(); });
 })();

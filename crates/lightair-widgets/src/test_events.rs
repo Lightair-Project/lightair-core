@@ -49,7 +49,8 @@ pub fn for_widget(kind: &str) -> &'static [(&'static str, &'static str)] {
 pub fn samples(kind: &str, platform: &str) -> Vec<ChatEvent> {
     let mut kinds: Vec<&str> = for_widget(kind).iter().map(|(k, _)| *k).filter(|k| *k != "vote").collect();
     match kind {
-        "chat-box" => drop(kinds.splice(1..1, ["message", "message"])),
+        // (a page of its own: chat lines too, for chat widgets)
+        "chat-box" | "custom" => drop(kinds.splice(1..1, ["message", "message"])),
         "featured" => kinds.push("message"),
         "label" => kinds = ALERTS.iter().map(|(k, _)| *k).collect(),
         _ => {}
@@ -71,8 +72,9 @@ fn emote(i: usize) -> Fragment {
     Fragment::Emote { provider: "lightair".into(), id: code.into(), code: code.into(), image }
 }
 
-/// Where test events' own ids start (far above any the hub gives).
-const TEST_IDS: u64 = 1 << 62;
+/// Where test events' own ids start: far above any the hub gives, and below 2^53, so a page's
+/// script (whose numbers are doubles) still tells them apart.
+const TEST_IDS: u64 = 1 << 52;
 
 const NAMES: &[&str] = &["NightOwl", "pixel_pat", "Mochi", "TurboTaco", "Sora", "lumen", "Kitsune", "Bramble"];
 const LINES: &[&str] = &[

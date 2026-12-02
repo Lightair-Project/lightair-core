@@ -4,6 +4,13 @@
 (function () {
   var L = window.lightair;
   function fire(name, detail) { window.dispatchEvent(new CustomEvent(name, { detail: detail })); }
+  // what the widget listens for, told to Lightair (its Inspector offers tests by it)
+  var add = window.addEventListener;
+  window.addEventListener = function (type) {
+    if (type === 'onEventReceived') L.hears('event');
+    if (type === 'onSessionUpdate') L.hears('session');
+    return add.apply(this, arguments);
+  };
   function name(e) { return e.user ? e.user.display_name : ''; }
   function login(e) { return e.user ? (e.user.login || e.user.display_name) : ''; }
   function amountOf(e) {
@@ -85,7 +92,7 @@
     setField: function () {},
     getOverlayStatus: function () { return Promise.resolve({ isEditorMode: false, muted: false }); }
   };
-  L.on('load', function () {
+  L.adapt('load', function () {
     fire('onWidgetLoad', {
       channel: { username: '', apiToken: '', id: '', providerId: '', avatar: '' },
       currency: { code: 'USD', name: 'U.S. Dollar', symbol: '$' },
@@ -95,8 +102,8 @@
       overlay: { isEditorMode: false, muted: false }
     });
   });
-  L.on('event', function (e) { var t = translate(e); if (t) fire('onEventReceived', t); });
-  L.on('session', function (s) { fire('onSessionUpdate', { session: session(s) }); });
-  L.on('button', function (n) { fire('onEventReceived', { listener: 'widget-button', event: { field: n, value: '' } }); });
-  L.on('fields', function () { location.reload(); });
+  L.adapt('event', function (e) { var t = translate(e); if (t) fire('onEventReceived', t); });
+  L.adapt('session', function (s) { fire('onSessionUpdate', { session: session(s) }); });
+  L.adapt('button', function (n) { fire('onEventReceived', { listener: 'widget-button', event: { field: n, value: '' } }); });
+  L.adapt('fields', function () { location.reload(); });
 })();
