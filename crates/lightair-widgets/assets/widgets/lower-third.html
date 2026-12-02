@@ -29,6 +29,8 @@
   var timer = null;
   function shown() {
     var st = lightair.storage || {};
+    // the placeholder: on screen, whatever its buttons said, while it's set up
+    if (lightair.placeholder) return true;
     if (st.shown === undefined) return !!lightair.fields.showOnLoad;
     return !!st.shown;
   }
@@ -45,12 +47,12 @@
     lt.className = (f.style || 'bar') + (on ? '' : ' gone');
     clearTimeout(timer);
     var secs = Number(f.autoHide) || 0;
-    if (on && secs > 0) {
+    if (on && secs > 0 && !lightair.placeholder) {
       var since = (lightair.storage || {}).shownAt || Date.now();
       var left = Math.max(0, since + secs * 1000 - Date.now());
       timer = setTimeout(function () { lt.className = (f.style || 'bar') + ' gone'; }, left);
     }
   }
-  lightair.on('load', draw).on('fields', draw).on('storage', draw);
+  lightair.on('load', draw).on('fields', draw).on('storage', draw).on('placeholder', draw);
 </script>
 </body></html>

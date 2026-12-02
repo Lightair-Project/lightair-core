@@ -45,7 +45,7 @@
     var who = e.user ? (e.user.login || e.user.display_name || '').toLowerCase() : '';
     return bots.indexOf(who) >= 0;
   }
-  function add(e) {
+  function add(e, sample) {
     var f = lightair.fields, k = lightair.kindOf(e);
     var t = e.kind && e.kind.type;
     if (t === 'deletion') {
@@ -57,7 +57,7 @@
     if (k !== 'message' && !(f.showEvents && (k === 'paid' || k === 'cheer' || k === 'sub' || k === 'raid' || k === 'follow'))) return;
     if (e.deleted || hidden(e)) return;
     var el = document.createElement('div');
-    el.className = 'm' + (k === 'paid' || k === 'cheer' ? ' paid' : k !== 'message' ? ' notice' : '');
+    el.className = 'm' + (k === 'paid' || k === 'cheer' ? ' paid' : k !== 'message' ? ' notice' : '') + (sample === true ? ' sample' : '');
     el.dataset.id = e.native_id || '';
     el.dataset.user = e.user ? e.user.id : '';
     var html = '';
@@ -76,13 +76,20 @@
     list.appendChild(el);
     while (list.children.length > Math.max(1, +f.maxMessages || 30)) list.firstChild.remove();
     var after = +f.hideAfter || 0;
-    if (after > 0) setTimeout(function () { el.classList.add('gone'); setTimeout(function () { el.remove(); }, 700); }, after * 1000);
+    if (after > 0 && sample !== true) setTimeout(function () { el.classList.add('gone'); setTimeout(function () { el.remove(); }, 700); }, after * 1000);
+  }
+  // the placeholder: sample lines drawn with its settings, kept until it's turned off
+  function placeholder() {
+    Array.prototype.forEach.call(list.querySelectorAll('.sample'), function (el) { el.remove(); });
+    if (lightair.placeholder) lightair.samples.forEach(function (e) { add(e, true); });
   }
   lightair.on('load', function () {
     style(lightair.fields);
-    if (!(+lightair.fields.hideAfter > 0)) lightair.recents.slice(-(+lightair.fields.maxMessages || 30)).forEach(add);
+    if (!(+lightair.fields.hideAfter > 0)) lightair.recents.slice(-(+lightair.fields.maxMessages || 30)).forEach(function (e) { add(e); });
+    placeholder();
   });
-  lightair.on('fields', function (f) { style(f); });
-  lightair.on('event', add);
+  lightair.on('fields', function (f) { style(f); placeholder(); });
+  lightair.on('placeholder', placeholder);
+  lightair.on('event', function (e) { add(e); });
 </script>
 </body></html>

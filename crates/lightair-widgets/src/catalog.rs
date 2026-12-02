@@ -296,6 +296,27 @@ pub fn page(kind: &str) -> Option<&'static str> {
     by_kind(kind).map(|b| b.page)
 }
 
+/// Its page can show a placeholder (`lightair.placeholder`): samples of what it shows, held on
+/// screen while it's set up. The others always show something.
+pub fn has_placeholder(kind: &str) -> bool {
+    matches!(
+        kind,
+        "alert-box"
+            | "chat-box"
+            | "event-list"
+            | "credits"
+            | "emote-wall"
+            | "emote-combo"
+            | "featured"
+            | "lower-third"
+            | "captions"
+            | "now-playing"
+            | "heart-rate"
+            | "leaderboard"
+            | "label"
+    )
+}
+
 /// Alerts wait their turn for it (the host's queue).
 pub fn queues_alerts(kind: &str) -> bool {
     kind == "alert-box"

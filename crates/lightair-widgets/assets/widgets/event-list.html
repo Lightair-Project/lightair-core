@@ -27,19 +27,25 @@
     r.setProperty('--accent', f.accentColor || '#F5A623');
     document.body.className = f.layout === 'row' ? 'row' : '';
   }
-  function add(e, old) {
+  function add(e, old, sample) {
     var f = lightair.fields, k = lightair.kindOf(e);
     if (!ICON[k] || !f[k + 'Show']) return;
     var el = document.createElement('div');
-    el.className = 'e';
+    el.className = 'e' + (sample ? ' sample' : '');
     var amount = k === 'raid' ? e.kind.viewers + ' viewers' : e.paid ? e.paid.display : (k === 'sub' && e.headline && /\d+ months?/.test(e.headline) ? /\d+ months?/.exec(e.headline)[0] : '');
     el.innerHTML = (f.showPlatform ? '<img src="' + lightair.icon(e.platform) + '">' : '') + '<span class="k">' + ICON[k] + '</span><span class="n">' + lightair.escape(e.user ? e.user.display_name : '') + '</span>' + (amount ? '<span class="a">' + lightair.escape(amount) + '</span>' : '');
     if (old) el.style.animation = 'none';
     list.insertBefore(el, list.firstChild);
     while (list.children.length > Math.max(1, +f.maxEvents || 6)) list.lastChild.remove();
   }
-  lightair.on('load', function () { style(lightair.fields); lightair.recents.filter(function (e) { return !e.test; }).forEach(function (e) { add(e, true); }); });
-  lightair.on('fields', style);
+  // the placeholder: sample events drawn with its settings, kept until it's turned off
+  function placeholder() {
+    Array.prototype.forEach.call(list.querySelectorAll('.sample'), function (el) { el.remove(); });
+    if (lightair.placeholder) lightair.samples.forEach(function (e) { add(e, true, true); });
+  }
+  lightair.on('load', function () { style(lightair.fields); lightair.recents.filter(function (e) { return !e.test; }).forEach(function (e) { add(e, true); }); placeholder(); });
+  lightair.on('fields', function (f) { style(f); placeholder(); });
+  lightair.on('placeholder', placeholder);
   lightair.on('event', function (e) { add(e, false); });
 </script>
 </body></html>

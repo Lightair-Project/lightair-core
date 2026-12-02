@@ -24,8 +24,11 @@
     r.setProperty('--bg', f.background || 'rgba(20,20,20,0.85)');
     r.setProperty('--accent', f.accentColor || '#FF3B4A');
   }
+  // the placeholder: a sample message while none is featured, held on screen
+  function sample() { return lightair.placeholder ? lightair.samples[0] : null; }
   function show(e) {
-    var card = document.getElementById('card');
+    var card = document.getElementById('card'), held = !e && sample();
+    if (held) e = held;
     clearTimeout(timer);
     if (!e) { card.classList.remove('on'); return; }
     var f = lightair.fields, name = e.user ? (e.user.display_name || e.user.login) : '';
@@ -33,10 +36,11 @@
     document.getElementById('text').innerHTML = lightair.render(e, '1.4em');
     card.classList.remove('on'); void card.offsetWidth; card.classList.add('on');
     var secs = +f.seconds || 0;
-    if (secs > 0) timer = setTimeout(function () { card.classList.remove('on'); }, secs * 1000);
+    if (secs > 0 && !held) timer = setTimeout(function () { card.classList.remove('on'); }, secs * 1000);
   }
   lightair.on('load', function () { look(); show(lightair.data.featured); });
   lightair.on('fields', look);
+  lightair.on('placeholder', function () { show(lightair.data.featured); });
   lightair.on('data', function (d) { if (d.key === 'featured') show(d.value); });
   lightair.on('button', function (b) { if (b === 'clear') show(null); });
 </script>

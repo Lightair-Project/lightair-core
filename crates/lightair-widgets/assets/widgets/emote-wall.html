@@ -8,8 +8,17 @@
 <script src="/lightair.js"></script>
 </head><body>
 <script>
-  var shown = 0;
-  lightair.on('event', function (e) {
+  var shown = 0, sampling = null;
+  // the placeholder: the sample messages' emotes rise every second while it's on
+  function placeholder() {
+    clearInterval(sampling); sampling = null;
+    if (!lightair.placeholder || !lightair.samples.length) return;
+    var n = 0;
+    sampling = setInterval(function () { rise(lightair.samples[n++ % lightair.samples.length]); }, 1000);
+  }
+  lightair.on('load', placeholder).on('placeholder', placeholder);
+  lightair.on('event', rise);
+  function rise(e) {
     var f = lightair.fields;
     if (lightair.kindOf(e) !== 'message') return;
     var emotes = (e.fragments || []).filter(function (x) { return x.type === 'emote'; }).slice(0, +f.perMessage || 5);
@@ -28,6 +37,6 @@
       shown++;
       setTimeout(function () { img.remove(); shown--; }, (secs + i * 0.15) * 1000 + 100);
     });
-  });
+  }
 </script>
 </body></html>

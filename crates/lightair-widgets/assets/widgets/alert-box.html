@@ -36,15 +36,25 @@
     r.setProperty('--in', f.animation || 'pop');
     box.className = f.layout === 'left' ? 'left' : '';
   }
-  lightair.on('load', function () { style(lightair.fields); });
-  lightair.on('fields', style);
-  var ending = null;
+  lightair.on('load', function () { style(lightair.fields); placeholder(false); });
+  lightair.on('fields', function (f) { style(f); placeholder(false); });
+  lightair.on('placeholder', function () { placeholder(true); });
+  var ending = null, held = false;
   function end() {
     if (!ending) return;
     clearTimeout(ending); ending = null;
     box.classList.remove('show'); box.classList.add('hide');
     var a = document.getElementById('sound'); a.pause();
-    setTimeout(function () { box.classList.remove('hide'); box.style.opacity = 0; lightair.done(); }, 550);
+    setTimeout(function () { box.classList.remove('hide'); box.style.opacity = 0; lightair.done(); placeholder(true); }, 550);
+  }
+  // the placeholder: the first sample its settings show, held on screen without its sound
+  // (a real alert plays over it, and it comes back after)
+  function placeholder(animate) {
+    if (ending) return;
+    var f = lightair.fields;
+    var e = lightair.placeholder && lightair.samples.filter(function (s) { return f[lightair.kindOf(s) + 'Enabled']; })[0];
+    if (e) { show(e, true, animate || !held); held = true; }
+    else if (held) { held = false; box.classList.remove('show'); box.style.opacity = 0; }
   }
   lightair.on('skip', end);
   // automations' sounds
@@ -56,6 +66,13 @@
     if (!f[k + 'Enabled'] || (k === 'paid' && e.paid && e.paid.amount < (+f.paidMin || 0)) || (k === 'cheer' && e.paid && e.paid.amount < (+f.cheerMin || 0))) {
       return lightair.done();
     }
+    held = false;
+    show(e, false, true);
+    ending = setTimeout(end, Math.max(1, +f.duration || 8) * 1000);
+  });
+  // an alert on screen: a sample (the placeholder) plays no sound; `animate` plays its way in
+  function show(e, sample, animate) {
+    var f = lightair.fields, k = lightair.kindOf(e);
     var who = lightair.escape(lightair.format('{name}', e));
     var text = lightair.escape(lightair.format(f[k + 'Text'] || '{name}', e));
     if (who) text = text.replace(who, '<b>' + who + '</b>');
@@ -66,10 +83,13 @@
     else if (img) media.innerHTML = '<img src="' + lightair.file(img) + '">';
     else media.innerHTML = '<div id="badge">' + (BADGES[k] || '✨') + '</div>';
     var snd = f[k + 'Sound'], audio = document.getElementById('sound');
-    if (snd) { audio.src = lightair.file(snd); audio.volume = Math.min(1, (+f.volume || 0) / 100); audio.play().catch(function () {}); }
-    if (f.speak && e.text && (k === 'paid' || k === 'cheer')) lightair.speak(e.text);
-    box.classList.remove('hide'); void box.offsetWidth; box.classList.add('show');
-    ending = setTimeout(end, Math.max(1, +f.duration || 8) * 1000);
-  });
+    if (!sample) {
+      if (snd) { audio.src = lightair.file(snd); audio.volume = Math.min(1, (+f.volume || 0) / 100); audio.play().catch(function () {}); }
+      if (f.speak && e.text && (k === 'paid' || k === 'cheer')) lightair.speak(e.text);
+    }
+    box.classList.remove('hide');
+    if (animate) { box.classList.remove('show'); void box.offsetWidth; box.classList.add('show'); }
+    else box.style.opacity = 1;
+  }
 </script>
 </body></html>

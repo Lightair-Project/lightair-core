@@ -58,6 +58,8 @@ pub(crate) struct Shared {
     /// The same totals, per platform (for widgets that listen to some platforms only).
     sessions: Mutex<HashMap<String, Session>>,
     queues: Mutex<HashMap<String, Queue>>,
+    /// Widgets showing their placeholder (set up in the Inspector), with the samples they show.
+    placeholders: Mutex<HashMap<String, Vec<ChatEvent>>>,
     icons: Mutex<Option<Icons>>,
     next_conn: AtomicU64,
     /// Files pages may load besides their settings' (sounds automations play).
@@ -109,6 +111,7 @@ impl Widgets {
             session: Mutex::new(Session::default()),
             sessions: Mutex::new(HashMap::new()),
             queues: Mutex::new(HashMap::new()),
+            placeholders: Mutex::new(HashMap::new()),
             icons: Mutex::new(None),
             next_conn: AtomicU64::new(1),
             files: Mutex::new(Default::default()),
@@ -187,6 +190,7 @@ impl Widgets {
                 next.insert(i.id.clone(), i);
             }
             *instances = next;
+            self.shared.placeholders.lock().retain(|id, _| instances.contains_key(id));
         }
         for id in changed {
             let Some(values) = self.shared.values(&id) else { continue };
@@ -214,6 +218,48 @@ impl Widgets {
         let e = crate::test_events::make(kind, platform);
         let channel = lightair_live::Channel { platform: platform.into(), channel: "test".into() };
         self.shared.hub.inject(channel, e);
+    }
+
+    /// A test event for one widget only (its Inspector's), as if read from `platform`: no other
+    /// widget, automation or panel sees it.
+    pub fn test_widget(&self, id: &str, kind: &str, platform: &str) {
+        let e = crate::test_events::make(kind, platform);
+        self.shared.feed(&e, &|i: &str| i == id, false);
+    }
+
+    /// Shows a widget's placeholder (samples of what it shows, held on screen while it's set
+    /// up), or stops. Not saved: it lasts until turned off or Lightair quits.
+    pub fn set_placeholder(&self, id: &str, on: bool) {
+        let events = {
+            let mut shown = self.shared.placeholders.lock();
+            if on == shown.contains_key(id) {
+                return;
+            }
+            if !on {
+                shown.remove(id);
+                Vec::new()
+            } else {
+                let Some(i) = self.shared.instances.lock().get(id).cloned() else { return };
+                let platform = i.platforms.first().map_or("twitch", String::as_str);
+                let events = crate::test_events::samples(&i.kind, platform);
+                shown.insert(id.into(), events.clone());
+                events
+            }
+        };
+        self.shared.send_to(id, &json!({"type": "placeholder", "on": on, "samples": events}).to_string());
+    }
+
+    /// Whether a widget's placeholder is showing.
+    pub fn placeholder(&self, id: &str) -> bool {
+        self.shared.placeholders.lock().contains_key(id)
+    }
+
+    /// Turns every placeholder off (going live).
+    pub fn clear_placeholders(&self) {
+        let ids: Vec<String> = self.shared.placeholders.lock().keys().cloned().collect();
+        for id in ids {
+            self.set_placeholder(&id, false);
+        }
     }
 
     /// Shows an event's alert again.
@@ -389,13 +435,19 @@ impl Shared {
     fn event(&self, e: &ChatEvent) {
         let counted = self.session.lock().add(e);
         self.sessions.lock().entry(e.platform.clone()).or_default().add(e);
-        let event = json!({"type": "event", "event": e}).to_string();
-        // each widget that listens to its platform: the event, and its totals when they changed
+        // each widget that listens to its platform
         let hears: HashMap<String, bool> =
             self.instances.lock().iter().map(|(id, i)| (id.clone(), i.hears(&e.platform))).collect();
+        self.feed(e, &|id: &str| hears.get(id).copied().unwrap_or(true), counted);
+    }
+
+    /// An event to the widgets `to` picks: their pages, their totals when they changed
+    /// (`counted`), subathon timers and alert queues.
+    fn feed(&self, e: &ChatEvent, to: &dyn Fn(&str) -> bool, counted: bool) {
+        let event = json!({"type": "event", "event": e}).to_string();
         let mut totals: HashMap<String, String> = HashMap::new();
         for c in self.conns.lock().iter() {
-            if !hears.get(&c.instance).copied().unwrap_or(true) {
+            if !to(&c.instance) {
                 continue;
             }
             let _ = c.tx.send(event.clone());
@@ -414,7 +466,7 @@ impl Shared {
             .instances
             .lock()
             .values()
-            .filter(|i| i.kind == "subathon" && i.hears(&e.platform))
+            .filter(|i| i.kind == "subathon" && to(&i.id))
             .map(|i| i.id.clone())
             .collect();
         for id in timers {
@@ -428,7 +480,7 @@ impl Shared {
             .instances
             .lock()
             .values()
-            .filter(|i| catalog::queues_alerts(&i.kind) && i.hears(&e.platform))
+            .filter(|i| catalog::queues_alerts(&i.kind) && to(&i.id))
             .map(|i| i.id.clone())
             .collect();
         let mut queues = self.queues.lock();
@@ -486,6 +538,7 @@ impl Shared {
             "recents": recents,
             "storage": store::load(&self.store_dir, id),
             "data": self.data.lock().clone(),
+            "placeholder": self.placeholders.lock().get(id),
         })
         .to_string()
     }

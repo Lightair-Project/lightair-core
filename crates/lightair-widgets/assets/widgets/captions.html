@@ -13,6 +13,10 @@
 <script>
   function draw() {
     var f = lightair.fields, c = (lightair.data || {}).captions || {}, r = document.documentElement.style, box = document.getElementById('box');
+    // the placeholder: sample lines while nothing is being said
+    if (lightair.placeholder && !(c.lines || []).length && !c.partial) {
+      c = { lines: [{ text: 'This is how your captions look.', translation: 'Así se ven tus subtítulos.' }], partial: 'And the words still being heard' };
+    }
     r.setProperty('--font', f.font || 'Inter, -apple-system, "Segoe UI", sans-serif');
     r.setProperty('--size', (f.fontSize || 36) + 'px');
     r.setProperty('--text', f.textColor || '#fff');
@@ -26,10 +30,10 @@
     });
     if (c.partial) { var p = document.createElement('div'); p.className = 'partial'; p.textContent = c.partial; box.appendChild(p); }
     var quiet = (Number(f.hideAfter) || 0) * 1000;
-    var stale = quiet > 0 && c.at && Date.now() - c.at > quiet;
+    var stale = quiet > 0 && !lightair.placeholder && c.at && Date.now() - c.at > quiet;
     box.className = (!box.childNodes.length || stale) ? 'gone' : '';
   }
-  lightair.on('load', draw).on('fields', draw).on('data', function (e) { if (e.key === 'captions') draw(); });
+  lightair.on('load', draw).on('fields', draw).on('placeholder', draw).on('data', function (e) { if (e.key === 'captions') draw(); });
   setInterval(draw, 500);
 </script>
 </body></html>

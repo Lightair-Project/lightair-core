@@ -4,6 +4,9 @@
 //   lightair.on('alert', fn)    the alert box's queue: call lightair.done() when it has gone
 //   lightair.on('session'|'fields'|'button'|'storage', fn)
 //   lightair.on('message', fn)  a message from the script plugin whose overlay this is
+//   lightair.on('placeholder', fn)  the placeholder was turned on or off (the Inspector, while
+//                               it's set up): show lightair.samples (events it would get) and
+//                               keep them on screen while lightair.placeholder is true
 //   lightair.send(message)      a message to that script
 (function () {
   var m = location.pathname.match(/^\/w\/([^/]+)/);
@@ -18,6 +21,8 @@
     storage: {},
     recents: [],
     data: {},
+    placeholder: false,
+    samples: [],
     loaded: false,
     on: function (name, fn) {
       (handlers[name] = handlers[name] || []).push(fn);
@@ -106,9 +111,12 @@
           api.storage = msg.storage || {};
           api.recents = msg.recents || [];
           api.data = msg.data || {};
+          api.placeholder = !!msg.placeholder;
+          api.samples = msg.placeholder || [];
           var first = !api.loaded;
           api.loaded = true;
           emit(first ? 'load' : 'reload', api);
+          if (!first) emit('placeholder', api.placeholder);
           break;
         case 'fields': api.fields = msg.fields || {}; emit('fields', api.fields); break;
         case 'reload': location.reload(); break;
@@ -119,6 +127,7 @@
         case 'button': emit('button', msg.name); break;
         case 'message': emit('message', msg.message); break;
         case 'skip': emit('skip'); break;
+        case 'placeholder': api.placeholder = !!msg.on; api.samples = msg.samples || []; emit('placeholder', api.placeholder); break;
         case 'speak': emit('speak', msg.text); break;
         case 'data': api.data[msg.key] = msg.value; emit('data', { key: msg.key, value: msg.value }); break;
         case 'sound': emit('sound', msg); break;

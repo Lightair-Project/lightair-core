@@ -14,7 +14,10 @@
 </head><body><div id="box"><h3 id="t"></h3><div id="rows"></div></div>
 <script>
   function draw() {
-    var f = lightair.fields, r = document.documentElement.style, list = (lightair.data.leaderboard || []).slice(0, +f.count || 5);
+    var f = lightair.fields, r = document.documentElement.style, all = lightair.data.leaderboard || [];
+    // the placeholder: sample viewers while no one has points
+    if (lightair.placeholder && !all.length) all = ['NightOwl', 'pixel_pat', 'Mochi', 'TurboTaco', 'Sora', 'lumen', 'Kitsune', 'Bramble', 'Juniper', 'Comet'].map(function (n, i) { return { name: n, points: 5000 - i * 450 }; });
+    var list = all.slice(0, +f.count || 5);
     r.setProperty('--font', f.font || 'Inter, -apple-system, "Segoe UI", sans-serif');
     r.setProperty('--size', (f.fontSize || 22) + 'px');
     r.setProperty('--text', f.textColor || '#fff');
@@ -25,6 +28,6 @@
       return '<div class="r"><span class="i">' + (i + 1) + '.</span><span class="n">' + lightair.escape(v.name) + '</span><span class="p">' + Math.round(v.points) + '</span></div>';
     }).join('') : '<div class="r">No one yet</div>';
   }
-  lightair.on('load', draw).on('fields', draw).on('data', function (d) { if (d.key === 'leaderboard') draw(); });
+  lightair.on('load', draw).on('fields', draw).on('placeholder', draw).on('data', function (d) { if (d.key === 'leaderboard') draw(); });
 </script>
 </body></html>

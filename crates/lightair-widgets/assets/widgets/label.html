@@ -16,6 +16,8 @@
     r.setProperty('--align', { left: 'flex-start', center: 'center', right: 'flex-end' }[f.align] || 'flex-start');
     r.setProperty('--shadow', f.shadow ? '0 2px 6px rgba(0,0,0,.7)' : 'none');
     var shows = f.shows || 'follow', v = shows === 'top' ? s.top : (s.latest || {})[shows], text;
+    // the placeholder: a sample name and amount while there's none yet
+    if (lightair.placeholder && !v) v = { name: 'NightOwl', display: shows === 'cheer' ? '500 bits' : '$10.00' };
     if (shows.indexOf('count-') === 0) {
       var k = shows.slice(6);
       text = String(f.template || '{count}').replace('{count}', (s.counts || {})[k] || 0).replace('{name}', '').replace('{amount}', '');
@@ -26,6 +28,6 @@
     }
     document.getElementById('t').textContent = text;
   }
-  lightair.on('load', draw).on('fields', draw).on('session', draw);
+  lightair.on('load', draw).on('fields', draw).on('session', draw).on('placeholder', draw);
 </script>
 </body></html>

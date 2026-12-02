@@ -12,6 +12,8 @@
 <script>
   function draw() {
     var f = lightair.fields, r = document.documentElement.style, bpm = (lightair.data || {}).heart_rate;
+    // the placeholder: a sample reading while no monitor sends one
+    if (lightair.placeholder && !bpm) bpm = 72;
     r.setProperty('--font', f.font || 'Inter, -apple-system, "Segoe UI", sans-serif');
     r.setProperty('--size', (f.fontSize || 64) + 'px');
     r.setProperty('--text', f.textColor || '#fff');
@@ -20,6 +22,6 @@
     document.getElementById('bpm').textContent = bpm || '--';
     document.getElementById('unit').textContent = f.unit || 'BPM';
   }
-  lightair.on('load', draw).on('fields', draw).on('data', function (d) { if (d.key === 'heart_rate') draw(); });
+  lightair.on('load', draw).on('fields', draw).on('placeholder', draw).on('data', function (d) { if (d.key === 'heart_rate') draw(); });
 </script>
 </body></html>

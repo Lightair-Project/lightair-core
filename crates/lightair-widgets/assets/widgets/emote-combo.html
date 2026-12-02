@@ -23,15 +23,23 @@
     r.setProperty('--text', f.textColor || '#fff');
     r.setProperty('--accent', f.accentColor || '#FF3B4A');
   }
-  function draw(code, image, n) {
+  function draw(code, image, n, held) {
     var box = document.getElementById('combo');
     document.getElementById('emote').src = image;
     document.getElementById('count').innerHTML = '×' + n + '<span id="word">COMBO</span>';
     box.classList.add('on'); box.classList.remove('bump'); void box.offsetWidth; box.classList.add('bump');
     clearTimeout(hide);
-    hide = setTimeout(function () { box.classList.remove('on'); current = null; }, (+lightair.fields.window || 8) * 1000);
+    hide = held ? null : setTimeout(function () { box.classList.remove('on'); current = null; placeholder(); }, (+lightair.fields.window || 8) * 1000);
   }
-  lightair.on('load', look);
+  // the placeholder: a sample combo held on screen (a real one shows over it)
+  function placeholder() {
+    if (current) return;
+    var e = lightair.placeholder && lightair.samples[0], x = e && (e.fragments || []).filter(function (f) { return f.type === 'emote'; })[0];
+    if (x) draw(x.code, x.image, Math.max(3, +lightair.fields.minimum || 3), true);
+    else { clearTimeout(hide); document.getElementById('combo').classList.remove('on'); }
+  }
+  lightair.on('load', function () { look(); placeholder(); });
+  lightair.on('placeholder', placeholder);
   lightair.on('fields', look);
   lightair.on('event', function (e) {
     if (lightair.kindOf(e) !== 'message' || !e.fragments) return;

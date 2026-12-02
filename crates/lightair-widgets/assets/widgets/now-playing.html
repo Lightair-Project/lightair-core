@@ -18,6 +18,8 @@
 <script>
   function draw() {
     var f = lightair.fields, np = (lightair.data || {}).now_playing, r = document.documentElement.style;
+    // the placeholder: a sample song while nothing plays
+    if (lightair.placeholder && !(np && np.title)) np = { title: 'Song title', artist: 'Artist', album: 'Album' };
     r.setProperty('--font', f.font || 'Inter, -apple-system, "Segoe UI", sans-serif');
     r.setProperty('--size', (f.fontSize || 26) + 'px');
     r.setProperty('--text', f.textColor || '#fff');
@@ -33,6 +35,6 @@
     var art = document.getElementById('art');
     if (f.showArt && np.artwork) { art.src = np.artwork; art.className = ''; } else { art.className = 'none'; }
   }
-  lightair.on('load', draw).on('fields', draw).on('data', function (d) { if (d.key === 'now_playing') draw(); });
+  lightair.on('load', draw).on('fields', draw).on('placeholder', draw).on('data', function (d) { if (d.key === 'now_playing') draw(); });
 </script>
 </body></html>
