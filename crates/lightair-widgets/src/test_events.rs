@@ -57,25 +57,18 @@ pub fn samples(kind: &str, platform: &str) -> Vec<ChatEvent> {
     kinds.into_iter().map(|k| make(k, platform)).collect()
 }
 
-/// Emotes drawn here (no platform's), for test messages: (code, picture).
-const EMOTES: &[(&str, &str)] = &[
-    (
-        "laHype",
-        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23FFC93C'/%3E%3Ccircle cx='22' cy='26' r='5' fill='%23332'/%3E%3Ccircle cx='42' cy='26' r='5' fill='%23332'/%3E%3Cpath d='M16 38q16 18 32 0z' fill='%23332'/%3E%3C/svg%3E",
-    ),
-    (
-        "laLove",
-        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 56 8 32a13 13 0 0 1 24-17 13 13 0 0 1 24 17z' fill='%23FF4A6E'/%3E%3C/svg%3E",
-    ),
-    (
-        "laWow",
-        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%237AD7FF'/%3E%3Ccircle cx='22' cy='25' r='6' fill='%23fff'/%3E%3Ccircle cx='42' cy='25' r='6' fill='%23fff'/%3E%3Ccircle cx='22' cy='25' r='3' fill='%23223'/%3E%3Ccircle cx='42' cy='25' r='3' fill='%23223'/%3E%3Cellipse cx='32' cy='45' rx='7' ry='9' fill='%23223'/%3E%3C/svg%3E",
-    ),
+/// Emotes drawn here (no platform's), for test messages: (code, PNG).
+const EMOTES: &[(&str, &[u8])] = &[
+    ("laHype", include_bytes!("../assets/emotes/laHype.png")),
+    ("laLove", include_bytes!("../assets/emotes/laLove.png")),
+    ("laWow", include_bytes!("../assets/emotes/laWow.png")),
 ];
 
 fn emote(i: usize) -> Fragment {
-    let (code, image) = EMOTES[i % EMOTES.len()];
-    Fragment::Emote { provider: "lightair".into(), id: code.into(), code: code.into(), image: image.into() }
+    use base64::Engine;
+    let (code, png) = EMOTES[i % EMOTES.len()];
+    let image = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+    Fragment::Emote { provider: "lightair".into(), id: code.into(), code: code.into(), image }
 }
 
 /// Where test events' own ids start (far above any the hub gives).

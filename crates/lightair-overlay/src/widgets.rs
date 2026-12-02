@@ -153,6 +153,74 @@ impl Canvas {
     }
 }
 
+/// A chat box's line: who and what they said (an event with nothing said: its line as the page
+/// writes it), wrapped at `width`. A message with emotes, when `emote` gives pictures, is laid
+/// out word by word with the pictures in their places; any other is one run of text.
+fn chat_line(
+    v: &Map<String, Value>,
+    e: &ChatEvent,
+    font: f32,
+    width: f32,
+    emote: Option<EmotePicture>,
+) -> generate::Raster {
+    use lightair_live::{Fragment, Kind};
+    let plain = |s: String| generate::text(&style(v, s, font, width, 0, false));
+    if e.text.is_empty() {
+        return plain(match (&e.headline, &e.kind) {
+            (Some(h), _) => format!("{}: {h}", e.name()),
+            (None, Kind::Follow) => format!("{} followed", e.name()),
+            (None, Kind::Raid { viewers }) => format!("{} is raiding with {viewers} viewers", e.name()),
+            _ => format!("{}:", e.name()),
+        });
+    }
+    let emote = emote.filter(|_| e.fragments.iter().any(|f| matches!(f, Fragment::Emote { .. })));
+    let Some(emote) = emote else { return plain(format!("{}: {}", e.name(), e.text)) };
+    // its pieces: the name, then each word and picture
+    let line_h = (font * 1.2).ceil() as i32;
+    let word = |s: &str| generate::text(&style(v, s.to_string(), font, 4096.0, 0, false));
+    let mut pieces: Vec<(generate::Raster, bool)> = vec![(word(&format!("{}:", e.name())), false)];
+    for f in &e.fragments {
+        let words = match f {
+            Fragment::Emote { code, image, .. } => match emote(image, line_h as u32) {
+                Some(p) => {
+                    pieces.push((p, true));
+                    continue;
+                }
+                None => code.clone(),
+            },
+            Fragment::Text { text } => text.clone(),
+            Fragment::Mention { name } => name.clone(),
+            Fragment::Link { url } => url.clone(),
+        };
+        pieces.extend(words.split_whitespace().map(|w| (word(w), false)));
+    }
+    // laid out in turn, wrapped at `width`; words carry the text's own margin
+    let off = (font * 0.12).round() as i32;
+    let space = (font * 0.28).round() as i32;
+    let (mut x, mut row, mut right) = (0, 0, 0);
+    let mut placed = Vec::with_capacity(pieces.len());
+    for (r, picture) in &pieces {
+        let pw = if *picture { r.size.0 as i32 } else { r.size.0 as i32 - 2 * off };
+        if x > 0 && x + pw > width as i32 {
+            row += 1;
+            x = 0;
+        }
+        placed.push((x, row));
+        right = right.max(x + pw);
+        x += pw + space;
+    }
+    let mut c = Canvas::new((right + 2 * off).max(2) as u32, ((row + 1) * line_h + 2 * off) as u32);
+    for ((r, picture), (x, row)) in pieces.iter().zip(placed) {
+        let top = off + row * line_h;
+        if *picture {
+            c.draw(r, off + x, top + (line_h - r.size.1 as i32) / 2);
+        } else {
+            c.draw(r, x, top - off);
+        }
+    }
+    generate::Raster { rgba: c.px, size: (c.w, c.h) }
+}
+
 fn style(v: &Map<String, Value>, s: String, size: f32, width: f32, align: u8, bold: bool) -> TextStyle {
     TextStyle {
         text: s,
@@ -175,9 +243,17 @@ fn align_of(v: &Map<String, Value>) -> u8 {
     }
 }
 
-/// The widget's picture now: premultiplied RGBA of `size`. Also a key that changes when it
-/// does (to draw it again only then).
+/// An emote's picture at a height in pixels (premultiplied), when it's here: `None` draws its
+/// code instead (the caller draws again once it arrives).
+pub type EmotePicture<'a> = &'a dyn Fn(&str, u32) -> Option<generate::Raster>;
+
+/// The widget's picture now: premultiplied RGBA of `size`, emotes as their codes.
 pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)) {
+    draw_with(i, size, feed, None)
+}
+
+/// [`draw`], with a chat box's emotes as pictures where `emote` has them.
+pub fn draw_with(i: &Instance, size: (u32, u32), feed: &Feed, emote: Option<EmotePicture>) -> (Vec<u8>, (u32, u32)) {
     let v = values(i);
     let (w, h) = (size.0.clamp(16, 2048), size.1.clamp(16, 2048));
     let mut c = Canvas::new(w, h);
@@ -199,30 +275,12 @@ pub fn draw(i: &Instance, size: (u32, u32), feed: &Feed) -> (Vec<u8>, (u32, u32)
                 .filter(|e| !hidden.contains(&e.name().to_lowercase()))
                 .collect();
             let max = num(&v, "maxMessages", 30.0).max(1.0) as usize;
-            let lines: Vec<String> = shown
-                .iter()
-                .rev()
-                .take(max)
-                .map(|e| {
-                    if !e.text.is_empty() {
-                        return format!("{}: {}", e.name(), e.text);
-                    }
-                    // an event with nothing said: its line as the page writes it
-                    match (&e.headline, &e.kind) {
-                        (Some(h), _) => format!("{}: {h}", e.name()),
-                        (None, lightair_live::Kind::Follow) => format!("{} followed", e.name()),
-                        (None, lightair_live::Kind::Raid { viewers }) => {
-                            format!("{} is raiding with {viewers} viewers", e.name())
-                        }
-                        _ => format!("{}:", e.name()),
-                    }
-                })
-                .collect();
+            let width = (w as i32 - 2 * pad) as f32;
             // newest at the bottom (or the top), as many as fit
             let from_top = text(&v, "align") == "top";
             let mut y = if from_top { pad } else { h as i32 - pad };
-            for line in lines {
-                let r = generate::text(&style(&v, line, font, (w as i32 - 2 * pad) as f32, 0, false));
+            for e in shown.iter().rev().take(max) {
+                let r = chat_line(&v, e, font, width, emote);
                 if from_top {
                     if y + r.size.1 as i32 > h as i32 {
                         break;
