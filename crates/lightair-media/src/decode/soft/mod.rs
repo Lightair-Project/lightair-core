@@ -10,6 +10,8 @@ use crate::{Error, Result};
 pub mod audio;
 pub mod av1;
 pub mod mjpeg;
+#[cfg(feature = "prores")]
+pub mod prores;
 pub mod vp9;
 
 /// A software video decoder for the track, if there is one. (Each decoder adds its codec to the
@@ -20,6 +22,8 @@ pub fn video_decoder(track: &Track, options: VideoOptions) -> Result<Box<dyn Vid
         Codec::Vp8 | Codec::Vp9 => vp9::decoder(track, options),
         Codec::Av1 => av1::decoder(track, options),
         Codec::Mjpeg => mjpeg::decoder(track, options),
+        #[cfg(feature = "prores")]
+        Codec::ProRes(_) => prores::decoder(track, options),
         _ => Err(Error::NoDecoder(track.codec.name())),
     }
 }
