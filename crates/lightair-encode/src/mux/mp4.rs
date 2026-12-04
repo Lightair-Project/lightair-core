@@ -354,28 +354,48 @@ impl Mp4Writer {
         Ok(())
     }
 
+    /// The movie's timescale: a thousand a second, or for a file of sound alone the (first)
+    /// sound's own rate, so that its length in the edit list and the headers is to the sample
+    /// and not to the millisecond.
+    fn movie_timescale(&self) -> u32 {
+        match self.tracks.first().map(|t| (&t.spec.format, t.timescale)) {
+            Some((TrackFormat::Audio(_), rate))
+                if rate >= 8000 && self.tracks.iter().all(|t| matches!(t.spec.format, TrackFormat::Audio(_))) =>
+            {
+                rate
+            }
+            _ => MOVIE_TIMESCALE,
+        }
+    }
+
     /// The `moov`: while recording (`fragmented`), the tracks without samples and `mvex`;
     /// finished, the full sample tables and the chapter track `chapters` (its id, duration in
     /// ms, and its samples' offset, sizes and durations).
     fn moov(&self, out: &mut Vec<u8>, fragmented: bool, chapters: Option<&Chapters>, remap: Remap<'_>) {
+        let mts = self.movie_timescale();
         let durations: Vec<(i64, i64, i64)> = self
             .tracks
             .iter()
             .map(|t| {
                 let media = (t.end_d - t.first_d.unwrap_or(0)).max(0);
-                let empty = ticks_to_ms(t.first_d.unwrap_or(0).max(0), t.timescale);
-                let shown = ticks_to_ms(t.shown_ticks(media), t.timescale);
+                let empty = ticks_to_movie(t.first_d.unwrap_or(0).max(0), t.timescale, mts);
+                let shown = ticks_to_movie(t.shown_ticks(media), t.timescale, mts);
                 (media, empty, shown)
             })
             .collect();
         let movie = if fragmented {
             0
         } else {
-            durations.iter().map(|(_, e, s)| e + s).chain(chapters.map(|c| c.total_ms)).max().unwrap_or(0)
+            durations
+                .iter()
+                .map(|(_, e, s)| e + s)
+                .chain(chapters.map(|c| c.total_ms * mts as i64 / MOVIE_TIMESCALE as i64))
+                .max()
+                .unwrap_or(0)
         };
         let next_id = self.tracks.len() as u32 + 1 + chapters.is_some() as u32;
         bx(out, b"moov", |o| {
-            mvhd(o, movie, next_id);
+            mvhd(o, mts, movie, next_id);
             for (i, t) in self.tracks.iter().enumerate() {
                 let (media, empty, shown) = if fragmented { (0, 0, 0) } else { durations[i] };
                 let chapter_ref = chapters.filter(|_| i == self.primary).map(|c| c.id);
@@ -550,11 +570,12 @@ impl Mp4Writer {
         }
     }
 
-    /// `iTunSMPB`'s text for the first AAC track: the priming, the padding after the sound and
+    /// `iTunSMPB`'s text for the first AAC (or Apple Lossless) track: the priming, the padding after the sound and
     /// the sound's length, so players trim to the sample (`durations` as `moov` computed them).
     fn gapless_info(&self, durations: &[(i64, i64, i64)]) -> Option<String> {
         let (i, t) = self.tracks.iter().enumerate().find(|(_, t)| {
-            t.priming > 0 && matches!(&t.spec.format, TrackFormat::Audio(a) if a.codec == AudioCodec::Aac)
+            matches!(&t.spec.format, TrackFormat::Audio(a)
+                if a.codec == AudioCodec::Alac || (a.codec == AudioCodec::Aac && t.priming > 0))
         })?;
         let media = durations[i].0;
         let valid = t.shown_ticks(media);
@@ -601,7 +622,7 @@ impl Mp4Writer {
     fn chapter_trak(&self, out: &mut Vec<u8>, c: &Chapters, remap: Remap<'_>) {
         bx(out, b"trak", |o| {
             // in the movie, not enabled: players show it as chapters, not as text
-            tkhd(o, c.id, 0x2, c.total_ms, 0, 0, 0, 0);
+            tkhd(o, c.id, 0x2, c.total_ms * self.movie_timescale() as i64 / MOVIE_TIMESCALE as i64, 0, 0, 0, 0);
             bx(o, b"mdia", |o| {
                 mdhd(o, MOVIE_TIMESCALE, c.total_ms, "und");
                 self.hdlr(o, b"mhlr", b"text", "ChapterHandler");
@@ -886,22 +907,24 @@ struct Chapters {
     durations: Vec<u32>,
 }
 
-fn ticks_to_ms(t: i64, timescale: u32) -> i64 {
-    (t as i128 * MOVIE_TIMESCALE as i128 / timescale.max(1) as i128) as i64
+/// `t` ticks of a track's `timescale` in the movie's `movie` ticks a second (exact when they
+/// are the same).
+fn ticks_to_movie(t: i64, timescale: u32, movie: u32) -> i64 {
+    (t as i128 * movie as i128 / timescale.max(1) as i128) as i64
 }
 
-fn mvhd(out: &mut Vec<u8>, duration: i64, next_id: u32) {
+fn mvhd(out: &mut Vec<u8>, timescale: u32, duration: i64, next_id: u32) {
     let v1 = duration > u32::MAX as i64;
     fbx(out, b"mvhd", v1 as u8, 0, |o| {
         if v1 {
             o.u64(0);
             o.u64(0);
-            o.u32(MOVIE_TIMESCALE);
+            o.u32(timescale);
             o.u64(duration as u64);
         } else {
             o.u32(0);
             o.u32(0);
-            o.u32(MOVIE_TIMESCALE);
+            o.u32(timescale);
             o.u32(duration as u32);
         }
         o.u32(0x0001_0000);
