@@ -65,13 +65,19 @@ pub fn rate_of(fps: f64) -> (u32, u32) {
     ((fps * 1000.0).round().max(1.0) as u32, 1000)
 }
 
-/// The quality 0..100 of an export as VideoToolbox's (and the software encoders') 0..1: the
-/// same scale FFmpeg's `-q:v 30 + 0.65q` gave VideoToolbox.
-fn quality_of(rate: Rate) -> Option<f32> {
-    match rate {
-        Rate::Quality(q) => Some(((30.0 + 0.65 * q.min(100) as f32) / 100.0).clamp(0.0, 1.0)),
-        Rate::Bitrate(_) => None,
-    }
+/// The quality 0..100 of an export as the encoder's 0..1, on the scale FFmpeg's export gave each
+/// encoder (so a project's quality makes the same files): VideoToolbox's `-q:v 30 + 0.65q`;
+/// VP9's CRF 48 − 0.3q (libvpx's cq level is (1 − quality) × 63); AV1's CRF 50 − 0.3q (SVT-AV1's is
+/// 10 + (1 − quality) × 45).
+fn quality_of(codec: VCodec, rate: Rate) -> Option<f32> {
+    let Rate::Quality(q) = rate else { return None };
+    let q = q.min(100) as f32;
+    let k = match codec {
+        VCodec::Vp9 => 1.0 - (48.0 - 0.3 * q) / 63.0,
+        VCodec::Av1 => 1.0 - (50.0 - 0.3 * q - 10.0) / 45.0,
+        _ => (30.0 + 0.65 * q) / 100.0,
+    };
+    Some(k.clamp(0.0, 1.0))
 }
 
 /// Where frame `i` falls at `step` ms a frame, in whole ms: the first millisecond inside it (a
@@ -806,7 +812,7 @@ fn video_settings(
     v.color = EXPORT_COLOR;
     // (software only when the machine has no media engine for it)
     v.hardware = Hardware::Prefer;
-    v.quality = quality_of(s.rate);
+    v.quality = quality_of(codec, s.rate);
     if let Rate::Bitrate(k) = s.rate {
         v.max_bitrate_kbps = Some(k * 3 / 2);
     }
