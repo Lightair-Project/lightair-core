@@ -398,7 +398,11 @@ enum VideoOut {
         ten_bit: bool,
     },
     Ffv1 {
-        encoder: lightair_encode::software::ffv1::Encoder,
+        /// Made from the first two pictures (what it learns its initial states from), which
+        /// wait in `held` until then.
+        encoder: Option<lightair_encode::software::ffv1::Encoder>,
+        opts: lightair_encode::software::ffv1::Options,
+        held: Vec<(i64, Vec<u16>)>,
         read: Readback,
         alpha: bool,
     },
@@ -549,26 +553,20 @@ impl Job {
                     encoder.encode(f, pts, keyframe).map_err(|e| e.to_string())?;
                 }
             }
-            VideoOut::Ffv1 { encoder, read, alpha } => {
+            VideoOut::Ffv1 { encoder, opts, held, read, alpha } => {
                 let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
                 let px = planes[0].u16s();
                 let w = planes[0].width as usize;
-                let mut data = Vec::new();
                 let _ = alpha;
-                encoder
-                    .encode(&lightair_encode::software::ffv1::Input::Rgba16 { data: &px, stride: w * 4 }, &mut data)
-                    .map_err(|e| e.to_string())?;
-                let m = self.muxer.as_ref().ok_or("no file")?;
-                let mut m = lock(m);
-                let ev =
-                    EncodedVideo { data, pts_ns: pts, dts_ns: pts, keyframe: true, codec: VCodec::Ffv1, format: None };
-                if m.recorder.is_none() {
-                    // R'G'B' coded as it is: the identity matrix, full range
-                    let rgb = Color { matrix: 0, full_range: true, ..EXPORT_COLOR };
-                    let f = encoder.format(self.fps, rgb);
-                    m.open(Some(f)).map_err(|e| e.to_string())?;
+                match encoder {
+                    Some(e) => ffv1_emit(e, &px, w, pts, self.fps, self.muxer.as_ref())?,
+                    None => {
+                        held.push((pts, px));
+                        if held.len() == 2 {
+                            ffv1_start(encoder, opts, held, w, self.fps, self.muxer.as_ref())?;
+                        }
+                    }
                 }
-                m.video(ev);
             }
             VideoOut::Gif { writer, read, held, path, opts, delay_ns, total } => {
                 let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
@@ -661,6 +659,13 @@ impl Job {
             Some(VideoOut::Hardware(hw)) => hw.finish()?,
             Some(VideoOut::Vp9 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
             Some(VideoOut::Av1 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
+            Some(VideoOut::Ffv1 { mut encoder, opts, mut held, read, .. }) => {
+                // an export of a single picture
+                if encoder.is_none() && !held.is_empty() {
+                    let w = read.textures[0].1.width() as usize;
+                    ffv1_start(&mut encoder, &opts, &mut held, w, self.fps, self.muxer.as_ref())?;
+                }
+            }
             Some(VideoOut::Gif { mut writer, mut held, path, opts, delay_ns, .. }) => {
                 if writer.is_none() {
                     open_gif(&mut writer, &mut held, &path, &opts, delay_ns)?;
@@ -764,6 +769,59 @@ fn hand_over(
 
 /// Frames a GIF holds before its palette is made.
 const GIF_HELD: u64 = 8;
+
+/// One picture to the FFV1 track (opened on the first).
+fn ffv1_emit(
+    encoder: &lightair_encode::software::ffv1::Encoder,
+    px: &[u16],
+    w: usize,
+    pts: i64,
+    fps: (u32, u32),
+    muxer: Option<&Arc<Mutex<Muxer>>>,
+) -> Result<(), String> {
+    let mut data = Vec::new();
+    encoder
+        .encode(&lightair_encode::software::ffv1::Input::Rgba16 { data: px, stride: w * 4 }, &mut data)
+        .map_err(|e| e.to_string())?;
+    let m = muxer.ok_or("no file")?;
+    let mut m = lock(m);
+    let ev = EncodedVideo { data, pts_ns: pts, dts_ns: pts, keyframe: true, codec: VCodec::Ffv1, format: None };
+    if m.recorder.is_none() {
+        // R'G'B' coded as it is: the identity matrix, full range
+        let rgb = Color { matrix: 0, full_range: true, ..EXPORT_COLOR };
+        let f = encoder.format(fps, rgb);
+        m.open(Some(f)).map_err(|e| e.to_string())?;
+    }
+    m.video(ev);
+    Ok(())
+}
+
+/// Builds the FFV1 encoder from the pictures held (the first two, or the only one) and writes
+/// them.
+fn ffv1_start(
+    slot: &mut Option<lightair_encode::software::ffv1::Encoder>,
+    opts: &lightair_encode::software::ffv1::Options,
+    held: &mut Vec<(i64, Vec<u16>)>,
+    w: usize,
+    fps: (u32, u32),
+    muxer: Option<&Arc<Mutex<Muxer>>>,
+) -> Result<(), String> {
+    use lightair_encode::software::ffv1::{Encoder, Input};
+    fn input(px: &[u16], w: usize) -> Input<'_> {
+        Input::Rgba16 { data: px, stride: w * 4 }
+    }
+    let encoder = match held.as_slice() {
+        [(_, a), (_, b)] => Encoder::with_samples(opts.clone(), &input(a, w), Some(&input(b, w))),
+        [(_, a)] => Encoder::with_sample(opts.clone(), &input(a, w)),
+        _ => return Ok(()),
+    }
+    .map_err(|e| e.to_string())?;
+    for (pts, px) in held.drain(..) {
+        ffv1_emit(&encoder, &px, w, pts, fps, muxer)?;
+    }
+    *slot = Some(encoder);
+    Ok(())
+}
 
 fn open_gif(
     writer: &mut Option<lightair_encode::stills::gif::GifWriter>,
@@ -1348,11 +1406,15 @@ impl Writer {
                 VideoCodec::Ffv1 => {
                     let mut o = lightair_encode::software::ffv1::Options::rgba(w, h, 10);
                     o.alpha = alpha;
-                    let encoder = lightair_encode::software::ffv1::Encoder::new(o).map_err(|e| e.to_string())?;
+                    // the length is known from the sound when there is one (a hundred otherwise)
+                    if let Some(snd) = sound.as_ref() {
+                        let secs = snd.frames() as f64 / rate.max(1) as f64;
+                        o.frames = (secs * fps_f).ceil().clamp(0.0, u32::MAX as f64) as u32;
+                    }
                     coding = Coding::rgba(10, alpha, true);
                     coding.alpha_max = 1023;
                     let read = Readback::new(d, &[(Pass::RgbaUint, F::Rgba16Uint, (w, h))]);
-                    VideoOut::Ffv1 { encoder, read, alpha }
+                    VideoOut::Ffv1 { encoder: None, opts: o, held: Vec::new(), read, alpha }
                 }
                 VideoCodec::Gif => {
                     coding = Coding::rgba(8, false, true);
