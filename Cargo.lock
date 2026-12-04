@@ -1934,6 +1934,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightair-media"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "lightair-model"
 version = "1.0.0"
 dependencies = [

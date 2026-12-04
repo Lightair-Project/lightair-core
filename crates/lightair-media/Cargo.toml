@@ -1,0 +1,12 @@
+[package]
+name = "lightair-media"
+description = "Lightair's media reading: one packet and time model, its own demuxers (MP4/MOV, Matroska/WebM, Ogg, MPEG-TS, audio files), the platforms' decoders called from Rust, software decoders where a platform has none, and a reader that seeks to the exact frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+bytes = "1"
