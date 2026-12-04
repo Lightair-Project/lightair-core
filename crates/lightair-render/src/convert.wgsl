@@ -45,6 +45,8 @@ const K_BIPLANAR: u32 = 1u;   // Y, then interleaved CbCr
 const K_PLANAR: u32 = 2u;     // Y, Cb, Cr (and A)
 const K_AYCC: u32 = 3u;       // A Y Cb Cr in one 16-bit plane
 const K_RGBA_U: u32 = 4u;     // R'G'B'A 8-bit (BGRA when SWAP_RB)
+const K_PACKED422: u32 = 5u;  // Y0 Cb Y1 Cr per two pixels (one texel of half the width)
+const K_PACKED444: u32 = 6u;  // Cb Y Cr A per pixel (Cr Cb Y A when turn.z is 1), opaque
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var p0: texture_2d<u32>;
@@ -53,21 +55,31 @@ const K_RGBA_U: u32 = 4u;     // R'G'B'A 8-bit (BGRA when SWAP_RB)
 @group(0) @binding(4) var p3: texture_2d<u32>;
 @group(0) @binding(5) var pf: texture_2d<f32>;
 
+// (`ld` is defined by the Rust side: planes read as integers, or as normalised samples scaled
+// back to the integer code, `turn.w` being the scale.)
+
 fn code(v: u32) -> f32 {
     return f32(v >> p.mode.y);
 }
 
 fn luma(x: i32, y: i32) -> f32 {
-    return (code(textureLoad(p0, vec2<i32>(x, y), 0).r) - p.range.x) * p.range.y;
+    if p.mode.x == K_PACKED422 {
+        let t = ld(p0, vec2<i32>(x >> 1, y));
+        return (code(select(t.r, t.b, (x & 1) == 1)) - p.range.x) * p.range.y;
+    }
+    return (code(ld(p0, vec2<i32>(x, y)).r) - p.range.x) * p.range.y;
 }
 
 fn chroma_at(x: i32, y: i32) -> vec2<f32> {
     var c: vec2<f32>;
     if p.mode.x == K_BIPLANAR {
-        let v = textureLoad(p1, vec2<i32>(x, y), 0);
+        let v = ld(p1, vec2<i32>(x, y));
         c = vec2<f32>(code(v.r), code(v.g));
+    } else if p.mode.x == K_PACKED422 {
+        let v = ld(p0, vec2<i32>(x, y));
+        c = vec2<f32>(code(v.g), code(v.a));
     } else {
-        c = vec2<f32>(code(textureLoad(p1, vec2<i32>(x, y), 0).r), code(textureLoad(p2, vec2<i32>(x, y), 0).r));
+        c = vec2<f32>(code(ld(p1, vec2<i32>(x, y)).r), code(ld(p2, vec2<i32>(x, y)).r));
     }
     return (c - vec2<f32>(p.range.z)) * p.range.w;
 }
@@ -171,14 +183,22 @@ fn convert(o: Out) -> @location(0) vec4<f32> {
         rgb = v.rgb;
         a = v.a;
     } else if kind == K_RGBA_U {
-        let v = vec4<f32>(textureLoad(p0, vec2<i32>(sx, sy), 0)) / 255.0;
+        let v = vec4<f32>(ld(p0, vec2<i32>(sx, sy))) / 255.0;
         rgb = select(v.rgb, v.bgr, (p.mode.w & SWAP_RB) != 0u);
         a = v.a;
     } else {
         var y: f32;
         var c: vec2<f32>;
-        if kind == K_AYCC {
-            let v = textureLoad(p0, vec2<i32>(sx, sy), 0);
+        if kind == K_PACKED444 {
+            let v = ld(p0, vec2<i32>(sx, sy));
+            var cc: vec3<u32> = v.grb;
+            if p.turn.z == 1u {
+                cc = v.bgr;
+            }
+            y = (code(cc.x) - p.range.x) * p.range.y;
+            c = (vec2<f32>(code(cc.y), code(cc.z)) - vec2<f32>(p.range.z)) * p.range.w;
+        } else if kind == K_AYCC {
+            let v = ld(p0, vec2<i32>(sx, sy));
             y = (code(v.y) - p.range.x) * p.range.y;
             c = (vec2<f32>(code(v.z), code(v.w)) - vec2<f32>(p.range.z)) * p.range.w;
             a = code(v.x) * p.site.z;
@@ -186,7 +206,7 @@ fn convert(o: Out) -> @location(0) vec4<f32> {
             y = luma(sx, sy);
             c = chroma(sx, sy);
             if kind == K_PLANAR && (p.mode.w & ALPHA) != 0u {
-                a = code(textureLoad(p3, vec2<i32>(sx, sy), 0).r) * p.site.z;
+                a = code(ld(p3, vec2<i32>(sx, sy)).r) * p.site.z;
             }
         }
         let ycc = vec3<f32>(y, c.x, c.y);

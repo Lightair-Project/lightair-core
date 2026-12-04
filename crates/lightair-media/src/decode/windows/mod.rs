@@ -17,7 +17,7 @@
 //!
 //! Pictures come out as [`TextureRef`]s: a texture of their own on the device (copied out of the
 //! decoder's surfaces, so the decoder never writes a picture the compositor still holds), shared
-//! through an NT handle when the device isn't the engine's ([`set_device`]).
+//! through an NT handle (on the engine's device too: the compositor draws on Direct3D 12).
 
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
@@ -90,8 +90,8 @@ impl TextureRef {
         (v.x, v.y, v.width, v.height)
     }
 
-    /// An NT handle another Direct3D device opens the texture with
-    /// (`ID3D11Device1::OpenSharedResource1`), when the texture isn't on the engine's own device.
+    /// An NT handle another device opens the texture with (`ID3D11Device1::OpenSharedResource1`,
+    /// or Direct3D 12's `OpenSharedHandle`), when the driver lets the format be shared.
     /// The GPU has finished writing it by the time the frame is handed out.
     pub fn shared_handle(&self) -> Option<HANDLE> {
         self.held.shared

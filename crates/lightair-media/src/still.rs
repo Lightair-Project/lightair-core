@@ -1,5 +1,6 @@
 //! Still pictures: PNG, JPEG, GIF, WebP, BMP and TIFF through the `image` and `gif` crates,
-//! HEIC and AVIF through the platform's image decoder (ImageIO on Apple platforms).
+//! HEIC and AVIF through the platform's image decoder (ImageIO on Apple platforms; on Windows
+//! HEIC through Lightair's own HEIF reader and the GPU's HEVC decoding).
 //!
 //! Pictures come out as 8-bit RGBA with **premultiplied alpha**, the same as
 //! [`PixelFormat::Rgba8`], in a [`CpuImage`], with the file's orientation (JPEG/TIFF/WebP EXIF)
@@ -191,7 +192,7 @@ fn swaps(o: Orientation) -> bool {
 /// Size as shown and whether it's animated, from the header.
 fn header(path: &Path, format: Format) -> Result<(u32, u32, bool)> {
     match format {
-        Format::Heic | Format::Avif => platform_size(path).map(|(w, h)| (w, h, false)),
+        Format::Heic | Format::Avif => platform_size(path, format).map(|(w, h)| (w, h, false)),
         Format::Gif => {
             let mut opts = gif::DecodeOptions::new();
             opts.set_color_output(gif::ColorOutput::Indexed);
@@ -344,21 +345,40 @@ fn platform_decode(path: &Path, _format: Format) -> Result<StillImage> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn platform_size(path: &Path) -> Result<(u32, u32)> {
+fn platform_size(path: &Path, _format: Format) -> Result<(u32, u32)> {
     apple::size(path)
 }
 
-// TODO(windows): HEIC and AVIF through WIC (`IWICImagingFactory::CreateDecoderFromFilename`,
-// then `IWICBitmapSource` converted to `GUID_WICPixelFormat32bppPRGBA`); both need Microsoft's
-// HEIF and AV1 image extensions. Until then a clear "can't read" message.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+// Windows: HEIC through Lightair's own reading of the HEIF boxes and the GPU's HEVC decoding
+// (`decode::windows::heif`); no Microsoft extension is needed on a GPU that decodes HEVC. AVIF
+// has no reader here yet (its items are AV1: `decode::soft::av1` would decode them once the
+// boxes are read), so it's "can't read" and the caller falls back.
+#[cfg(windows)]
+fn platform_decode(path: &Path, format: Format) -> Result<StillImage> {
+    if format != Format::Heic {
+        return Err(Error::Unsupported(format));
+    }
+    let image = crate::decode::windows::heif::decode_heic(&std::fs::read(path)?)?;
+    // opaque RGBA8, so straight and premultiplied alike
+    Ok(StillImage { width: image.width, height: image.height, image })
+}
+
+#[cfg(windows)]
+fn platform_size(path: &Path, format: Format) -> Result<(u32, u32)> {
+    if format != Format::Heic {
+        return Err(Error::Unsupported(format));
+    }
+    crate::decode::windows::heif::heic_size(&std::fs::read(path)?)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 fn platform_decode(_path: &Path, format: Format) -> Result<StillImage> {
     Err(Error::Unsupported(format))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn platform_size(_path: &Path) -> Result<(u32, u32)> {
-    Err(Error::Unsupported(Format::Heic))
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+fn platform_size(_path: &Path, format: Format) -> Result<(u32, u32)> {
+    Err(Error::Unsupported(format))
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -468,4 +488,3 @@ mod apple {
         Ok(StillImage::from_premultiplied(w, h, data))
     }
 }
-

@@ -91,6 +91,14 @@ pub enum Kind {
     /// A, Y, Cb, Cr per pixel, 16-bit each (one `Rgba16Uint` texture), video-range Y'CbCr and
     /// full-range alpha.
     Aycc16,
+    /// Y0, Cb, Y1, Cr for each pair of pixels (YUY2, Y210, Y216: Direct3D's packed 4:2:2), one
+    /// texture of half the width (`Rgba8Unorm` or `Rgba16Unorm`, sampled as normalised values),
+    /// `depth` bits in the high bits of each `container`-bit sample.
+    Packed422 { depth: u8, container: u8 },
+    /// Cb, Y, Cr, A per pixel (Y410, Y416), or Cr, Cb, Y, A (AYUV: `ayuv`), one texture of the
+    /// picture's size (sampled as normalised values); `depth` bits in the low bits. Shown
+    /// opaque: a decoder's alpha channel isn't picture.
+    Packed444 { depth: u8, ayuv: bool },
 }
 
 /// A picture's samples on the GPU, ready to convert.
@@ -99,6 +107,9 @@ pub struct Planes {
     /// The coded picture's size (luma).
     pub size: (u32, u32),
     pub textures: Vec<wgpu::Texture>,
+    /// The part of each texture that is the plane (a multi-planar texture is given once per
+    /// plane); empty: all of each.
+    pub aspects: Vec<wgpu::TextureAspect>,
 }
 
 /// Kr and Kb of an H.273 matrix.
@@ -209,6 +220,8 @@ fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool) -> Vec<u
         Kind::Biplanar { depth, container, sub } => (depth, container - depth, 1, sub, 0),
         Kind::Planar { depth, sub, alpha } => (depth, 0, 2, sub, if alpha { FLAG_ALPHA } else { 0 }),
         Kind::Aycc16 => (16, 0, 3, (1, 1), FLAG_ALPHA),
+        Kind::Packed422 { depth, container } => (depth, container - depth, 5, (2, 1), 0),
+        Kind::Packed444 { depth, .. } => (depth, 0, 6, (1, 1), 0),
     };
     let r = range(depth, c.full_range);
     let alpha_scale = 1.0 / ((1u64 << depth) - 1) as f32;
@@ -276,7 +289,10 @@ fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool) -> Vec<u
         1.2,
         1000.0,
     ];
-    let u: [u32; 8] = [kind, shift as u32, transfer, flags, spec.turns as u32 % 4, spec.flip as u32, 0, 0];
+    // planes sampled as normalised values (Direct3D's decoded pictures): the scale back to codes
+    let scale = planes.textures.first().map_or(0, |t| norm_scale(t.format()));
+    let ayuv = matches!(planes.kind, Kind::Packed444 { ayuv: true, .. }) as u32;
+    let u: [u32; 8] = [kind, shift as u32, transfer, flags, spec.turns as u32 % 4, spec.flip as u32, ayuv, scale];
     let mut out = Vec::with_capacity(192);
     for v in f {
         out.extend_from_slice(&v.to_le_bytes());
@@ -286,6 +302,23 @@ fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool) -> Vec<u
     }
     out
 }
+
+/// What a normalised sample is multiplied by to give its integer code (0: the texture holds
+/// integers).
+fn norm_scale(format: wgpu::TextureFormat) -> u32 {
+    use wgpu::TextureFormat as F;
+    match format {
+        F::R8Unorm | F::Rg8Unorm | F::Rgba8Unorm | F::NV12 => 255,
+        F::R16Unorm | F::Rg16Unorm | F::Rgba16Unorm | F::P010 => 65535,
+        F::Rgb10a2Unorm => 1023,
+        _ => 0,
+    }
+}
+
+/// How the planes' samples are read in the shader.
+const LOAD_UINT: &str = "fn ld(t: texture_2d<u32>, c: vec2<i32>) -> vec4<u32> { return textureLoad(t, c, 0); }";
+const LOAD_NORM: &str = "fn ld(t: texture_2d<f32>, c: vec2<i32>) -> vec4<u32> { \
+    return vec4<u32>(round(textureLoad(t, c, 0) * f32(p.turn.w))); }";
 
 /// BT.2408's reference white for SDR content shown in an HDR signal.
 const SDR_WHITE_NITS: f32 = 203.0;
@@ -297,6 +330,10 @@ struct Converter {
     convert_layout: wgpu::BindGroupLayout,
     resample_layout: wgpu::BindGroupLayout,
     convert_module: wgpu::ShaderModule,
+    /// The same with planes of normalised samples (`Unorm` formats).
+    convert_layout_norm: wgpu::BindGroupLayout,
+    convert_module_norm: wgpu::ShaderModule,
+    convert_pipes_norm: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     resample_module: wgpu::ShaderModule,
     convert_pipes: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     resample_pipes: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -350,9 +387,16 @@ fn blank(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
 impl Converter {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Converter {
         let common = include_str!("convert_common.wgsl");
+        let convert_src = include_str!("convert.wgsl");
         let convert_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("convert"),
-            source: wgpu::ShaderSource::Wgsl(format!("{common}\n{}", include_str!("convert.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{common}\n{LOAD_UINT}\n{convert_src}").into()),
+        });
+        let convert_module_norm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("convert-norm"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{common}\n{LOAD_NORM}\n{}", convert_src.replace("texture_2d<u32>", "texture_2d<f32>")).into(),
+            ),
         });
         let resample_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("resample"),
@@ -370,6 +414,18 @@ impl Converter {
                 tex_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
+        let f = wgpu::TextureSampleType::Float { filterable: false };
+        let convert_layout_norm = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("convert-norm"),
+            entries: &[
+                uniform_entry(),
+                tex_entry(1, f),
+                tex_entry(2, f),
+                tex_entry(3, f),
+                tex_entry(4, f),
+                tex_entry(5, f),
+            ],
+        });
         let resample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("resample"),
             entries: &[uniform_entry(), tex_entry(1, wgpu::TextureSampleType::Float { filterable: false })],
@@ -380,6 +436,9 @@ impl Converter {
             convert_layout,
             resample_layout,
             convert_module,
+            convert_layout_norm,
+            convert_module_norm,
+            convert_pipes_norm: HashMap::new(),
             resample_module,
             convert_pipes: HashMap::new(),
             resample_pipes: HashMap::new(),
@@ -389,9 +448,11 @@ impl Converter {
         }
     }
 
-    fn pipeline(&mut self, resample: bool, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    fn pipeline(&mut self, resample: bool, norm: bool, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
         let (pipes, module, layout, entry) = if resample {
             (&mut self.resample_pipes, &self.resample_module, &self.resample_layout, "resample")
+        } else if norm {
+            (&mut self.convert_pipes_norm, &self.convert_module_norm, &self.convert_layout_norm, "convert")
         } else {
             (&mut self.convert_pipes, &self.convert_module, &self.convert_layout, "convert")
         };
@@ -525,7 +586,7 @@ impl Converter {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             ],
         });
-        let pipe = self.pipeline(true, to.format());
+        let pipe = self.pipeline(true, false, to.format());
         Self::pass(enc, &pipe, &group, to);
     }
 
@@ -553,15 +614,25 @@ impl Converter {
         let scale = out != turned;
         let first = if scale { self.scratch(turned, 0) } else { final_tex.clone() };
         let ub = self.uniform(&params(planes, spec, scale, dither && !scale));
-        let views: Vec<wgpu::TextureView> =
-            planes.textures.iter().map(|t| t.create_view(&Default::default())).collect();
+        let views: Vec<wgpu::TextureView> = planes
+            .textures
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let aspect = planes.aspects.get(i).copied().unwrap_or(wgpu::TextureAspect::All);
+                t.create_view(&wgpu::TextureViewDescriptor { aspect, ..Default::default() })
+            })
+            .collect();
+        let norm = planes.textures.first().is_some_and(|t| norm_scale(t.format()) != 0);
         let blank_u = self.blank_u.create_view(&Default::default());
         let blank_f = self.blank_f.create_view(&Default::default());
         let float = matches!(planes.kind, Kind::RgbaFloat);
-        let plane = |i: usize| if float { &blank_u } else { views.get(i).unwrap_or(&blank_u) };
+        // unused bindings get a blank of the layout's sample type
+        let blank = if norm { &blank_f } else { &blank_u };
+        let plane = |i: usize| if float { blank } else { views.get(i).unwrap_or(blank) };
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("convert"),
-            layout: &self.convert_layout,
+            layout: if norm { &self.convert_layout_norm } else { &self.convert_layout },
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(plane(0)) },
@@ -574,7 +645,7 @@ impl Converter {
                 },
             ],
         });
-        let pipe = self.pipeline(false, first.format());
+        let pipe = self.pipeline(false, norm, first.format());
         let mut enc = self.device.create_command_encoder(&Default::default());
         Self::pass(&mut enc, &pipe, &group, &first);
         if scale {
@@ -703,7 +774,7 @@ pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &CpuImage) -> O
             )
         }
     };
-    Some(Planes { kind, size: (w, h), textures })
+    Some(Planes { kind, size: (w, h), textures, aspects: Vec::new() })
 }
 
 /// A texture's pixels read back as 8-bit RGBA: `Rgba16Float` converted on the CPU, 8-bit ones as

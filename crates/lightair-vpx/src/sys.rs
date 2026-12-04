@@ -88,6 +88,9 @@ const _: () = {
     assert!(offset_of!(EncCfg, kf_mode) == 160);
     assert!(offset_of!(EncCfg, kf_max_dist) == 168);
     assert!(size_of::<EncCfg>() >= 504);
+    // the same on 64-bit Windows, macOS and Linux (only `long` differs: the flags, durations and
+    // deadlines in the function signatures below use `c_long`/`c_ulong` for that)
+    assert!(size_of::<Ctx>() >= 56);
 };
 
 impl EncCfg {
@@ -163,7 +166,18 @@ const _: () = {
     assert!(offset_of!(CxPkt, buf) == 8);
     assert!(offset_of!(CxPkt, pts) == 24);
     assert!(offset_of!(CxPkt, duration) == 32);
-    // `unsigned long` is 4 bytes on 64-bit Windows and 8 elsewhere
+    // `unsigned long` is 4 bytes on 64-bit Windows (LLP64) and 8 elsewhere (LP64), which moves
+    // the flags: offsets from the headers compiled for each target
+    #[cfg(windows)]
+    {
+        assert!(size_of::<c_ulong>() == 4 && size_of::<c_long>() == 4);
+        assert!(offset_of!(CxPkt, flags) == 36);
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(size_of::<c_ulong>() == 8 && size_of::<c_long>() == 8);
+        assert!(offset_of!(CxPkt, flags) == 40);
+    }
     assert!(offset_of!(CxPkt, flags) == 32 + size_of::<c_ulong>());
 };
 

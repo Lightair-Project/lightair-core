@@ -702,6 +702,11 @@ fn gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
         // compositor binds a few dozen at a time) make it ~95 MB.
         #[cfg(windows)]
         {
+            // decoded pictures opened from Direct3D 11: NV12 and P010 textures, 16-bit samples
+            desc.required_features = adapter.features()
+                & (wgpu::Features::TEXTURE_FORMAT_NV12
+                    | wgpu::Features::TEXTURE_FORMAT_P010
+                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
             desc.memory_hints = wgpu::MemoryHints::MemoryUsage;
             desc.required_limits.max_non_sampler_bindings = desc.required_limits.max_non_sampler_bindings.min(100_000);
         }

@@ -38,8 +38,8 @@ pub struct Device {
     pub context: ID3D11DeviceContext,
     pub video: ID3D11VideoDevice,
     pub video_context: ID3D11VideoContext,
-    /// The engine's own device (the compositor draws from its textures directly); otherwise
-    /// pictures are shared through NT handles.
+    /// The engine's own device (decoding costs no device of its own); pictures are shared
+    /// through NT handles either way: the compositor draws on Direct3D 12.
     pub engine: bool,
     query: Mutex<Option<ID3D11Query>>,
 }
@@ -180,10 +180,8 @@ impl Device {
         if let Some(t) = pool.take() {
             return Ok(t);
         }
-        if self.engine {
-            return Ok((self.texture(width, height, format, false)?, None));
-        }
-        // shared with the compositor's device; a format the driver won't share is copied anyway
+        // shared with the compositor's device (Direct3D 12, never the same device as this one,
+        // the engine's included); a format the driver won't share is copied anyway
         match self.texture(width, height, format, true) {
             Ok(t) => {
                 let handle = t.cast::<IDXGIResource1>().ok().and_then(|r| unsafe {

@@ -71,6 +71,17 @@ fn picture_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Option<Pic
             convert::convert(&gpu.device, &gpu.queue, &planes, &spec, wgpu::TextureFormat::Rgba16Float, None)
                 .map(Picture::Texture)
         }
+        #[cfg(windows)]
+        Pixels::D3d11(t) => {
+            let gpu = crate::compose::shared_gpu().ok()?;
+            let planes = crate::texture_win::planes(&gpu.device, t)?;
+            let converted =
+                convert::convert(&gpu.device, &gpu.queue, &planes, &spec, wgpu::TextureFormat::Rgba16Float, None);
+            // the decoder reuses the frame's texture once the frame is dropped: wait until the
+            // GPU is done reading it
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            converted.map(Picture::Texture)
+        }
         #[allow(unreachable_patterns)]
         _ => None,
     }

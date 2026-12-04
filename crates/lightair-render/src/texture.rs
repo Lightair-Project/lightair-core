@@ -230,7 +230,7 @@ impl PixelBuffer {
                 )
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Planes { kind, size: self.coded_size(), textures })
+        Some(Planes { kind, size: self.coded_size(), textures, aspects: Vec::new() })
     }
 
     /// Converted to RGBA in a texture of `format` (`Rgba16Float` to draw), at [`PixelBuffer::size`]:

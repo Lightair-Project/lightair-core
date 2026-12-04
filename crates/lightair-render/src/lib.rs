@@ -45,6 +45,8 @@ pub mod subtitles;
 pub mod surface;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod texture;
+#[cfg(windows)]
+pub mod texture_win;
 pub mod thumbs;
 pub mod timeline;
 #[cfg(feature = "export")]
