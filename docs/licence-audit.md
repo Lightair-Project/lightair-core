@@ -110,9 +110,14 @@ Worth noting:
   `LIGHTAIR_VPX_LIB_DIR`; the tarball's source is not in this repository. `rav1d` 1.1.0
   (BSD-2-Clause, Rust port of dav1d) decodes AV1, from its repository at the v1.1.0 commit
   `782dab2` (`cargo deny` lists the repository under `allow-git`), because the published crate
-  leaves out its arm64 assembly headers. `rav1e` 0.8 (BSD-2-Clause with the AOMedia patent
-  licence, Rust; with `v_frame`, `av-scenechange`, `av1-grain`, `rayon` and their dependencies, all
-  permissive) encodes AV1. `zune-jpeg` 0.5 and `zune-core` 0.5 (MIT OR Apache-2.0 OR Zlib, already
+  leaves out its arm64 assembly headers. `rav1d` brings `to_method` (CC0-1.0, a public-domain
+  dedication; `deny.toml` allows CC0-1.0 for it). **SVT-AV1** 3.1.2 (C, BSD-3-Clause-Clear with the
+  AOMedia Patent License 1.0, the encoder only) encodes AV1 through `lightair-svtav1`, linked
+  statically the same three ways as libvpx (`LIGHTAIR_SVTAV1_LIB_DIR`, `LIGHTAIR_SVTAV1_SOURCE=build`
+  from the official release tarball pinned by SHA-256 and built with CMake, `pkg-config`; Windows:
+  vcpkg's `svt-av1` port). It is a C library, not a Rust crate, so `deny.toml` needs no licence
+  entry for it. It replaced `rav1e` (measured 0.35 dB worse at equal size and about 20 times slower;
+  plans/ffmpeg-free.md D12), which is no longer in the tree. `zune-jpeg` 0.5 and `zune-core` 0.5 (MIT OR Apache-2.0 OR Zlib, already
   in the tree through `image`) decode Motion JPEG. Build-time only: `pkg-config` (MIT OR Apache-2.0)
   and `sha2` (MIT OR Apache-2.0) for `lightair-vpx`'s build script.
 

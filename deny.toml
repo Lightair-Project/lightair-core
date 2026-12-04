@@ -7,7 +7,7 @@ all-features = true
 
 [licenses]
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
-         "ISC", "Zlib", "Unicode-3.0", "MPL-2.0",
+         "ISC", "Zlib", "Unicode-3.0", "MPL-2.0", "CC0-1.0",
          "CDLA-Permissive-2.0"]
 confidence-threshold = 0.9
 # this repo's own crates: GPL or commercial terms, by their copyright holder (LICENSING.md)
@@ -37,6 +37,7 @@ exceptions = [
   { name = "lightair-vpx",         allow = ["GPL-3.0-or-later"] },
   { name = "lightair-svtav1",      allow = ["GPL-3.0-or-later"] },
   { name = "lightair-script",      allow = ["GPL-3.0-or-later"] },
+  { name = "lightair-media-bench",  allow = ["GPL-3.0-or-later"] },
   { name = "xtask",                allow = ["GPL-3.0-or-later"] },
 ]
 
