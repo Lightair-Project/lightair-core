@@ -32,6 +32,8 @@ pub mod native;
 pub mod motion;
 pub mod multicam;
 pub mod pointer;
+#[cfg(feature = "export")]
+pub mod proxy;
 pub mod scene;
 pub mod seqrender;
 pub mod sequence;

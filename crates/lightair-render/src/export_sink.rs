@@ -72,6 +72,12 @@ fn quality_of(rate: Rate) -> Option<f32> {
     }
 }
 
+/// Where frame `i` falls at `step` ms a frame, in whole ms: the first millisecond inside it (a
+/// frame starting at 33.33 ms is shown from 34), so a source at the same rate gives frame `i`.
+pub fn at_ms(i: u64, step: f64) -> u64 {
+    (i as f64 * step - 1e-6).ceil().max(0.0) as u64
+}
+
 /// The colour every export is tagged with: the canvas's, BT.709 (limited range).
 pub const EXPORT_COLOR: Color = Color::BT709;
 
@@ -386,7 +392,7 @@ struct Job {
     coding: Coding,
     video: Option<VideoOut>,
     audio: Option<AudioOut>,
-    sound: Option<SoundOut>,
+    sound: Option<Box<dyn Sound>>,
     /// Frames of sound given so far, its rate and channels.
     sounded: u64,
     rate: u32,
@@ -412,8 +418,7 @@ impl Job {
     }
 
     /// Encodes the frame drawn into `frame` as picture `i`.
-    fn picture(&mut self, frame: &wgpu::Texture, i: u64, keyframe: bool) -> Result<(), String> {
-        let pts = self.frame_ns(i);
+    fn picture(&mut self, frame: &wgpu::Texture, pts: i64, keyframe: bool) -> Result<(), String> {
         let place = Place::fit((frame.width(), frame.height()), self.size);
         let Some(video) = &mut self.video else { return Ok(()) };
         let g = &mut self.gpu;
@@ -916,7 +921,9 @@ pub fn export(
     let target = s.target(out);
     // the sound, brought to its loudness before anything is written
     let sound = match Format::of_export(&s).filter(|_| s.audio.is_some()) {
-        Some(f) => SoundOut::new(r.seq(), (start, end), f, Target::of_export(&s)).map_err(before)?,
+        Some(f) => SoundOut::new(r.seq(), (start, end), f, Target::of_export(&s))
+            .map_err(before)?
+            .map(|o| Box::new(o) as Box<dyn Sound>),
         None => None,
     };
     // captions in the file
@@ -935,13 +942,13 @@ pub fn export(
         let mut started = false;
         let mut last_cut_key = i64::MIN;
         for i in 0..frames {
-            let t = start + (i as f64 * step) as u64;
+            let t = start + at_ms(i, step);
             if t >= end {
                 break;
             }
             let frame = r.export_frame(t);
             // a keyframe where a cut falls since the last picture (not twice in half a second)
-            let prev = if i == 0 { start } else { start + ((i - 1) as f64 * step) as u64 + 1 };
+            let prev = if i == 0 { start } else { start + at_ms(i - 1, step) + 1 };
             let at_cut = i > 0 && cuts.iter().any(|c| (prev..=t).contains(c));
             let keyframe = at_cut && (i as i64 - last_cut_key) as f64 >= fps_f / 2.0;
             if keyframe {
@@ -950,7 +957,7 @@ pub fn export(
             let fail = |e: String| if started { after(e) } else { before(e) };
             w.picture(&frame, i, keyframe).map_err(fail)?;
             started = true;
-            let next_ms = ((i + 1) as f64 * step) as u64;
+            let next_ms = at_ms(i + 1, step);
             w.ahead(next_ms).map_err(after)?;
             if !progress((next_ms as f32 / total_ms as f32).min(1.0)) {
                 return Err(Failure { started: true, error: MediaError::Failed("stopped".into()) });
@@ -960,6 +967,70 @@ pub fn export(
     })();
     r.export_end(prior_fps);
     result
+}
+
+/// Sound for a [`Writer`]: interleaved pieces in order, in one format.
+pub trait Sound: Send {
+    fn format(&self) -> Format;
+    /// Frames in all.
+    fn frames(&self) -> u64;
+    /// The next piece, at most `max_frames` long; `None` at the end.
+    fn read(&mut self, max_frames: usize) -> Option<Vec<f32>>;
+}
+
+impl Sound for SoundOut {
+    fn format(&self) -> Format {
+        SoundOut::format(self)
+    }
+
+    fn frames(&self) -> u64 {
+        SoundOut::frames(self)
+    }
+
+    fn read(&mut self, max_frames: usize) -> Option<Vec<f32>> {
+        SoundOut::read(self, max_frames)
+    }
+}
+
+/// A WAV file's sound (32-bit float or integer samples), read as it's written out.
+pub struct WavSound {
+    reader: hound::WavReader<std::io::BufReader<std::fs::File>>,
+    format: Format,
+    frames: u64,
+}
+
+impl WavSound {
+    pub fn open(path: &Path) -> Result<WavSound, MediaError> {
+        let reader =
+            hound::WavReader::open(path).map_err(|e| MediaError::Failed(format!("{}: {e}", path.display())))?;
+        let spec = reader.spec();
+        let format = Format { rate: spec.sample_rate, channels: spec.channels.clamp(1, 2) };
+        let frames = reader.duration() as u64;
+        Ok(WavSound { reader, format, frames })
+    }
+}
+
+impl Sound for WavSound {
+    fn format(&self) -> Format {
+        self.format
+    }
+
+    fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    fn read(&mut self, max_frames: usize) -> Option<Vec<f32>> {
+        let n = max_frames.max(1) * self.format.channels as usize;
+        let spec = self.reader.spec();
+        let out: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => self.reader.samples::<f32>().take(n).filter_map(Result::ok).collect(),
+            hound::SampleFormat::Int => {
+                let k = 1.0 / (1u64 << (spec.bits_per_sample.max(1) - 1)) as f32;
+                self.reader.samples::<i32>().take(n).filter_map(Result::ok).map(|v| v as f32 * k).collect()
+            }
+        };
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 /// An export's file being written from frames on the GPU (and its sound, its captions): what
@@ -979,7 +1050,7 @@ impl Writer {
         fps: (u32, u32),
         target: &Path,
         keyframe_s: f32,
-        sound: Option<SoundOut>,
+        sound: Option<Box<dyn Sound>>,
         cues: Vec<crate::subtitles::Cue>,
     ) -> Result<Writer, String> {
         supported(s)?;
@@ -1209,7 +1280,13 @@ impl Writer {
     /// Encodes `frame` (premultiplied R'G'B'A, any size: fitted in the picture) as picture `i`;
     /// a keyframe when `keyframe`.
     pub fn picture(&mut self, frame: &wgpu::Texture, i: u64, keyframe: bool) -> Result<(), String> {
-        self.job.picture(frame, i, keyframe)?;
+        let pts = self.job.frame_ns(i);
+        self.picture_at(frame, pts, keyframe)
+    }
+
+    /// [`Writer::picture`] shown at `pts_ns` from the start (a variable rate kept).
+    pub fn picture_at(&mut self, frame: &wgpu::Texture, pts_ns: i64, keyframe: bool) -> Result<(), String> {
+        self.job.picture(frame, pts_ns, keyframe)?;
         self.job.check()
     }
 

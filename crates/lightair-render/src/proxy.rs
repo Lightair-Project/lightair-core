@@ -1,0 +1,340 @@
+//! Proxies and reversed clips on Lightair's own reader and encoders (docs/plans/ffmpeg-free.md
+//! §6.8), FFmpeg's ways behind them for what these can't make yet.
+//!
+//! - **Proxies**: the media backend's pictures (a hardware decoder's, turned and scaled on the
+//!   GPU at their precision) fitted in 1920×1080, encoded as HEVC (Main 10 when the source has
+//!   more than 8 bits), a keyframe every half second, tagged; written to `.part.mp4` and put in
+//!   place once whole.
+//! - **Reversed clips**: the pictures read a GOP's worth at a time from the end, kept on the GPU,
+//!   handed to the encoder last first; the sound read backwards in Rust
+//!   ([`crate::sound::out::reversed`]).
+
+use std::path::Path;
+
+use crate::export_sink::{Sound, WavSound, Writer, rate_of};
+use crate::exporter::{AudioCodec, Container, ExportSettings, PRESETS, Rate, VideoCodec};
+use crate::media::{self, MediaError};
+
+/// The largest a proxy is.
+const PROXY_BOX: (u32, u32) = (1920, 1080);
+
+fn even(v: f64) -> u32 {
+    ((v.round() as u32).max(2)) & !1
+}
+
+/// `size` fitted inside `max` (never larger), even.
+fn fit(size: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let k = (max.0 as f64 / size.0.max(1) as f64).min(max.1 as f64 / size.1.max(1) as f64).min(1.0);
+    (even(size.0 as f64 * k), even(size.1 as f64 * k))
+}
+
+/// Whether a file's video has more than 8 bits a sample.
+fn deep(path: &Path) -> bool {
+    lightair_media::probe(path)
+        .is_ok_and(|info| info.tracks.iter().filter_map(|t| t.video.as_ref()).next().is_some_and(|v| v.bit_depth > 8))
+}
+
+/// A video track's frames, every one in order from a time, exact (the reader's own times, not
+/// a rate's), each converted on the GPU for the encoder.
+struct Frames {
+    video: lightair_media::reader::Video,
+    track: lightair_media::Track,
+    started: bool,
+    start_ns: i64,
+}
+
+impl Frames {
+    fn open(path: &Path, start_ns: i64) -> Result<Frames, MediaError> {
+        let err = |e: lightair_media::Error| MediaError::Failed(format!("{}: {e}", path.display()));
+        let media = lightair_media::reader::open(path).map_err(err)?;
+        let video = media.video(Default::default()).map_err(err)?;
+        let track = video.track().clone();
+        Ok(Frames { video, track, started: false, start_ns })
+    }
+
+    /// The next frame and its time from the file's start (ns).
+    fn next(&mut self) -> Result<Option<(lightair_media::decode::VideoFrame, i64)>, MediaError> {
+        let f = if self.started {
+            self.video.next_frame()
+        } else {
+            self.started = true;
+            self.video.frame_at_ns(self.start_ns)
+        };
+        let f = f.map_err(|e| MediaError::Failed(e.to_string()))?;
+        Ok(f.map(|f| {
+            let ns = self.video.timebase().to_ns(f.pts);
+            (f, ns)
+        }))
+    }
+
+    /// `frame` turned upright and scaled to `size` on the GPU, at its precision, into a texture of
+    /// `format` (into `reuse` when it fits).
+    fn texture(
+        &self,
+        frame: &lightair_media::decode::VideoFrame,
+        gpu: &crate::compose::SharedGpu,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        reuse: Option<&wgpu::Texture>,
+    ) -> Option<wgpu::Texture> {
+        use lightair_media::Colour;
+        use lightair_media::decode::Pixels;
+        let v = self.track.video.as_ref();
+        let colour = if frame.image.colour == Colour::UNSPECIFIED {
+            v.map_or(Colour::UNSPECIFIED, |v| v.colour)
+        } else {
+            frame.image.colour
+        };
+        let spec = crate::convert::Spec {
+            colour: colour.or_default_for(frame.image.width, frame.image.height),
+            siting: crate::convert::Siting::Left,
+            turns: v.map_or(0, |v| (v.rotation.degrees() / 90) as u8),
+            flip: v.is_some_and(|v| v.flip),
+            out: Some(size),
+            peak_nits: 1000.0,
+        };
+        match &frame.image.pixels {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Pixels::PixelBuffer(b) => {
+                // one reference given over to the buffer, released once it's been read
+                let pb = unsafe { crate::texture::PixelBuffer::from_raw(b.clone().into_raw()) }?.with_spec(spec);
+                pb.converted(&gpu.device, &gpu.queue, format, reuse)
+            }
+            Pixels::Cpu(image) => {
+                let planes = crate::convert::upload(&gpu.device, &gpu.queue, image)?;
+                crate::convert::convert(&gpu.device, &gpu.queue, &planes, &spec, format, reuse)
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
+
+/// HEVC in MP4, no sound: what proxies and reversed clips are made as here.
+fn hevc(ten_bit: bool, rate: Rate) -> ExportSettings {
+    ExportSettings {
+        container: Container::Mp4,
+        video: VideoCodec::Hevc,
+        ten_bit,
+        rate,
+        audio: None,
+        size: None,
+        fps: None,
+        ..PRESETS[3].2
+    }
+}
+
+/// A smaller copy of a video for editing (no sound): fitted in 1920×1080, a keyframe every half
+/// second (quick to jump around in), written to `out` once it's whole. `progress(fraction)`
+/// returns false to stop. Lightair's own reader and encoder make it; FFmpeg's
+/// ([`media::make_proxy`]) when they can't.
+pub fn make_proxy(
+    file: &Path,
+    out: &Path,
+    duration_ms: u64,
+    mut progress: impl FnMut(f32) -> bool,
+) -> Result<(), MediaError> {
+    if std::env::var("LIGHTAIR_EXPORT").as_deref() == Ok("ffmpeg") {
+        return media::make_proxy(file, out, duration_ms, progress);
+    }
+    match native_proxy(file, out, duration_ms, &mut progress) {
+        Ok(()) => Ok(()),
+        Err((false, e)) if std::env::var("LIGHTAIR_EXPORT").as_deref() != Ok("native") => {
+            tracing::warn!(error = %e, file = %file.display(), "Lightair can't make this proxy; FFmpeg makes it");
+            media::make_proxy(file, out, duration_ms, progress)
+        }
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// The native proxy; the error says whether anything had been encoded.
+fn native_proxy(
+    file: &Path,
+    out: &Path,
+    duration_ms: u64,
+    progress: &mut dyn FnMut(f32) -> bool,
+) -> Result<(), (bool, MediaError)> {
+    let early = |e: MediaError| (false, e);
+    let probe = media::probe(file).map_err(early)?;
+    let size = fit((probe.width, probe.height), PROXY_BOX);
+    let fps = rate_of(if probe.fps > 0.0 { probe.fps } else { 30.0 });
+    let fps_f = fps.0 as f64 / fps.1 as f64;
+    let ten = deep(file);
+    // enough for a picture to edit by: about 4 Mb/s at 1080p30
+    let kbps = ((size.0 as f64 * size.1 as f64 * fps_f / 15_000.0) as u32).clamp(1_500, 16_000);
+    let settings = hevc(ten, Rate::Bitrate(kbps));
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d).map_err(|e| early(e.into()))?;
+    }
+    let part = out.with_extension("part.mp4");
+    let gpu = crate::compose::shared_gpu().map_err(|e| early(MediaError::Failed(e)))?;
+    let mut writer =
+        Writer::open(&settings, size, fps, &part, 0.5, None, Vec::new()).map_err(|e| early(MediaError::Failed(e)))?;
+    let mut frames = Frames::open(file, 0).map_err(early)?;
+    let total_ns = (duration_ms.max(1) * 1_000_000) as f32;
+    let mut reuse: Option<wgpu::Texture> = None;
+    let mut i = 0u64;
+    let mut first_ns = None;
+    let result = (|| {
+        while let Some((f, ns)) = frames.next().map_err(|e| (i > 0, e))? {
+            let t = frames
+                .texture(&f, &gpu, size, wgpu::TextureFormat::Rgba16Float, reuse.as_ref())
+                .ok_or_else(|| (i > 0, MediaError::Failed("a picture couldn't be converted".into())))?;
+            // each picture at its own time (a variable rate stays as it was)
+            let at = ns - *first_ns.get_or_insert(ns);
+            writer.picture_at(&t, at, false).map_err(|e| (i > 0, MediaError::Failed(e)))?;
+            reuse = Some(t);
+            i += 1;
+            if !progress((ns as f32 / total_ns).min(1.0)) {
+                return Err((true, MediaError::Failed("stopped".into())));
+            }
+        }
+        if i == 0 {
+            return Err((false, MediaError::Unreadable(file.to_path_buf())));
+        }
+        writer.finish().map_err(|e| (true, MediaError::Failed(e)))?;
+        std::fs::rename(&part, out).map_err(|e| (true, e.into()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+/// How long a stretch of pictures is read at once when reversing (about a GOP).
+const REVERSE_STEP_MS: u64 = 500;
+
+/// `from_ms..to_ms` of a file played backwards into `out` (an MP4: HEVC, Main 10 for deeper
+/// sources, and AAC; or a WAV for a sound file): its pictures in reverse order, its sound
+/// (audio track `track`) read backwards. Lightair's own reader and encoders make it; FFmpeg
+/// when they can't.
+pub fn reverse(
+    file: &Path,
+    track: Option<u32>,
+    sound: bool,
+    (from_ms, to_ms): (u64, u64),
+    out: &Path,
+) -> Result<(), MediaError> {
+    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        return crate::sound::out::reversed(file, track, (from_ms, to_ms), out);
+    }
+    if std::env::var("LIGHTAIR_EXPORT").as_deref() != Ok("ffmpeg") {
+        match native_reverse(file, track, sound, (from_ms, to_ms), out) {
+            Ok(()) => return Ok(()),
+            Err((false, e)) if std::env::var("LIGHTAIR_EXPORT").as_deref() != Ok("native") => {
+                tracing::warn!(error = %e, file = %file.display(), "Lightair can't reverse this; FFmpeg does");
+            }
+            Err((_, e)) => return Err(e),
+        }
+    }
+    let ff = media::ffmpeg()?;
+    let mut cmd = media::command(ff);
+    cmd.args(["-v", "error", "-y", "-ss", &format!("{:.3}", from_ms as f64 / 1000.0)])
+        .args(["-to", &format!("{:.3}", to_ms as f64 / 1000.0), "-i"])
+        .arg(file)
+        .args(["-vf", "reverse"]);
+    if sound {
+        cmd.args(["-af", "areverse"]);
+    }
+    if !cmd.arg(out).status()?.success() {
+        return Err(MediaError::Failed("FFmpeg couldn't reverse it".into()));
+    }
+    Ok(())
+}
+
+fn native_reverse(
+    file: &Path,
+    track: Option<u32>,
+    sound: bool,
+    (from_ms, to_ms): (u64, u64),
+    out: &Path,
+) -> Result<(), (bool, MediaError)> {
+    let early = |e: MediaError| (false, e);
+    let probe = media::probe(file).map_err(early)?;
+    let size = (probe.width.max(2) & !1, probe.height.max(2) & !1);
+    let fps = rate_of(if probe.fps > 0.0 { probe.fps } else { 30.0 });
+    let fps_f = fps.0 as f64 / fps.1 as f64;
+    let ten = deep(file);
+    let to_ms = to_ms.min(probe.duration_ms.max(1));
+    let from_ms = from_ms.min(to_ms);
+    // the sound, read backwards into a WAV first
+    let wav = crate::sound::cache().join(format!("reversed-{}.wav", lightair_model::Id::new()));
+    let gone = Gone(wav.clone());
+    let sound: Option<Box<dyn Sound>> = if sound {
+        crate::sound::out::reversed(file, track, (from_ms, to_ms), &wav).map_err(early)?;
+        Some(Box::new(WavSound::open(&wav).map_err(early)?))
+    } else {
+        None
+    };
+    let settings = ExportSettings {
+        audio: sound.as_ref().map(|_| AudioCodec::Aac),
+        audio_kbps: 256,
+        ..hevc(ten, Rate::Quality(85))
+    };
+    let gpu = crate::compose::shared_gpu().map_err(|e| early(MediaError::Failed(e)))?;
+    let part = out.with_extension("part.mp4");
+    let mut writer =
+        Writer::open(&settings, size, fps, &part, 2.0, sound, Vec::new()).map_err(|e| early(MediaError::Failed(e)))?;
+    // pictures kept between reads: 16-bit float for deep sources, else 8-bit
+    let keep = if ten { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
+    let step = 1000.0 / fps_f;
+    let frames = ((to_ms - from_ms) as f64 / step).round().max(1.0) as u64;
+    let mut written = 0u64;
+
+    let result = (|| {
+        // stretches from the end: the frames n in [a, b) shown at from_ms + n × step
+        let per = ((REVERSE_STEP_MS as f64 / step).round() as u64).max(1);
+        let mut b = frames;
+        while b > 0 {
+            let a = b.saturating_sub(per);
+            // the stretch's frames, read from the frame before it (a run that starts on a sync
+            // sample other than the first is taken for the stream's start by the reader's cache)
+            let start_ns = from_ms as i64 * 1_000_000 + (a as f64 * step * 1e6).round() as i64;
+            let end_ns = from_ms as i64 * 1_000_000 + (b as f64 * step * 1e6).round() as i64;
+            let lead_ns = (step * 1e6) as i64;
+            let mut frames = Frames::open(file, (start_ns - lead_ns).max(0)).map_err(|e| (written > 0, e))?;
+            let mut held = Vec::with_capacity((b - a) as usize);
+            while let Some((f, ns)) = frames.next().map_err(|e| (written > 0, e))? {
+                if ns < start_ns - lead_ns / 2 {
+                    continue;
+                }
+                if held.is_empty() && ns > start_ns + lead_ns / 2 {
+                    return Err((written > 0, MediaError::Failed("the reader skipped ahead".into())));
+                }
+                if ns >= end_ns - lead_ns / 2 || held.len() as u64 >= b - a {
+                    break;
+                }
+                let t = frames
+                    .texture(&f, &gpu, size, keep, None)
+                    .ok_or_else(|| (written > 0, MediaError::Failed("a picture couldn't be converted".into())))?;
+                held.push(t);
+            }
+            for t in held.iter().rev() {
+                writer.picture(t, written, false).map_err(|e| (written > 0, MediaError::Failed(e)))?;
+                written += 1;
+                let ms = (written as f64 * step) as u64;
+                writer.ahead(ms).map_err(|e| (true, MediaError::Failed(e)))?;
+            }
+            b = a;
+        }
+        if written == 0 {
+            return Err((false, MediaError::Unreadable(file.to_path_buf())));
+        }
+        writer.finish().map_err(|e| (true, MediaError::Failed(e)))?;
+        std::fs::rename(&part, out).map_err(|e| (true, e.into()))
+    })();
+    drop(gone);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+/// A file removed when this goes.
+struct Gone(std::path::PathBuf);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
