@@ -317,6 +317,13 @@ impl VideoReader for NativeVideo {
         true
     }
 
+    fn seek(&mut self, start_ms: u64) -> bool {
+        self.paced.restart(start_ms as i64 * 1_000_000);
+        self.first = None;
+        self.next_ms = start_ms;
+        true
+    }
+
     fn next_picture(&mut self) -> Option<Picture> {
         let p = match self.first.take() {
             Some(p) => p,
