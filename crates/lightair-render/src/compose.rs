@@ -553,6 +553,10 @@ pub struct Compositor {
     /// The slots holding a texture that isn't the compositor's own (a decoder's buffer, a
     /// caller's texture): never written into.
     imported: std::collections::HashSet<usize>,
+    /// macOS, iOS: decoders' Y'CbCr pictures converted for drawing ([`crate::convert`]), by slot:
+    /// each slot's texture used again for the next picture of the same size.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    converted: HashMap<usize, wgpu::Texture>,
     /// Frames stay in [`Compositor::target`], neither read back nor presented.
     keep: bool,
     /// Clip effects, made when first used, and each slot's picture through its effects.
@@ -749,6 +753,8 @@ pub fn read_texture(texture: &wgpu::Texture) -> Option<Vec<u8>> {
     let bgra = match texture.format() {
         wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => false,
         wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => true,
+        // a decoded picture converted for drawing
+        wgpu::TextureFormat::Rgba16Float => return crate::convert::read_rgba(texture),
         _ => return None,
     };
     let (device, queue) = gpu().ok()?;
@@ -968,6 +974,8 @@ impl Compositor {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             held: Vec::new(),
             imported: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            converted: HashMap::new(),
             keep: false,
             fx: None,
             fx_out: Vec::new(),
@@ -1186,6 +1194,32 @@ impl Compositor {
             let read_back: Vec<u8>;
             let rgba = match l.pixels {
                 Pixels::Rgba(b) => b,
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                Pixels::Buffer(b) if !b.is_direct() => {
+                    // Y'CbCr at the decoder's precision (or a picture to turn or scale): converted
+                    // on the GPU into the slot's own 16-bit float texture, the buffer kept until
+                    // the GPU has read it
+                    let reuse = self.converted.get(&i);
+                    match b.converted(&self.device, &self.queue, wgpu::TextureFormat::Rgba16Float, reuse) {
+                        Some(t) => {
+                            let size = (t.width(), t.height());
+                            self.converted.insert(i, t.clone());
+                            if i < self.slots.len() {
+                                self.slots[i] = (t, size);
+                            } else {
+                                self.slots.push((t, size));
+                            }
+                            self.held.push(b.clone());
+                            // never written into as bytes
+                            self.imported.insert(i);
+                            continue;
+                        }
+                        None => {
+                            read_back = b.rgba().unwrap_or_else(|| vec![0; (l.size.0 * l.size.1 * 4) as usize]);
+                            &read_back
+                        }
+                    }
+                }
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 Pixels::Buffer(b) => {
                     // the decoder's own memory as the slot's texture, kept until it's drawn (a

@@ -12,6 +12,7 @@
 //!   them (springs, evaluated deterministically).
 
 pub mod compose;
+pub mod convert;
 pub mod duck;
 pub use compose::{SharedGpu, set_backends, shared_gpu};
 pub mod edit;
@@ -25,6 +26,7 @@ pub mod loudness;
 pub mod mask;
 pub mod media;
 pub mod mix;
+pub mod native;
 pub mod motion;
 pub mod multicam;
 pub mod pointer;

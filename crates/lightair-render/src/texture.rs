@@ -1,8 +1,15 @@
-//! macOS and iOS: decoded frames as IOSurface-backed pixel buffers (`CVPixelBuffer`, BGRA), drawn
-//! by the compositor as Metal textures made over the same memory. The frame a hardware decoder
-//! wrote is drawn as it is: no copy to the CPU, no upload. A media backend that can hand frames
-//! over this way does it through [`crate::media::VideoReader::next_picture`]; everything else
-//! keeps reading RGBA bytes.
+//! macOS and iOS: decoded frames as IOSurface-backed pixel buffers (`CVPixelBuffer`), drawn by
+//! the compositor as Metal textures made over the same memory: no copy to the CPU, no upload.
+//!
+//! - **BGRA** shown as it is is sampled directly.
+//! - **Y'CbCr at the decoder's precision** (`420v`/`420f` NV12, `x420`/`xf20` P010,
+//!   `x422`/`xf22` 10-bit 4:2:2, `y416` 4:4:4 with alpha) and 16-bit float RGBA (`RGhA`): each
+//!   plane is a Metal texture over its part of the IOSurface (8- or 16-bit integer samples), and
+//!   [`crate::convert`] makes them RGBA in a 16-bit float texture with the picture's matrix,
+//!   range, chroma siting, transfer, turn and size ([`PixelBuffer::with_spec`]).
+//!
+//! A media backend that can hand frames over this way does it through
+//! [`crate::media::VideoReader::next_picture`]; everything else keeps reading RGBA bytes.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -12,93 +19,251 @@ use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
-    CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_4444AYpCbCr16,
 };
 use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
 
-/// A decoded frame in an IOSurface-backed BGRA pixel buffer.
+use crate::convert::{Kind, Planes, Spec};
+
+/// A decoded frame in an IOSurface-backed pixel buffer, and how to show it.
 #[derive(Clone)]
-pub struct PixelBuffer(CFRetained<CVPixelBuffer>);
+pub struct PixelBuffer {
+    buffer: CFRetained<CVPixelBuffer>,
+    /// How it's converted: its colour, turn and size. `None`: BGRA shown as it is, or Y'CbCr
+    /// with the colour its size and format imply.
+    spec: Option<Spec>,
+}
 
 // CoreVideo's buffers are reference counted thread-safely, and a decoded frame isn't written
 // again once it's handed over.
 unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 
+/// How a CoreVideo format's planes are read: the layout, and each plane's Metal and wgpu formats.
+fn layout(cv: u32) -> Option<(Kind, &'static [(MTLPixelFormat, wgpu::TextureFormat)])> {
+    use wgpu::TextureFormat as F;
+    const NV12: &[(MTLPixelFormat, wgpu::TextureFormat)] =
+        &[(MTLPixelFormat::R8Uint, F::R8Uint), (MTLPixelFormat::RG8Uint, F::Rg8Uint)];
+    const P16: &[(MTLPixelFormat, wgpu::TextureFormat)] =
+        &[(MTLPixelFormat::R16Uint, F::R16Uint), (MTLPixelFormat::RG16Uint, F::Rg16Uint)];
+    Some(match cv {
+        x if x == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || x == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange =>
+        {
+            (Kind::Biplanar { depth: 8, container: 8, sub: (2, 2) }, NV12)
+        }
+        x if x == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || x == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange =>
+        {
+            (Kind::Biplanar { depth: 10, container: 16, sub: (2, 2) }, P16)
+        }
+        x if x == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            || x == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange =>
+        {
+            (Kind::Biplanar { depth: 10, container: 16, sub: (2, 1) }, P16)
+        }
+        x if x == kCVPixelFormatType_32BGRA => {
+            (Kind::Rgba8 { bgra: true }, &[(MTLPixelFormat::RGBA8Uint, F::Rgba8Uint)])
+        }
+        x if x == kCVPixelFormatType_4444AYpCbCr16 => (Kind::Aycc16, &[(MTLPixelFormat::RGBA16Uint, F::Rgba16Uint)]),
+        x if x == kCVPixelFormatType_64RGBAHalf => (Kind::RgbaFloat, &[(MTLPixelFormat::RGBA16Float, F::Rgba16Float)]),
+        _ => return None,
+    })
+}
+
+fn full_range(cv: u32) -> bool {
+    cv == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        || cv == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        || cv == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+}
+
+/// A Metal texture over one plane of an IOSurface, as a wgpu texture.
+fn plane_texture(
+    device: &wgpu::Device,
+    buffer: &CVPixelBuffer,
+    plane: usize,
+    planar: bool,
+    formats: (MTLPixelFormat, wgpu::TextureFormat),
+    usage: MTLTextureUsage,
+    wgpu_usage: wgpu::TextureUsages,
+) -> Option<wgpu::Texture> {
+    let (w, h) = if planar {
+        (CVPixelBufferGetWidthOfPlane(buffer, plane) as u32, CVPixelBufferGetHeightOfPlane(buffer, plane) as u32)
+    } else {
+        (CVPixelBufferGetWidth(buffer) as u32, CVPixelBufferGetHeight(buffer) as u32)
+    };
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let iosurface = CVPixelBufferGetIOSurface(Some(buffer))?;
+    let raw: Retained<ProtocolObject<dyn MTLTexture>> = {
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                formats.0, w as usize, h as usize, false,
+            )
+        };
+        desc.setUsage(usage);
+        hal.raw_device().newTextureWithDescriptor_iosurface_plane(&desc, &iosurface, plane)?
+    };
+    let hal_texture = unsafe {
+        wgpu::hal::metal::Device::texture_from_raw(
+            raw,
+            formats.1,
+            MTLTextureType::Type2D,
+            1,
+            1,
+            wgpu::hal::CopyExtent { width: w, height: h, depth: 1 },
+            None,
+        )
+    };
+    Some(unsafe {
+        device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+            hal_texture,
+            &wgpu::TextureDescriptor {
+                label: Some("lightair-decoded"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: formats.1,
+                usage: wgpu_usage,
+                view_formats: &[],
+            },
+            wgpu::TextureUses::RESOURCE,
+        )
+    })
+}
+
 impl PixelBuffer {
     /// Takes over a `CVPixelBufferRef` and the one reference its caller gave up (a platform's
-    /// decoder hands frames across as raw pointers). `None` for a null pointer, or a buffer
-    /// that isn't BGRA in an IOSurface (it's released).
+    /// decoder hands frames across as raw pointers). `None` for a null pointer, or a buffer that
+    /// isn't in an IOSurface or is in a format this can't draw (it's released).
     ///
     /// # Safety
     /// `raw` must be a `CVPixelBufferRef` the caller owns one reference to, given up here.
     pub unsafe fn from_raw(raw: *mut c_void) -> Option<PixelBuffer> {
         let buffer: CFRetained<CVPixelBuffer> = unsafe { CFRetained::from_raw(NonNull::new(raw.cast())?) };
-        let bgra = CVPixelBufferGetPixelFormatType(&buffer) == kCVPixelFormatType_32BGRA;
-        (bgra && CVPixelBufferGetIOSurface(Some(&buffer)).is_some()).then_some(PixelBuffer(buffer))
+        let known = layout(CVPixelBufferGetPixelFormatType(&buffer)).is_some();
+        (known && CVPixelBufferGetIOSurface(Some(&buffer)).is_some()).then_some(PixelBuffer { buffer, spec: None })
     }
 
+    /// Shown as `spec` says: its colour, turn and size.
+    pub fn with_spec(mut self, spec: Spec) -> PixelBuffer {
+        self.spec = Some(spec);
+        self
+    }
+
+    /// The size it's shown at (turned and scaled when its spec says so).
     pub fn size(&self) -> (u32, u32) {
-        (CVPixelBufferGetWidth(&self.0) as u32, CVPixelBufferGetHeight(&self.0) as u32)
+        let coded = self.coded_size();
+        self.spec.as_ref().map_or(coded, |s| s.shown(coded))
     }
 
-    /// A texture over the same memory (Metal only; `None` otherwise or on failure). Sampled, it
-    /// reads as RGBA, as an uploaded frame does. The buffer must outlive the GPU's use of it.
-    pub(crate) fn texture(&self, device: &wgpu::Device) -> Option<wgpu::Texture> {
-        let (w, h) = self.size();
-        let iosurface = CVPixelBufferGetIOSurface(Some(&self.0))?;
-        let raw: Retained<ProtocolObject<dyn MTLTexture>> = {
-            let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
-            let desc = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    MTLPixelFormat::BGRA8Unorm,
-                    w as usize,
-                    h as usize,
-                    false,
-                )
-            };
-            desc.setUsage(MTLTextureUsage::ShaderRead);
-            hal.raw_device().newTextureWithDescriptor_iosurface_plane(&desc, &iosurface, 0)?
-        };
-        let hal_texture = unsafe {
-            wgpu::hal::metal::Device::texture_from_raw(
-                raw,
-                wgpu::TextureFormat::Bgra8Unorm,
-                MTLTextureType::Type2D,
-                1,
-                1,
-                wgpu::hal::CopyExtent { width: w, height: h, depth: 1 },
-                None,
-            )
-        };
-        Some(unsafe {
-            device.create_texture_from_hal::<wgpu::hal::api::Metal>(
-                hal_texture,
-                &wgpu::TextureDescriptor {
-                    label: Some("lightair-decoded"),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Bgra8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::TextureUses::RESOURCE,
-            )
+    /// The decoded picture's own size.
+    pub fn coded_size(&self) -> (u32, u32) {
+        (CVPixelBufferGetWidth(&self.buffer) as u32, CVPixelBufferGetHeight(&self.buffer) as u32)
+    }
+
+    /// The CoreVideo pixel format.
+    pub fn cv_format(&self) -> u32 {
+        CVPixelBufferGetPixelFormatType(&self.buffer)
+    }
+
+    /// BGRA shown as it is: sampled directly, no conversion.
+    pub fn is_direct(&self) -> bool {
+        self.cv_format() == kCVPixelFormatType_32BGRA
+            && self
+                .spec
+                .as_ref()
+                .is_none_or(|s| s.turns % 4 == 0 && !s.flip && s.shown(self.coded_size()) == self.coded_size())
+    }
+
+    /// How it's converted.
+    pub fn spec(&self) -> Spec {
+        let coded = self.coded_size();
+        self.spec.unwrap_or_else(|| {
+            let colour = lightair_media::Colour { full_range: full_range(self.cv_format()), ..Default::default() };
+            Spec::new(colour, coded)
         })
     }
 
-    /// Its pixels as RGBA bytes, for what reads frames on the CPU (thumbnails, a take's own
-    /// renderer).
-    pub fn rgba(&self) -> Option<Vec<u8>> {
-        let (w, h) = self.size();
-        if unsafe { CVPixelBufferLockBaseAddress(&self.0, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+    /// A texture over the same memory (BGRA shown as it is, Metal only; `None` otherwise or on
+    /// failure). Sampled, it reads as RGBA, as an uploaded frame does. The buffer must outlive
+    /// the GPU's use of it.
+    pub(crate) fn texture(&self, device: &wgpu::Device) -> Option<wgpu::Texture> {
+        if !self.is_direct() {
             return None;
         }
-        let base = CVPixelBufferGetBaseAddress(&self.0) as *const u8;
-        let stride = CVPixelBufferGetBytesPerRow(&self.0);
+        plane_texture(
+            device,
+            &self.buffer,
+            0,
+            false,
+            (MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm),
+            MTLTextureUsage::ShaderRead,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+    }
+
+    /// Its planes as textures over the same memory (Metal only).
+    pub fn planes(&self, device: &wgpu::Device) -> Option<Planes> {
+        let (kind, formats) = layout(self.cv_format())?;
+        let planar = formats.len() > 1;
+        let textures = formats
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                plane_texture(
+                    device,
+                    &self.buffer,
+                    i,
+                    planar,
+                    *f,
+                    MTLTextureUsage::ShaderRead,
+                    wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Planes { kind, size: self.coded_size(), textures })
+    }
+
+    /// Converted to RGBA in a texture of `format` (`Rgba16Float` to draw), at [`PixelBuffer::size`]:
+    /// into `reuse` when it fits. The buffer must outlive the GPU's use of it (the work is
+    /// submitted here).
+    pub fn converted(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        reuse: Option<&wgpu::Texture>,
+    ) -> Option<wgpu::Texture> {
+        let planes = self.planes(device)?;
+        let mut spec = self.spec();
+        spec.out = Some(self.size());
+        crate::convert::convert(device, queue, &planes, &spec, format, reuse)
+    }
+
+    /// Its pixels as RGBA bytes at [`PixelBuffer::size`], for what reads frames on the CPU
+    /// (thumbnails, a take's own renderer): BGRA as it is read directly, the rest converted on
+    /// the GPU and read back.
+    pub fn rgba(&self) -> Option<Vec<u8>> {
+        if !self.is_direct() {
+            let gpu = crate::compose::shared_gpu().ok()?;
+            let t = self.converted(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm, None)?;
+            return crate::compose::read_texture(&t);
+        }
+        let (w, h) = self.coded_size();
+        if unsafe { CVPixelBufferLockBaseAddress(&self.buffer, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+            return None;
+        }
+        let base = CVPixelBufferGetBaseAddress(&self.buffer) as *const u8;
+        let stride = CVPixelBufferGetBytesPerRow(&self.buffer);
         let out = (!base.is_null()).then(|| {
             let mut out = Vec::with_capacity(w as usize * h as usize * 4);
             for y in 0..h as usize {
@@ -109,7 +274,7 @@ impl PixelBuffer {
             }
             out
         });
-        unsafe { CVPixelBufferUnlockBaseAddress(&self.0, CVPixelBufferLockFlags::ReadOnly) };
+        unsafe { CVPixelBufferUnlockBaseAddress(&self.buffer, CVPixelBufferLockFlags::ReadOnly) };
         out
     }
 }

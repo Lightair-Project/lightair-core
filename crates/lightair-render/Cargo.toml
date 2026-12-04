@@ -12,6 +12,7 @@ lightair-isolate.workspace = true
 lightair-audio.workspace = true
 lightair-store.workspace = true
 lightair-fonts.workspace = true
+lightair-media.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

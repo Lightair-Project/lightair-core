@@ -5,8 +5,9 @@
 //! The helpers are found in `LIGHTAIR_FFMPEG_DIR`, next to Lightair, or on the PATH.
 //!
 //! Reading media goes through a [`Backend`]: FFmpeg's ([`Ffmpeg`]) unless the app sets another
-//! with [`set_backend`] (a phone's, over its platform's decoders; a test's, with made frames).
-//! Encoding is FFmpeg's here for now.
+//! with [`set_backend`] (Lightair's own reader first, FFmpeg behind it: [`crate::native::Chain`];
+//! a phone's, over its platform's decoders; a test's, with made frames). Encoding is FFmpeg's
+//! here for now.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,28 @@ pub trait Backend: Send + Sync {
         let start = (from as usize * c).min(all.len());
         Ok(all[start..(start + frames * c).min(all.len())].to_vec())
     }
+    /// Thumbnails along a video, one every `every_ms` from its start: BGRA at `size`, in order.
+    /// `keyframes`: from its sync samples only (quick; fewer than asked when it has too few);
+    /// otherwise its frames at that rate. By default read through [`Backend::video`].
+    fn thumbnails(
+        &self,
+        path: &Path,
+        every_ms: u64,
+        size: (u32, u32),
+        _keyframes: bool,
+    ) -> Result<Vec<Vec<u8>>, MediaError> {
+        let mut v = self.video(path, 0, 1000.0 / every_ms.max(1) as f64, size)?;
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        while v.next(&mut buf) {
+            let mut f = std::mem::take(&mut buf);
+            for p in f.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            out.push(f);
+        }
+        Ok(out)
+    }
 }
 
 /// A video's frames in time order, from a [`Backend`].
@@ -127,7 +150,9 @@ pub fn backend() -> Arc<dyn Backend> {
     BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Arc::new(Ffmpeg))
 }
 
-/// FFmpeg, run as a helper program: the desktop's backend.
+/// FFmpeg, run as a helper program: the desktop's backend until Lightair's own reads everything
+/// (the fallback behind it meanwhile: [`crate::native::Chain`]).
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Ffmpeg;
 
 impl Backend for Ffmpeg {
@@ -171,6 +196,16 @@ impl Backend for Ffmpeg {
         frames: usize,
     ) -> Result<Vec<f32>, MediaError> {
         crate::sound::ffmpeg_decode_range(path, track, rate, channels, from, frames)
+    }
+
+    fn thumbnails(
+        &self,
+        path: &Path,
+        every_ms: u64,
+        size: (u32, u32),
+        keyframes: bool,
+    ) -> Result<Vec<Vec<u8>>, MediaError> {
+        ffmpeg_thumbnails(path, every_ms, size, keyframes)
     }
 }
 
@@ -371,7 +406,7 @@ fn ffmpeg_audio_tracks(path: &Path) -> Vec<String> {
 }
 
 /// The track names muxers write when the track has none of its own.
-const DEFAULT_TRACK_NAMES: [&str; 8] = [
+pub(crate) const DEFAULT_TRACK_NAMES: [&str; 8] = [
     "SoundHandler",
     "VideoHandler",
     "Core Media Audio",
@@ -955,7 +990,7 @@ pub type Thumbnails = (Vec<Vec<u8>>, (u32, u32));
 
 /// Thumbnails along a video of `duration_ms`, one every `every_ms`, `height` pixels tall and as
 /// wide as the video's shape: BGRA, in order, and their size. Read from its keyframes (quick),
-/// or every frame when it has too few keyframes for that.
+/// or every frame when it has too few keyframes for that (through the [`backend`]).
 pub fn filmstrip(
     path: &Path,
     duration_ms: u64,
@@ -965,18 +1000,23 @@ pub fn filmstrip(
 ) -> Result<Thumbnails, MediaError> {
     let size = ((((height as f32 * aspect).round() as u32).max(2)) & !1, height & !1);
     let wanted = (duration_ms / every_ms.max(1)) as usize;
-    let quick = thumbnails(path, every_ms, size, true)?;
+    let quick = backend().thumbnails(path, every_ms, size, true)?;
     if quick.len() * 2 >= wanted && !quick.is_empty() {
         return Ok((quick, size));
     }
-    let all = thumbnails(path, every_ms, size, false)?;
+    let all = backend().thumbnails(path, every_ms, size, false)?;
     if all.is_empty() {
         return Err(MediaError::Unreadable(path.to_path_buf()));
     }
     Ok((all, size))
 }
 
-fn thumbnails(path: &Path, every_ms: u64, size: (u32, u32), keyframes: bool) -> Result<Vec<Vec<u8>>, MediaError> {
+fn ffmpeg_thumbnails(
+    path: &Path,
+    every_ms: u64,
+    size: (u32, u32),
+    keyframes: bool,
+) -> Result<Vec<Vec<u8>>, MediaError> {
     let mut cmd = command(ffmpeg()?);
     cmd.args(["-v", "error"]);
     if keyframes {
