@@ -57,7 +57,6 @@ fn spec_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Spec {
 /// A decoded frame as the compositor draws it, at `size`.
 fn picture_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Option<Picture> {
     let spec = spec_of(frame, track, size);
-    #[allow(unreachable_patterns)] // only CPU pictures where there's no platform decoder
     match &frame.image.pixels {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         Pixels::PixelBuffer(b) => {
@@ -89,6 +88,7 @@ fn picture_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Option<Pic
 }
 
 /// A decoded frame as RGBA bytes at `size` (converted on the GPU, dithered to 8 bits).
+#[allow(unreachable_patterns)] // only CPU pictures where there's no platform decoder
 fn rgba_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Option<Vec<u8>> {
     let spec = spec_of(frame, track, size);
     match &frame.image.pixels {
