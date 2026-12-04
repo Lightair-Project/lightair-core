@@ -55,9 +55,36 @@ impl Resample {
                 }
             })
             .and_then(|r| r.map_err(|e| tracing::warn!("resampler: {e}")).ok());
-        let skip = inner.as_ref().map_or(0, |r| r.output_delay());
+        // The filter delays the sound by its half length less one output frame, a fraction of a
+        // frame at most rates. Some zero frames put in front of the input (each worth `ratio`
+        // output frames) make that delay a whole number of output frames, and those are dropped.
+        let taps = match quality {
+            Quality::Best => 256.0,
+            Quality::Fast => 128.0,
+        };
+        let delay = taps * ratio / 2.0 - 1.0;
+        let (lead, skip) = if inner.is_some() { Self::lead_and_skip(delay, ratio) } else { (0, 0) };
         let scratch = vec![0.0; inner.as_ref().map_or(0, |r| r.output_frames_max()) * channels];
-        Resample { inner, channels, pending: Vec::new(), scratch, skip, made: 0 }
+        let pending = vec![0.0; lead * channels];
+        Resample { inner, channels, pending, scratch, skip, made: 0 }
+    }
+
+    /// Zero input frames to put in front, and output frames to drop after, that leave the least
+    /// of the delay `delay` (output frames) over: the delay plus the lead's worth is a whole
+    /// number of output frames, or as near as a lead up to a few thousand frames gets.
+    fn lead_and_skip(delay: f64, ratio: f64) -> (usize, usize) {
+        let mut best = (0usize, f64::MAX);
+        for lead in 0..4096usize {
+            let total = delay + lead as f64 * ratio;
+            let off = (total - total.round()).abs();
+            if off < best.1 - 1e-9 {
+                best = (lead, off);
+            }
+            if off < 1e-4 {
+                break;
+            }
+        }
+        (best.0, (delay + best.0 as f64 * ratio).round().max(0.0) as usize)
     }
 
     /// Output frames given so far.
