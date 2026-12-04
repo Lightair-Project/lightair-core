@@ -61,3 +61,8 @@ windows = { version = "0.62", features = [
   "Win32_System_Com",
   "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# the writers the tests build their files with (recordings, FLAC, PNG) and scratch directories
+lightair-encode = { path = "../lightair-encode" }
+tempfile = "3"
