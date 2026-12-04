@@ -1,6 +1,7 @@
 //! The buffers DXVA decoding takes, laid out byte for byte as Microsoft's `dxva.h` declares them
 //! (1-byte packing, as that header sets for every structure here), from the DXVA specifications
-//! for H.264/AVC, HEVC and MPEG-2 (DXVA 1.0's MPEG-2 structures, which Direct3D 11 still uses).
+//! for H.264/AVC, HEVC, MPEG-2 (DXVA 1.0's MPEG-2 structures, which Direct3D 11 still uses),
+//! VP9 (the DXVA specification for VP8 and VP9) and AV1.
 //!
 //! Bit fields are filled through the `*_flags` helpers: C bit fields in a `USHORT`/`UINT32`
 //! are allocated from the least significant bit up by the compilers `dxva.h` is built with.
@@ -454,6 +455,255 @@ pub struct SliceInfo {
     pub w_bad_slice_chopping: u16,
 }
 unsafe impl Pod for SliceInfo {}
+
+// --------------------------------------------------------------------------------------- VP9
+
+/// Packs bit fields declared in this order into an integer, the first in the least significant
+/// bits (as the compilers `dxva.h` is built with allocate them): `(value, width)` pairs.
+pub fn pack_bits(fields: &[(u32, u32)]) -> u32 {
+    let mut v = 0u32;
+    let mut at = 0u32;
+    for &(value, width) in fields {
+        v |= (value & ((1u32 << width) - 1)) << at;
+        at += width;
+    }
+    v
+}
+
+/// `DXVA_segmentation_VP9` (83 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct SegmentationVp9 {
+    /// `enabled:1, update_map:1, temporal_update:1, abs_delta:1`
+    pub w_segment_info_flags: u8,
+    pub tree_probs: [u8; 7],
+    pub pred_probs: [u8; 3],
+    pub feature_data: [[i16; 4]; 8],
+    pub feature_mask: [u8; 8],
+}
+
+/// `DXVA_PicParams_VP9` (208 bytes). Picture entries are `DXVA_PicEntry_VPx` (a surface index
+/// in the low 7 bits; `0xFF` is none), as [`pic_entry`] makes them.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct PicParamsVp9 {
+    pub curr_pic: u8,
+    pub profile: u8,
+    /// `frame_type:1, show_frame:1, error_resilient_mode:1, subsampling_x:1, subsampling_y:1,
+    /// extra_plane:1, refresh_frame_context:1, frame_parallel_decoding_mode:1, intra_only:1,
+    /// frame_context_idx:2, reset_frame_context:2, allow_high_precision_mv:1`
+    pub w_format_and_picture_info_flags: u16,
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth_minus8_luma: u8,
+    pub bit_depth_minus8_chroma: u8,
+    pub interp_filter: u8,
+    pub reserved8_bits: u8,
+    pub ref_frame_map: [u8; 8],
+    pub ref_frame_coded_width: [u32; 8],
+    pub ref_frame_coded_height: [u32; 8],
+    pub frame_refs: [u8; 3],
+    pub ref_frame_sign_bias: [i8; 4],
+    pub filter_level: i8,
+    pub sharpness_level: i8,
+    /// `mode_ref_delta_enabled:1, mode_ref_delta_update:1, use_prev_in_find_mv_refs:1`
+    pub w_control_info_flags: u8,
+    pub ref_deltas: [i8; 4],
+    pub mode_deltas: [i8; 2],
+    pub base_qindex: i16,
+    pub y_dc_delta_q: i8,
+    pub uv_dc_delta_q: i8,
+    pub uv_ac_delta_q: i8,
+    pub segments: SegmentationVp9,
+    pub log2_tile_cols: u8,
+    pub log2_tile_rows: u8,
+    pub uncompressed_header_size_byte_aligned: u16,
+    pub first_partition_size: u16,
+    pub reserved16_bits: u16,
+    pub reserved32_bits: u32,
+    pub status_report_feedback_number: u32,
+}
+unsafe impl Pod for PicParamsVp9 {}
+
+// --------------------------------------------------------------------------------------- AV1
+
+/// `DXVA_PicEntry_AV1` (36 bytes): a reference frame as the current frame uses it.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct PicEntryAv1 {
+    pub width: u32,
+    pub height: u32,
+    /// The global motion parameters (`gm_params`).
+    pub wmmat: [i32; 6],
+    /// `wminvalid:1, wmtype:2`
+    pub global_motion_flags: u8,
+    /// An index into `RefFrameMapTextureIndex`, 0xFF for none.
+    pub index: u8,
+    pub reserved16_bits: u16,
+}
+unsafe impl Pod for PicEntryAv1 {}
+
+/// `DXVA_PicParams_AV1` (912 bytes), its nested structures flattened in order.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct PicParamsAv1 {
+    pub width: u32,
+    pub height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub curr_pic_texture_index: u8,
+    pub superres_denom: u8,
+    pub bitdepth: u8,
+    pub seq_profile: u8,
+    pub tile_cols: u8,
+    pub tile_rows: u8,
+    pub tile_context_update_id: u16,
+    /// Tile widths and heights in superblocks.
+    pub tile_widths: [u16; 64],
+    pub tile_heights: [u16; 64],
+    /// `use_128x128_superblock, intra_edge_filter, interintra_compound, masked_compound,
+    /// warped_motion, dual_filter, jnt_comp, screen_content_tools, integer_mv, cdef,
+    /// restoration, film_grain, intrabc, high_precision_mv, switchable_motion_mode,
+    /// filter_intra, disable_frame_end_update_cdf, disable_cdf_update, reference_mode,
+    /// skip_mode, reduced_tx_set, superres` (1 bit each), `tx_mode:2, use_ref_frame_mvs:1,
+    /// enable_ref_frame_mvs:1, reference_frame_update:1`
+    pub coding_param_tool_flags: u32,
+    /// `frame_type:2, show_frame:1, showable_frame:1, subsampling_x:1, subsampling_y:1,
+    /// mono_chrome:1`
+    pub format_and_picture_info_flags: u8,
+    pub primary_ref_frame: u8,
+    pub order_hint: u8,
+    pub order_hint_bits: u8,
+    pub frame_refs: [PicEntryAv1; 7],
+    pub ref_frame_map_texture_index: [u8; 8],
+    pub lf_filter_level: [u8; 2],
+    pub lf_filter_level_u: u8,
+    pub lf_filter_level_v: u8,
+    pub lf_sharpness_level: u8,
+    /// `mode_ref_delta_enabled:1, mode_ref_delta_update:1, delta_lf_multi:1,
+    /// delta_lf_present:1`
+    pub lf_control_flags: u8,
+    pub lf_ref_deltas: [i8; 8],
+    pub lf_mode_deltas: [i8; 2],
+    pub lf_delta_lf_res: u8,
+    pub lf_frame_restoration_type: [u8; 3],
+    pub lf_log2_restoration_unit_size: [u16; 3],
+    pub lf_reserved16_bits: u16,
+    /// `delta_q_present:1, delta_q_res:2`
+    pub q_control_flags: u8,
+    pub q_base_qindex: u8,
+    pub q_y_dc_delta_q: i8,
+    pub q_u_dc_delta_q: i8,
+    pub q_v_dc_delta_q: i8,
+    pub q_u_ac_delta_q: i8,
+    pub q_v_ac_delta_q: i8,
+    /// Quantiser matrix levels, 0xFF when the frame uses none.
+    pub q_qm_y: u8,
+    pub q_qm_u: u8,
+    pub q_qm_v: u8,
+    pub q_reserved16_bits: u16,
+    /// `damping:2, bits:2` (damping minus 3)
+    pub cdef_control_flags: u8,
+    /// `primary:6, secondary:2` each
+    pub cdef_y_strengths: [u8; 8],
+    pub cdef_uv_strengths: [u8; 8],
+    pub interp_filter: u8,
+    /// `enabled:1, update_map:1, update_data:1, temporal_update:1`
+    pub seg_control_flags: u8,
+    pub seg_reserved24_bits: [u8; 3],
+    /// `alt_q, alt_lf_y_v, alt_lf_y_h, alt_lf_u, alt_lf_v, ref_frame, skip, globalmv`, a bit each
+    pub seg_feature_mask: [u8; 8],
+    pub seg_feature_data: [[i16; 8]; 8],
+    /// `apply_grain:1, scaling_shift_minus8:2, chroma_scaling_from_luma:1, ar_coeff_lag:2,
+    /// ar_coeff_shift_minus6:2, grain_scale_shift:2, overlap_flag:1,
+    /// clip_to_restricted_range:1, matrix_coeff_is_identity:1`
+    pub fg_control_flags: u16,
+    pub fg_grain_seed: u16,
+    pub fg_scaling_points_y: [[u8; 2]; 14],
+    pub fg_num_y_points: u8,
+    pub fg_scaling_points_cb: [[u8; 2]; 10],
+    pub fg_num_cb_points: u8,
+    pub fg_scaling_points_cr: [[u8; 2]; 10],
+    pub fg_num_cr_points: u8,
+    /// The coefficients plus 128, as coded.
+    pub fg_ar_coeffs_y: [u8; 24],
+    pub fg_ar_coeffs_cb: [u8; 25],
+    pub fg_ar_coeffs_cr: [u8; 25],
+    pub fg_cb_mult: u8,
+    pub fg_cb_luma_mult: u8,
+    pub fg_cr_mult: u8,
+    pub fg_cr_luma_mult: u8,
+    pub fg_reserved8_bits: u8,
+    pub fg_cb_offset: i16,
+    pub fg_cr_offset: i16,
+    pub reserved32_bits: u32,
+    pub status_report_feedback_number: u32,
+}
+unsafe impl Pod for PicParamsAv1 {}
+
+/// `DXVA_Tile_AV1` (16 bytes): where one tile's data is in the bitstream buffer.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct TileAv1 {
+    pub data_offset: u32,
+    pub data_size: u32,
+    pub row: u16,
+    pub column: u16,
+    pub reserved16_bits: u16,
+    /// 0xFF: no anchor frame (large-scale tile decoding isn't used).
+    pub anchor_frame: u8,
+    pub reserved8_bits: u8,
+}
+unsafe impl Pod for TileAv1 {}
+
+// VP9 and AV1 sizes and offsets as `dxva.h` (Windows SDK 10.0.26100) lays them out (1-byte
+// packing), checked with clang; bit fields as listed above, from bit 0 up.
+const _: () = {
+    assert!(size_of::<SegmentationVp9>() == 83);
+    assert!(size_of::<PicParamsVp9>() == 208);
+    assert!(offset_of!(PicParamsVp9, width) == 4);
+    assert!(offset_of!(PicParamsVp9, ref_frame_map) == 16);
+    assert!(offset_of!(PicParamsVp9, ref_frame_coded_width) == 24);
+    assert!(offset_of!(PicParamsVp9, frame_refs) == 88);
+    assert!(offset_of!(PicParamsVp9, ref_frame_sign_bias) == 91);
+    assert!(offset_of!(PicParamsVp9, w_control_info_flags) == 97);
+    assert!(offset_of!(PicParamsVp9, base_qindex) == 104);
+    assert!(offset_of!(PicParamsVp9, segments) == 109);
+    assert!(offset_of!(PicParamsVp9, log2_tile_cols) == 192);
+    assert!(offset_of!(PicParamsVp9, uncompressed_header_size_byte_aligned) == 194);
+    assert!(offset_of!(PicParamsVp9, status_report_feedback_number) == 204);
+    assert!(size_of::<PicEntryAv1>() == 36);
+    assert!(offset_of!(PicEntryAv1, global_motion_flags) == 32);
+    assert!(size_of::<PicParamsAv1>() == 912);
+    assert!(offset_of!(PicParamsAv1, tile_cols) == 20);
+    assert!(offset_of!(PicParamsAv1, tile_widths) == 24);
+    assert!(offset_of!(PicParamsAv1, tile_heights) == 152);
+    assert!(offset_of!(PicParamsAv1, coding_param_tool_flags) == 280);
+    assert!(offset_of!(PicParamsAv1, format_and_picture_info_flags) == 284);
+    assert!(offset_of!(PicParamsAv1, frame_refs) == 288);
+    assert!(offset_of!(PicParamsAv1, ref_frame_map_texture_index) == 540);
+    assert!(offset_of!(PicParamsAv1, lf_filter_level) == 548);
+    assert!(offset_of!(PicParamsAv1, lf_ref_deltas) == 554);
+    assert!(offset_of!(PicParamsAv1, lf_log2_restoration_unit_size) == 568);
+    assert!(offset_of!(PicParamsAv1, q_control_flags) == 576);
+    assert!(offset_of!(PicParamsAv1, q_qm_y) == 583);
+    assert!(offset_of!(PicParamsAv1, cdef_control_flags) == 588);
+    assert!(offset_of!(PicParamsAv1, cdef_uv_strengths) == 597);
+    assert!(offset_of!(PicParamsAv1, interp_filter) == 605);
+    assert!(offset_of!(PicParamsAv1, seg_control_flags) == 606);
+    assert!(offset_of!(PicParamsAv1, seg_feature_mask) == 610);
+    assert!(offset_of!(PicParamsAv1, seg_feature_data) == 618);
+    assert!(offset_of!(PicParamsAv1, fg_control_flags) == 746);
+    assert!(offset_of!(PicParamsAv1, fg_scaling_points_y) == 750);
+    assert!(offset_of!(PicParamsAv1, fg_num_y_points) == 778);
+    assert!(offset_of!(PicParamsAv1, fg_num_cr_points) == 820);
+    assert!(offset_of!(PicParamsAv1, fg_ar_coeffs_y) == 821);
+    assert!(offset_of!(PicParamsAv1, fg_ar_coeffs_cr) == 870);
+    assert!(offset_of!(PicParamsAv1, fg_cb_offset) == 900);
+    assert!(offset_of!(PicParamsAv1, status_report_feedback_number) == 908);
+    assert!(size_of::<TileAv1>() == 16);
+    assert!(offset_of!(TileAv1, anchor_frame) == 14);
+};
 
 // Sizes and offsets as `dxva.h` (Windows SDK 10.0.26100) lays them out with 1-byte packing.
 const _: () = {

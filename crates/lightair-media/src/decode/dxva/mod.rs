@@ -1,8 +1,9 @@
 //! Video decoding on the GPU through DXVA, the part that doesn't touch the GPU: Lightair reads
-//! each codec's headers itself (ITU-T H.264, ITU-T H.265, ISO/IEC 13818-2), keeps the decoded
-//! picture buffer and the reference marking, and fills the picture parameters, quantisation
-//! matrices and slice controls Microsoft's DXVA specifications define. The GPU decodes; nothing
-//! here decodes a picture.
+//! each codec's headers itself (ITU-T H.264, ITU-T H.265, ISO/IEC 13818-2, the VP9 and AV1
+//! bitstream specifications), keeps the decoded picture buffer or reference slots and the
+//! reference marking, and fills the picture parameters, quantisation matrices and slice or tile
+//! controls Microsoft's DXVA specifications define. The GPU decodes; nothing here decodes a
+//! picture.
 //!
 //! Everything here is plain Rust on every platform (so it can be checked anywhere); the Windows
 //! decoder (`decode::windows::d3d11`) runs the [`Step`]s a [`Codec`] gives on
@@ -10,19 +11,21 @@
 //!
 //! - [`Codec`]: packets in, [`Step`]s out: configure the decoder, decode a picture into a
 //!   surface, show a surface (in presentation order).
-//! - [`h264`], [`hevc`], [`mpeg2`]: the codecs.
+//! - [`h264`], [`hevc`], [`mpeg2`], [`vp9`], [`av1`]: the codecs.
 //! - [`structs`]: the DXVA buffers, byte for byte.
 //! - [`heif`]: HEIF/HEIC still images: their boxes, tiles and grid (the tiles are HEVC).
 
 use crate::packet::{Codec as CodecId, Colour, Packet, Track};
 use crate::{Error, Result};
 
+pub mod av1;
 pub mod h264;
 pub mod heif;
 pub mod hevc;
 pub mod mpeg2;
 pub mod nal;
 pub mod structs;
+pub mod vp9;
 
 /// DXGI formats a decoder's surfaces can have (`DXGI_FORMAT` values).
 pub mod dxgi {
@@ -53,6 +56,13 @@ pub mod profile {
     pub const MPEG2_VLD: u128 = 0xee27417f_5e28_4e65_beea_1d26b508adc9;
     pub const MPEG2AND1_VLD: u128 = 0x86695f12_340e_4f04_9fd3_9253dd327460;
     pub const MPEG1_VLD: u128 = 0x6f3ec719_3735_42cc_8063_65cc3cb36616;
+    pub const VP9_PROFILE0: u128 = 0x463707f8_a1d0_4585_876d_83aa6d60b89e;
+    pub const VP9_10BIT_PROFILE2: u128 = 0xa4c749ef_6ecf_48aa_8448_50a7a1165ff7;
+    pub const AV1_PROFILE0: u128 = 0xb8be4ccb_cf53_46ba_8d59_d6b8a6da5d2a;
+    pub const AV1_PROFILE1: u128 = 0x6936ff0f_45b1_4163_9cc1_646ef6946108;
+    pub const AV1_PROFILE2: u128 = 0x0c5f2aa1_e541_4089_bb7b_98110a19d7c8;
+    pub const AV1_12BIT_PROFILE2: u128 = 0x17127009_a00f_4ce1_994e_bf4081f6f3f0;
+    pub const AV1_12BIT_PROFILE2_420: u128 = 0x2d80bed6_9cac_4835_9e91_327bbc4f9ee8;
 }
 
 /// A rectangle in pixels.
@@ -157,6 +167,8 @@ pub fn codec(track: &Track) -> Result<Box<dyn Codec>> {
         CodecId::H264 => Ok(Box::new(h264::H264::new(track)?)),
         CodecId::Hevc => Ok(Box::new(hevc::Hevc::new(track)?)),
         CodecId::Mpeg2 => Ok(Box::new(mpeg2::Mpeg2::new(track)?)),
+        CodecId::Vp9 => Ok(Box::new(vp9::Vp9::new(track)?)),
+        CodecId::Av1 => Ok(Box::new(av1::Av1::new(track)?)),
         _ => Err(Error::NoDecoder(track.codec.name())),
     }
 }
