@@ -35,9 +35,11 @@ pub fn address() -> Option<String> {
     std::env::var("LIGHTAIR_RULES_URL").ok().filter(|u| !u.is_empty()).or_else(|| ADDRESS.map(String::from))
 }
 
+/// The key rules must be signed with: [`PUBLIC_KEY`], or in a debug build `LIGHTAIR_RULES_KEY`
+/// (a shipped build never takes another key from its environment).
 fn key() -> Option<[u8; 32]> {
-    let hex =
-        std::env::var("LIGHTAIR_RULES_KEY").ok().filter(|k| !k.is_empty()).or_else(|| PUBLIC_KEY.map(String::from))?;
+    let replaced = cfg!(debug_assertions).then(|| std::env::var("LIGHTAIR_RULES_KEY").ok()).flatten();
+    let hex = replaced.filter(|k| !k.is_empty()).or_else(|| PUBLIC_KEY.map(String::from))?;
     let bytes: Vec<u8> =
         (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
     bytes.try_into().ok()
