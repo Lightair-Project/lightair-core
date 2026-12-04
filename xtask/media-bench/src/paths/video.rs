@@ -1,0 +1,691 @@
+//! Video paths: demux, decode, playback, scrub, filmstrip, proxy, export, GIF, colour and
+//! decode correctness.
+
+use std::io::Write;
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use super::*;
+use crate::lightair;
+use crate::metrics;
+use crate::table::Verdict;
+
+fn today_scale(v: &VInfo) -> String {
+    // the Editor's decode filter (`media.rs` scale_filter), at the clip's own size
+    format!("fps={},scale={}:{}:flags=bicubic", v.fps, v.w, v.h)
+}
+
+fn fps_note(mut m: Meas, frames: u64, label: &str) -> Meas {
+    m.work = Some(frames as f64);
+    m.note = if label.is_empty() { "fps".into() } else { format!("fps; {label}") };
+    m
+}
+
+pub fn demux(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    for name in ["h264_1080p30_bf.mp4", "h264_4k60_bf.mp4", "music.flac"].into_iter().take(ctx.n(3, 2)) {
+        let Some(p) = file(name) else { continue };
+        let mut r = Row::new("demux", "Demux: read every packet", name, "informational (no target)");
+        let args = av(&["-i", &s(&p), "-map", "0", "-c", "copy", "-f", "null", "-"]);
+        r.best = Cell::Meas(ff_median(&args, ctx.n(5, 3))?);
+        r.today = Cell::Text("(not a path today)".into());
+        r.set_lightair(lightair::demux_meas(&p));
+        r.verdict = if r.lightair.meas().is_some() { Verdict::Info } else { Verdict::Pending };
+        rows.push(r);
+    }
+    Ok(())
+}
+
+const DECODE_FILES: &[&str] = &[
+    "h264_1080p30_bf.mp4",
+    "h264_4k60_bf.mp4",
+    "hevc_4k60_8bit.mp4",
+    "hevc_4k60_10bit.mp4",
+    "prores_422hq_1080p30.mov",
+    "prores_422hq_4k60.mov",
+    "av1_1080p30.mp4",
+    "vp9_720p25.webm",
+];
+
+pub fn decode(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    for name in DECODE_FILES.iter().take(ctx.n(DECODE_FILES.len(), 3)) {
+        let Some(p) = file(name) else { continue };
+        let v = vinfo(&p)?;
+        let mut r =
+            Row::new("decode", "Decode throughput", name, "faster than today at <= 1/2 the CPU; precision kept");
+        let null = |pre: &[&str]| {
+            let mut a = av(pre);
+            a.extend(av(&["-i", &s(&p), "-an", "-f", "null", "-"]));
+            a
+        };
+        let variants = [
+            ("VideoToolbox, threads auto", null(&["-hwaccel", "videotoolbox", "-threads", "0"])),
+            (
+                "VideoToolbox, frames stay on the GPU",
+                null(&["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]),
+            ),
+            ("software, threads auto", null(&["-threads", "0"])),
+        ];
+        let today = av(&[
+            "-hwaccel",
+            "auto",
+            "-i",
+            &s(&p),
+            "-an",
+            "-vf",
+            &today_scale(&v),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]);
+        let (bm, label) = best_of(&variants, ctx.n(3, 2))?;
+        r.best = Cell::Meas(fps_note(bm, v.frames, &label));
+        r.today = Cell::Meas(fps_note(ff_median(&today, ctx.n(3, 2))?, v.frames, "hwaccel auto, RGBA through a pipe"));
+        r.set_lightair(lightair::decode_meas(&p).map(|m| fps_note(m, v.frames, "")));
+        r.judge(|l, _, t| l.rate().unwrap_or(0.0) >= t.rate().unwrap_or(0.0) && l.cpu_ms <= t.cpu_ms / 2.0);
+        rows.push(r);
+    }
+    Ok(())
+}
+
+pub fn playback(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    for name in ["h264_1080p30_bf.mp4", "h264_4k60_bf.mp4", "hevc_4k60_10bit.mp4", "prores_422hq_4k60.mov"]
+        .into_iter()
+        .take(ctx.n(4, 2))
+    {
+        let Some(p) = file(name) else { continue };
+        let v = vinfo(&p)?;
+        let secs = v.dur.min(ctx.n(3, 2) as f64);
+        let expected = (secs * v.fps).round() as u64;
+        let mut r = Row::new("playback", "Playback CPU at real time", name, "real time, no drops, <= 1/2 today's CPU");
+        let t = format!("{secs}");
+        let best = av(&["-re", "-hwaccel", "videotoolbox", "-t", &t, "-i", &s(&p), "-an", "-f", "null", "-"]);
+        let today = av(&[
+            "-re",
+            "-hwaccel",
+            "auto",
+            "-t",
+            &t,
+            "-i",
+            &s(&p),
+            "-an",
+            "-vf",
+            &today_scale(&v),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]);
+        let mut b = run_ff(best, Options::default())?.0;
+        b.note = format!("{secs} s of video, {:.0}% of one core", b.cpu_pct());
+        let (mut td, done) = run_ff(today, Options::default())?;
+        let got = done.stdout_bytes / (v.w as u64 * v.h as u64 * 4).max(1);
+        td.note = format!("{got}/{expected} frames delivered, {:.0}% of one core", td.cpu_pct());
+        r.best = Cell::Meas(b);
+        r.today = Cell::Meas(td);
+        r.set_lightair(lightair::playback_meas(&p, secs));
+        r.judge(|l, _, t| l.cpu_ms <= t.cpu_ms / 2.0 && l.wall_ms <= secs * 1050.0);
+        rows.push(r);
+    }
+    Ok(())
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n.max(1)
+    }
+}
+
+const SCRUB: (u32, u32) = (480, 270);
+
+pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    for name in [
+        "h264_1080p30_bf.mp4",
+        "hevc_4k60_10bit.mp4",
+        "vfr_phone_rot90.mp4",
+        "editlist_trim.mp4",
+        "prores_422hq_1080p30.mov",
+    ]
+    .into_iter()
+    .take(ctx.n(5, 2))
+    {
+        let Some(p) = file(name) else { continue };
+        let times = frame_times(&p)?;
+        if times.len() < 4 {
+            continue;
+        }
+        let mut rng = Lcg(0x5eed_1234);
+        let picks: Vec<usize> = (0..ctx.n(12, 5)).map(|_| rng.next(times.len())).collect();
+        let (mut today_runs, mut best_vt, mut best_sw, mut exact, mut worst) =
+            (Vec::new(), Vec::new(), Vec::new(), 0usize, 99.0f64);
+        let mut want_idx = Vec::new();
+        let mut at_ms = Vec::new();
+        for &n in &picks {
+            // the first whole millisecond inside the frame's interval
+            let t_ms = (times[n] * 1000.0 - 1e-6).ceil().max(0.0) as u64;
+            let expected = times.partition_point(|&t| t * 1000.0 <= t_ms as f64 + 1e-6).saturating_sub(1);
+            want_idx.push(expected);
+            at_ms.push(t_ms);
+            let ss = format!("{:.3}", t_ms as f64 / 1000.0);
+            // today's `frame_at`
+            let today = av(&[
+                "-ss",
+                &ss,
+                "-i",
+                &s(&p),
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("scale={}:{}", SCRUB.0, SCRUB.1),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ]);
+            let (m, done) = run_ff(today, Options { keep_stdout: true, feed: None })?;
+            today_runs.push(m);
+            // the frame that should be shown
+            let reference = av(&[
+                "-i",
+                &s(&p),
+                "-vf",
+                &format!("select=eq(n\\,{expected}),scale={}:{}", SCRUB.0, SCRUB.1),
+                "-fps_mode",
+                "passthrough",
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ]);
+            let (_, rf) = run_ff(reference, Options { keep_stdout: true, feed: None })?;
+            let q = metrics::psnr(&done.stdout, &rf.stdout);
+            worst = worst.min(q);
+            if q >= 45.0 {
+                exact += 1;
+            }
+            let best = |pre: &[&str]| {
+                let mut a = av(pre);
+                a.extend(av(&["-ss", &ss, "-i", &s(&p), "-frames:v", "1", "-f", "null", "-"]));
+                a
+            };
+            best_vt.push(run_ff(best(&["-hwaccel", "videotoolbox", "-threads", "0"]), Options::default())?.0);
+            best_sw.push(run_ff(best(&["-threads", "0"]), Options::default())?.0);
+        }
+        let summarise = |runs: &[Meas], extra: String| {
+            let mut walls: Vec<f64> = runs.iter().map(|m| m.wall_ms).collect();
+            let p95 = proc::percentile(&mut walls, 0.95);
+            let mut m = median_of(runs.to_vec());
+            m.note = format!("median per seek, p95 {p95:.0} ms{extra}");
+            m
+        };
+        let mut r = Row::new(
+            "scrub",
+            "Scrub: seek to the frame shown at a time in whole ms",
+            name,
+            "in cache < 1 frame time, else <= 1/2 of today; every frame exact",
+        );
+        r.today = Cell::Meas(summarise(
+            &today_runs,
+            format!("; exact frame {exact}/{} (worst PSNR {worst:.1} dB)", picks.len()),
+        ));
+        let (mv, ms) = (median_of(best_vt.clone()).wall_ms, median_of(best_sw.clone()).wall_ms);
+        let (runs, label) = if mv < ms { (best_vt, "VideoToolbox") } else { (best_sw, "software, threads auto") };
+        r.best = Cell::Meas(summarise(&runs, format!("; {label}; exactness not checked")));
+        match lightair::scrub(&p, &at_ms) {
+            Ok(res) => {
+                let walls: Vec<Meas> =
+                    res.iter().map(|(ms, _, _)| Meas { wall_ms: *ms, ..Default::default() }).collect();
+                let ok = res.iter().zip(&want_idx).filter(|((_, i, _), w)| *i == **w as u64).count();
+                r.lightair = Cell::Meas(summarise(&walls, format!("; exact frame {ok}/{}", picks.len())));
+                let all = ok == picks.len();
+                r.judge(move |l, _, t| all && l.wall_ms <= t.wall_ms / 2.0);
+            }
+            Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
+        }
+        rows.push(r);
+    }
+    Ok(())
+}
+
+pub fn filmstrip(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    for name in ["h264_1080p30_bf.mp4", "hevc_4k60_8bit.mp4", "h264_4k60_bf.mp4"].into_iter().take(ctx.n(3, 1)) {
+        let Some(p) = file(name) else { continue };
+        let mut r = Row::new("filmstrip", "Filmstrip (keyframes, 160x90)", name, ">= 2x faster than today");
+        let vf = "fps=2:eof_action=pass,scale=160:90";
+        let best = av(&["-skip_frame", "nokey", "-threads", "0", "-i", &s(&p), "-an", "-vf", vf, "-f", "null", "-"]);
+        let today =
+            av(&["-skip_frame", "nokey", "-i", &s(&p), "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgra", "-"]);
+        r.best = Cell::Meas(ff_median(&best, ctx.n(5, 3))?);
+        r.today = Cell::Meas(ff_median(&today, ctx.n(5, 3))?);
+        r.set_lightair(lightair::filmstrip_meas(&p));
+        r.judge(|l, _, t| l.wall_ms * 2.0 <= t.wall_ms);
+        rows.push(r);
+    }
+    Ok(())
+}
+
+/// VMAF (the `vmaf` tool), when it's there, between two raw yuv420p files of the same size.
+pub fn vmaf(reference: &Path, distorted: &Path, w: u32, h: u32) -> Option<f64> {
+    let out = work_dir().join("vmaf.json");
+    let mut c = Command::new("vmaf");
+    c.args([
+        "--reference",
+        &s(reference),
+        "--distorted",
+        &s(distorted),
+        "--width",
+        &w.to_string(),
+        "--height",
+        &h.to_string(),
+    ])
+    .args([
+        "--pixel_format",
+        "420",
+        "--bitdepth",
+        "8",
+        "--model",
+        "version=vmaf_v0.6.1",
+        "--threads",
+        "4",
+        "--json",
+        "--output",
+        &s(&out),
+    ]);
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if !c.status().ok()?.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&std::fs::read(&out).ok()?).ok()?;
+    v["pooled_metrics"]["vmaf"]["mean"].as_f64()
+}
+
+/// Decodes `frames` frames of `path` as 8-bit yuv420p at `size` (or its own) into a raw file.
+fn raw_yuv(path: &Path, size: Option<(u32, u32)>, frames: u32, out: &Path) -> Result<()> {
+    let vf = size.map(|(w, h)| format!("scale={w}:{h}:flags=bicubic")).unwrap_or_else(|| "null".into());
+    let (_, d) = run_ff(
+        av(&[
+            "-i",
+            &s(path),
+            "-vf",
+            &vf,
+            "-frames:v",
+            &frames.to_string(),
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            "-",
+        ]),
+        Options { keep_stdout: true, feed: None },
+    )?;
+    std::fs::write(out, d.stdout)?;
+    Ok(())
+}
+
+fn quality_note(reference: &Path, distorted: &Path, w: u32, h: u32) -> String {
+    let v = vmaf(reference, distorted, w, h);
+    let (a, b) = (std::fs::read(reference).unwrap_or_default(), std::fs::read(distorted).unwrap_or_default());
+    let psnr = metrics::psnr(&a, &b);
+    match v {
+        Some(v) => format!("VMAF {v:.2}, PSNR {psnr:.1} dB"),
+        None => format!("VMAF unavailable, PSNR {psnr:.1} dB"),
+    }
+}
+
+pub fn proxy(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    let wd = work_dir();
+    for name in ["h264_1080p30_bf.mp4", "h264_4k60_bf.mp4"].into_iter().take(ctx.n(2, 1)) {
+        let Some(p) = file(name) else { continue };
+        let v = vinfo(&p)?;
+        let mut r = Row::new(
+            "proxy",
+            "Proxy (1080p H.264, keyframe every 15)",
+            name,
+            ">= 2x faster than today; tagged, real 10-bit if the source is",
+        );
+        let enc = ["-c:v", "h264_videotoolbox", "-b:v", "4000k", "-pix_fmt", "yuv420p", "-g", "15"];
+        let scale = "scale=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2";
+        let (out_t, out_b) = (wd.join("proxy_today.mp4"), wd.join("proxy_best.mp4"));
+        let mut today = av(&["-y", "-hwaccel", "auto", "-i", &s(&p), "-an", "-vf", scale]);
+        today.extend(av(&enc));
+        today.extend(av(&["-progress", "pipe:1", "-nostats", &s(&out_t)]));
+        let mut best = av(&["-y", "-hwaccel", "videotoolbox", "-threads", "0", "-i", &s(&p), "-an", "-vf", scale]);
+        best.extend(av(&enc));
+        best.push(s(&out_b));
+        let mut mt = run_ff(today, Options::default())?.0;
+        let mut mb = run_ff(best, Options::default())?.0;
+        mt.work = Some(v.frames as f64);
+        mb.work = Some(v.frames as f64);
+        // quality against the source scaled to the proxy's size
+        let (pw, ph) =
+            if v.w >= 1920 { (1920, (1920.0 * v.h as f64 / v.w as f64).round() as u32 & !1) } else { (v.w, v.h) };
+        let n = 30.min(v.frames) as u32;
+        let (rf, df) = (wd.join("proxy_ref.yuv"), wd.join("proxy_dis.yuv"));
+        raw_yuv(&p, Some((pw, ph)), n, &rf)?;
+        raw_yuv(&out_t, Some((pw, ph)), n, &df)?;
+        mt.note = format!("{:.1} MB, {}", size_mb(&out_t), quality_note(&rf, &df, pw, ph));
+        mb.note = format!("{:.1} MB", size_mb(&out_b));
+        r.today = Cell::Meas(mt);
+        r.best = Cell::Meas(mb);
+        r.set_lightair(lightair::proxy_meas(&p, &wd.join("proxy_lightair.mp4")));
+        r.judge(|l, _, t| l.wall_ms * 2.0 <= t.wall_ms);
+        rows.push(r);
+        for f in [out_t, out_b, rf, df] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+    Ok(())
+}
+
+fn feeder(frames: Arc<Vec<u8>>, per: usize, total: usize) -> Options {
+    Options {
+        keep_stdout: false,
+        feed: Some(Box::new(move |w: &mut dyn Write| {
+            for i in 0..total {
+                let n = i % (frames.len() / per);
+                if w.write_all(&frames[n * per..(n + 1) * per]).is_err() {
+                    break;
+                }
+            }
+        })),
+    }
+}
+
+pub fn export(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    let wd = work_dir();
+    let (w, h, nframes) = (1920usize, 1080usize, 30u32);
+    let total = ctx.n(90, 45);
+    let size = format!("{w}x{h}");
+    let rgba = Arc::new(gen_frames("rgba", &size, nframes)?);
+    let ref_yuv = wd.join("export_ref.yuv");
+    std::fs::write(&ref_yuv, gen_frames("yuv420p", &size, nframes)?)?;
+    // (id, input format of the best path, its frame bytes, encoder arguments, container)
+    let presets: [(&str, &str, usize, Vec<String>, &str); 3] = [
+        (
+            "H.264",
+            "nv12",
+            w * h * 3 / 2,
+            av(&["-c:v", "h264_videotoolbox", "-pix_fmt", "yuv420p", "-profile:v", "high", "-q:v", "76", "-g", "60"]),
+            "mp4",
+        ),
+        (
+            "HEVC Main10",
+            "p010le",
+            w * h * 3,
+            av(&["-c:v", "hevc_videotoolbox", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-q:v", "76", "-g", "60"]),
+            "mp4",
+        ),
+        (
+            "ProRes 422 HQ",
+            "p210le",
+            w * h * 4,
+            av(&["-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le"]),
+            "mov",
+        ),
+    ];
+    for (label, in_pix, in_bytes, vargs, ext) in presets {
+        let mut r = Row::new(
+            "export",
+            &format!("Export {label} (1080p30, {total} frames)"),
+            "generated test sequence",
+            ">= 1.5x today's speed; VMAF at the same size >= today; real 10-bit; colour tags",
+        );
+        let run = |input_pix: &str, per: usize, frames: Arc<Vec<u8>>, tag: &str| -> Result<(Meas, PathBuf)> {
+            let out = wd.join(format!("export_{tag}.{ext}"));
+            let mut a = av(&["-y", "-f", "rawvideo", "-pix_fmt", input_pix, "-s", &size, "-r", "30", "-i", "-"]);
+            a.extend(vargs.clone());
+            a.extend(av(&["-an", "-movflags", "+faststart", &s(&out)]));
+            let (m, _) = run_ff(a, feeder(frames, per, total))?;
+            Ok((m, out))
+        };
+        let (mut mt, out_t) = run("rgba", w * h * 4, rgba.clone(), "today")?;
+        let best_frames = Arc::new(gen_frames(in_pix, &size, nframes)?);
+        debug_assert_eq!(best_frames.len(), in_bytes * nframes as usize);
+        let (mut mb, out_b) = run(in_pix, in_bytes, best_frames, "best")?;
+        for (m, out) in [(&mut mt, &out_t), (&mut mb, &out_b)] {
+            m.work = Some(total as f64);
+            let dis = wd.join("export_dis.yuv");
+            raw_yuv(out, None, nframes, &dis)?;
+            m.note = format!(
+                "fps; {:.1} MB, {}; frame producer not counted",
+                size_mb(out),
+                quality_note(&ref_yuv, &dis, w as u32, h as u32)
+            );
+            let _ = std::fs::remove_file(&dis);
+        }
+        r.today = Cell::Meas(mt);
+        r.best = Cell::Meas(mb);
+        r.set_lightair(lightair::export_meas(label, &wd.join(format!("export_lightair.{ext}"))));
+        r.judge(|l, _, t| l.wall_ms * 1.5 <= t.wall_ms);
+        rows.push(r);
+        for f in [out_t, out_b] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+    // GIF: today's palette graph
+    let mut r = Row::new(
+        "export",
+        &format!("Export GIF (1080p to 960 wide, {} frames)", total / 3),
+        "generated test sequence",
+        ">= today; SSIM at least as good",
+    );
+    let out = wd.join("export_today.gif");
+    let graph = "[0:v]fps=15,scale='min(960,iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4";
+    let a = av(&[
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &size,
+        "-r",
+        "30",
+        "-i",
+        "-",
+        "-filter_complex",
+        graph,
+        "-loop",
+        "0",
+        &s(&out),
+    ]);
+    let (mut m, _) = run_ff(a, feeder(rgba.clone(), w * h * 4, total))?;
+    // first frame against the source frame scaled the same way
+    let (_, gif0) = run_ff(
+        av(&["-i", &s(&out), "-frames:v", "1", "-vf", "scale=960:540", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]),
+        Options { keep_stdout: true, feed: None },
+    )?;
+    let first = Arc::new(rgba[..w * h * 4].to_vec());
+    let (_, src0) = run_ff(
+        av(&[
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &size,
+            "-i",
+            "-",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=960:540:flags=lanczos",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]),
+        Options {
+            keep_stdout: true,
+            feed: Some(Box::new(move |w: &mut dyn Write| {
+                let _ = w.write_all(&first);
+            })),
+        },
+    )?;
+    m.note = format!(
+        "{:.2} MB; first frame PSNR {:.1} dB, SSIM {:.3}",
+        size_mb(&out),
+        metrics::psnr(&gif0.stdout, &src0.stdout),
+        metrics::ssim_rgba(&gif0.stdout, &src0.stdout, 960, 540)
+    );
+    r.today = Cell::Meas(m.clone());
+    r.best = Cell::Text("same command (GIF has no hardware or threaded path)".into());
+    r.set_lightair(lightair::gif_meas(&wd.join("export_lightair.gif")));
+    r.judge(|l, _, _| l.wall_ms <= m.wall_ms);
+    if r.best.meas().is_none() && r.lightair.meas().is_some() {
+        r.verdict = if r.lightair.meas().unwrap().wall_ms <= m.wall_ms { Verdict::Pass } else { Verdict::Fail };
+    }
+    rows.push(r);
+    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_file(ref_yuv);
+    Ok(())
+}
+
+const BARS: &[(&str, &str)] = &[
+    ("bars_bt601_limited.mp4", "BT.601 limited"),
+    ("bars_bt601_full.mp4", "BT.601 full"),
+    ("bars_bt709_limited.mp4", "BT.709 limited"),
+    ("bars_bt709_full.mp4", "BT.709 full"),
+    ("bars_bt2020_limited.mp4", "BT.2020 limited"),
+    ("bars_bt2020_full.mp4", "BT.2020 full"),
+    ("bars_bt709_limited_untagged_720p.mp4", "BT.709 limited, no tags (720p)"),
+];
+
+/// dE2000 of each bar's centre in an RGBA picture against the bars' RGB values: (mean, max).
+fn bars_de(rgba: &[u8], w: usize, h: usize) -> (f64, f64) {
+    let (bars, _) = corpus::bars();
+    let (mut sum, mut max) = (0.0, 0.0f64);
+    for (i, want) in bars.iter().enumerate() {
+        let (cx, cy) = ((i * 2 + 1) * w / 16, h / 2);
+        let mut acc = [0f64; 3];
+        for dy in 0..9 {
+            for dx in 0..9 {
+                let o = ((cy + dy - 4) * w + cx + dx - 4) * 4;
+                for c in 0..3 {
+                    acc[c] += rgba[o + c] as f64;
+                }
+            }
+        }
+        let got = [(acc[0] / 81.0).round() as u8, (acc[1] / 81.0).round() as u8, (acc[2] / 81.0).round() as u8];
+        let de = metrics::ciede2000(metrics::srgb_to_lab(*want), metrics::srgb_to_lab(got));
+        sum += de;
+        max = max.max(de);
+    }
+    (sum / bars.len() as f64, max)
+}
+
+pub fn colour(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    for (name, label) in BARS.iter().take(ctx.n(BARS.len(), 3)) {
+        let Some(p) = file(name) else { continue };
+        let v = vinfo(&p)?;
+        let (w, h) = (v.w as usize, v.h as usize);
+        let mut r = Row::new(
+            "colour",
+            &format!("Colour: bars through the decode path ({label})"),
+            name,
+            "dE2000 < 1 against the source colours",
+        );
+        let today = av(&[
+            "-i",
+            &s(&p),
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={}:{}", v.w, v.h),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]);
+        let best = av(&[
+            "-i",
+            &s(&p),
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={}:{}:flags=accurate_rnd+full_chroma_int", v.w, v.h),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]);
+        let text = |args: Vec<String>| -> Result<Cell> {
+            let (_, d) = run_ff(args, Options { keep_stdout: true, feed: None })?;
+            let (mean, max) = bars_de(&d.stdout, w, h);
+            Ok(Cell::Text(format!("dE2000 mean {mean:.2}, max {max:.2}")))
+        };
+        r.today = text(today)?;
+        r.best = text(best)?;
+        match lightair::first_frame_rgba(&p) {
+            Ok((fw, fh, px)) => {
+                let (mean, max) = bars_de(&px, fw as usize, fh as usize);
+                r.lightair = Cell::Text(format!("dE2000 mean {mean:.2}, max {max:.2}"));
+                r.verdict = if max < 1.0 { Verdict::Pass } else { Verdict::Fail };
+            }
+            Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
+        }
+        rows.push(r);
+    }
+    Ok(())
+}
+
+pub fn correctness(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    for (name, pix) in [
+        ("h264_1080p30_bf.mp4", "yuv420p"),
+        ("hevc_4k60_8bit.mp4", "yuv420p"),
+        ("hevc_4k60_10bit.mp4", "yuv420p10le"),
+        ("prores_422hq_1080p30.mov", "yuv422p10le"),
+    ]
+    .into_iter()
+    .take(ctx.n(4, 1))
+    {
+        let Some(p) = file(name) else { continue };
+        let hash = |hw: &str| -> Result<String> {
+            let (_, d) = run_ff(
+                av(&[
+                    "-hwaccel",
+                    hw,
+                    "-i",
+                    &s(&p),
+                    "-map",
+                    "0:v:0",
+                    "-pix_fmt",
+                    pix,
+                    "-f",
+                    "hash",
+                    "-hash",
+                    "sha256",
+                    "-",
+                ]),
+                Options { keep_stdout: true, feed: None },
+            )?;
+            Ok(String::from_utf8_lossy(&d.stdout).trim().trim_start_matches("SHA256=").chars().take(12).collect())
+        };
+        let (vt, sw) = (hash("videotoolbox")?, hash("none")?);
+        let mut r = Row::new("correct", "Decode correctness (YUV hash)", name, "identical to FFmpeg's software decode");
+        r.best = Cell::Text(format!("VideoToolbox {vt}"));
+        r.today =
+            Cell::Text(format!("software {sw}{}", if vt == sw { " (identical)" } else { " (VideoToolbox DIFFERS)" }));
+        match lightair::decode_hash(&p) {
+            Ok(h) => {
+                r.lightair = Cell::Text(h.clone());
+                r.verdict = if sw.starts_with(&h) || h.starts_with(&sw) { Verdict::Pass } else { Verdict::Fail };
+            }
+            Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
+        }
+        rows.push(r);
+    }
+    Ok(())
+}

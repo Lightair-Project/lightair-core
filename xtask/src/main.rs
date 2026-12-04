@@ -9,9 +9,12 @@
 //!   (docs/fonts.md §4).
 //! - `fonts-bundle [<folder>]`: downloads the bundled font set, checked against the catalogue
 //!   (docs/fonts.md §3).
+//! - `media-bench [corpus|run|table] [--only <path>] [--quick]`: Lightair's media paths against
+//!   FFmpeg's (`media_bench.rs`).
 
 mod dev;
 mod fonts;
+mod media_bench;
 
 use std::process::Command;
 
@@ -40,9 +43,10 @@ fn main() -> anyhow::Result<()> {
             fonts::catalog(commit)
         }
         Some("fonts-bundle") => fonts::bundle(args.get(2).map(std::path::PathBuf::from)),
+        Some("media-bench") => media_bench::media_bench(&args[2..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask check | dev on|off|status | ship [--push] [--only desktop,live,editor] [--dry-run] | fonts-catalog [--commit <sha>] | fonts-bundle [<folder>]"
+                "usage: cargo xtask check | dev on|off|status | ship [--push] [--only desktop,live,editor] [--dry-run] | fonts-catalog [--commit <sha>] | fonts-bundle [<folder>] | media-bench [corpus|run|table] [--only <path>] [--quick]"
             );
             std::process::exit(2);
         }

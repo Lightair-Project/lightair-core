@@ -1,0 +1,49 @@
+[package]
+name = "lightair-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own project, outside the workspace (the root Cargo.toml excludes `fuzz`): cargo-fuzz builds
+# it with nightly and sanitizers. Run from lightair-core: `cargo +nightly fuzz run demux_open`
+# (needs `cargo install cargo-fuzz`; seeds: ~/Library/Caches/lightair-media-corpus/fuzz-seeds,
+# made by `cargo xtask media-bench corpus`).
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lightair-media = { path = "../crates/lightair-media" }
+bytes = "1"
+
+[workspace]
+
+[[bin]]
+name = "demux_open"
+path = "fuzz_targets/demux_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sniff"
+path = "fuzz_targets/sniff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "headers"
+path = "fuzz_targets/headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "still_decode"
+path = "fuzz_targets/still_decode.rs"
+test = false
+doc = false
+bench = false
