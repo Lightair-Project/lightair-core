@@ -44,8 +44,12 @@ pub fn open(mut src: Box<dyn Source>, format: Format) -> Result<Box<dyn Demuxer>
     let adts = if format == Format::Adts { adts_config(&mut *src)? } else { None };
     src.seek(SeekFrom::Start(0))?;
 
-    let mss =
-        MediaSourceStream::new(Box::new(Adapter { inner: Mutex::new(src), len }), MediaSourceStreamOptions::default());
+    let patch = if format == Format::Flac { flac_block_size_patch(&mut *src) } else { None };
+    src.seek(SeekFrom::Start(0))?;
+    let mss = MediaSourceStream::new(
+        Box::new(Adapter { inner: Mutex::new(src), len, pos: 0, patch }),
+        MediaSourceStreamOptions::default(),
+    );
     let mut hint = Hint::new();
     hint.with_extension(match format {
         Format::Wav => "wav",
@@ -376,18 +380,81 @@ fn adts_config(src: &mut dyn Source) -> Result<Option<AdtsConfig>> {
 struct Adapter {
     inner: Mutex<Box<dyn Source>>,
     len: Option<u64>,
+    /// The read position, for `patch`.
+    pos: u64,
+    /// Bytes to show in place of the file's own, at an offset.
+    patch: Option<(u64, [u8; 2])>,
 }
 
 impl Read for Adapter {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.get_mut().unwrap_or_else(|e| e.into_inner()).read(buf)
+        let n = self.inner.get_mut().unwrap_or_else(|e| e.into_inner()).read(buf)?;
+        if let Some((at, bytes)) = self.patch {
+            for (i, b) in bytes.iter().enumerate() {
+                let o = at + i as u64;
+                if o >= self.pos && o < self.pos + n as u64 {
+                    buf[(o - self.pos) as usize] = *b;
+                }
+            }
+        }
+        self.pos += n as u64;
+        Ok(n)
     }
 }
 
 impl Seek for Adapter {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.inner.get_mut().unwrap_or_else(|e| e.into_inner()).seek(pos)
+        let p = self.inner.get_mut().unwrap_or_else(|e| e.into_inner()).seek(pos)?;
+        self.pos = p;
+        Ok(p)
     }
+}
+
+/// A FLAC file whose STREAMINFO gives different minimum and maximum block sizes but whose frames
+/// say they are fixed-size (some writers put the short last block in the minimum): the frame
+/// header's blocking-strategy bit is what counts, so the minimum is shown as the maximum.
+fn flac_block_size_patch(src: &mut dyn Source) -> Option<(u64, [u8; 2])> {
+    src.seek(SeekFrom::Start(0)).ok()?;
+    let mut head = [0u8; 10];
+    src.read_exact(&mut head).ok()?;
+    let mut at = 0u64;
+    if &head[..3] == b"ID3" {
+        let size = head[6..10].iter().fold(0u64, |a, &b| (a << 7) | u64::from(b & 0x7F));
+        at = 10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 };
+    }
+    src.seek(SeekFrom::Start(at)).ok()?;
+    let mut tag = [0u8; 4];
+    src.read_exact(&mut tag).ok()?;
+    if &tag != b"fLaC" {
+        return None;
+    }
+    let mut pos = at + 4;
+    let mut info_at = None;
+    loop {
+        let mut h = [0u8; 4];
+        src.read_exact(&mut h).ok()?;
+        let len = u64::from(u32::from_be_bytes([0, h[1], h[2], h[3]]));
+        if h[0] & 0x7F == 0 && len >= 34 && info_at.is_none() {
+            info_at = Some(pos + 4);
+        }
+        pos += 4 + len;
+        if h[0] & 0x80 != 0 {
+            break;
+        }
+        src.seek(SeekFrom::Start(pos)).ok()?;
+    }
+    let info_at = info_at?;
+    src.seek(SeekFrom::Start(info_at)).ok()?;
+    let mut sizes = [0u8; 4];
+    src.read_exact(&mut sizes).ok()?;
+    if sizes[..2] == sizes[2..] {
+        return None;
+    }
+    src.seek(SeekFrom::Start(pos)).ok()?;
+    let mut frame = [0u8; 2];
+    src.read_exact(&mut frame).ok()?;
+    // sync code 0b11111111111110, then the reserved bit and the blocking strategy (0: fixed)
+    if frame[0] == 0xFF && frame[1] == 0xF8 { Some((info_at, [sizes[2], sizes[3]])) } else { None }
 }
 
 impl MediaSource for Adapter {

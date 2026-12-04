@@ -140,6 +140,8 @@ impl FlacEncoder {
     /// [`FlacEncoder::finish`]), with the sound's checksum.
     pub fn stream_info(&self) -> Vec<u8> {
         let mut info = self.info.clone();
+        // a fixed block size: the short last block is not counted in the minimum
+        info.set_block_sizes(self.block, self.block).expect("the block size was accepted at the start");
         if self.frame_number == 0 {
             // nothing encoded yet: the frame sizes and the checksum are unknown (zero)
             info.set_frame_sizes(0, 0).expect("zero frame sizes are valid");
