@@ -776,6 +776,8 @@ impl TsDemuxer {
 
     /// Video comes out one packet late so its length is the next decode time's distance.
     fn push_video(&mut self, si: usize, p: Packet, pos: u64) {
+        // the held picture counts as shown already: a jump in the timeline carries on after it
+        self.max_out = self.max_out.max(p.dts.max(p.pts));
         let prev = self.streams[si].held.replace((p, pos));
         if let Some((mut prev, ppos)) = prev {
             let next_dts = self.streams[si].held.as_ref().map(|h| h.0.dts).unwrap_or(prev.dts);
