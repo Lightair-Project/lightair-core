@@ -379,11 +379,20 @@ impl Quant {
 
     /// The tables for `bits`-bit samples. Only a difference's low 8 bits reach the tables, so
     /// deeper pictures get thresholds spread over the part of that range their differences use.
-    fn for_depth(bits: u8) -> Quant {
+    fn for_depth(bits: u8) -> Vec<Quant> {
         match bits {
-            0..=8 => Quant::new([&[1, 2, 4, 8, 20], &[1, 2, 4, 8, 20], &[1, 3], &[1, 5], &[1, 5]]),
-            9..=10 => Quant::new([&[2, 6, 14, 30, 70], &[2, 6, 14, 30, 70], &[4, 20], &[3, 20], &[3, 20]]),
-            _ => Quant::new([&[4, 12, 28, 60, 110], &[4, 12, 28, 60, 110], &[8, 40], &[6, 40], &[6, 40]]),
+            0..=8 => vec![
+                Quant::new([&[1, 2, 5, 12, 35], &[1, 2, 5, 12, 35], &[1, 2, 5, 12, 35], &[], &[]]),
+                Quant::new([&[1, 2, 5, 12, 35], &[1, 2, 5, 12, 35], &[1, 4], &[1, 4], &[1, 4]]),
+            ],
+            9..=10 => vec![
+                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[5, 13, 27, 56], &[], &[]]),
+                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[11, 50], &[11, 50], &[11, 50]]),
+            ],
+            _ => vec![
+                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[5, 13, 27, 56], &[], &[]]),
+                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[11, 50], &[11, 50], &[11, 50]]),
+            ],
         }
     }
 }
@@ -431,7 +440,7 @@ impl Layout {
     }
 }
 
-fn config_record(lay: &Layout, quant: &Quant, grid: (usize, usize), custom: bool) -> Vec<u8> {
+fn config_record(lay: &Layout, quants: &[Quant], grid: (usize, usize), custom: bool) -> Vec<u8> {
     let default_tr = Transitions::new(&DEFAULT_ONE_STATE);
     let mut rac = Rac::new(&default_tr, Vec::new());
     let mut st = [128u8; 32];
@@ -452,15 +461,19 @@ fn config_record(lay: &Layout, quant: &Quant, grid: (usize, usize), custom: bool
     put_bool(&mut rac, &mut st, lay.alpha);
     rac.put_symbol(&mut st, grid.0 as i32 - 1, false);
     rac.put_symbol(&mut st, grid.1 as i32 - 1, false);
-    rac.put_symbol(&mut st, 1, false); // quant_table_set_count
-    // each quantisation table starts from fresh states
-    for runs in &quant.runs {
-        let mut qst = [128u8; 32];
-        for &len in runs {
-            rac.put_symbol(&mut qst, len as i32 - 1, false);
+    rac.put_symbol(&mut st, quants.len() as i32, false); // quant_table_set_count
+    for quant in quants {
+        // each quantisation table starts from fresh states
+        for runs in &quant.runs {
+            let mut qst = [128u8; 32];
+            for &len in runs {
+                rac.put_symbol(&mut qst, len as i32 - 1, false);
+            }
         }
     }
-    put_bool(&mut rac, &mut st, false); // states_coded
+    for _ in quants {
+        put_bool(&mut rac, &mut st, false); // states_coded
+    }
     rac.put_symbol(&mut st, 1, false); // ec
     rac.put_symbol(&mut st, 1, false); // intra
     let mut rec = rac.finish(false);
@@ -699,8 +712,16 @@ fn rct_row<T: Copy + Into<i32>>(src: &[T], ord: [usize; 4], lay: &Layout, w: usi
 
 struct Shared<'a> {
     lay: Layout,
-    quant: &'a Quant,
+    quants: &'a [Quant],
     tr: &'a Transitions,
+}
+
+impl Shared<'_> {
+    /// The quantisation table set the plane group `g` uses: luma and alpha the first, chroma the
+    /// second (when there are two).
+    fn set_of(&self, g: usize) -> usize {
+        if self.quants.len() > 1 { [0, 1, 0][g] } else { 0 }
+    }
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -726,8 +747,8 @@ fn encode_slice(
     rac.put_symbol(&mut hst, rect.gy as i32, false);
     rac.put_symbol(&mut hst, 0, false); // slice_width - 1
     rac.put_symbol(&mut hst, 0, false); // slice_height - 1
-    for _ in 0..(2 + usize::from(lay.alpha)) {
-        rac.put_symbol(&mut hst, 0, false); // quant_table_set_index
+    for g in 0..(2 + usize::from(lay.alpha)) {
+        rac.put_symbol(&mut hst, sh.set_of(g) as i32, false); // quant_table_set_index
     }
     rac.put_symbol(&mut hst, 0, false); // picture_structure
     rac.put_symbol(&mut hst, 0, false); // sar_num
@@ -740,7 +761,6 @@ fn encode_slice(
     let bits = lay.diff_bits();
     let signed16 = lay.bits == 16 && !lay.rgb;
     let Scratch { states, rows } = sc;
-    let q = sh.quant;
     if !lay.rgb {
         let Input::Planar { planes } = input else { unreachable!() };
         for p in 0..lay.planes() {
@@ -760,6 +780,7 @@ fn encode_slice(
                 row[..pw + 4].fill(0);
             }
             let st = &mut states[lay.group(p)];
+            let q = &sh.quants[sh.set_of(lay.group(p))];
             for y in 0..ph {
                 load_plane_row(plane, px, py + y, pw, signed16, &mut r[0]);
                 let [cur, prev, prev2] = r;
@@ -793,6 +814,7 @@ fn encode_slice(
             for p in 0..lay.planes() {
                 let r = &mut rows[p];
                 let [cur, prev, prev2] = r;
+                let q = &sh.quants[sh.set_of(lay.group(p))];
                 code_row(&mut rac, &mut states[lay.group(p)], q, cur, prev, prev2, rect.w, bits);
                 rotate(r);
             }
@@ -813,7 +835,7 @@ fn encode_slice(
 pub struct Encoder {
     opts: Options,
     lay: Layout,
-    quant: Quant,
+    quants: Vec<Quant>,
     tr: Transitions,
     rects: Vec<SliceRect>,
     grid: (usize, usize),
@@ -877,7 +899,7 @@ impl Encoder {
         // (Over CIF size the format asks for at least four slices; a size whose chroma borders
         // can't fall on whole samples in four takes the most it can.)
         let grid = choose_grid(lay.width, lay.height, target.min(64), hs, vs);
-        let quant = Quant::for_depth(opts.bit_depth);
+        let quants = Quant::for_depth(opts.bit_depth);
         let tr = Transitions::new(if opts.custom_states { &ALT_ONE_STATE } else { &DEFAULT_ONE_STATE });
         let mut rects = Vec::new();
         for gy in 0..grid.1 {
@@ -889,7 +911,7 @@ impl Encoder {
                 rects.push(SliceRect { gx, gy, x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
             }
         }
-        let record = config_record(&lay, &quant, grid, opts.custom_states);
+        let record = config_record(&lay, &quants, grid, opts.custom_states);
         let threads = if opts.threads == 0 {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
         } else {
@@ -898,7 +920,7 @@ impl Encoder {
         Ok(Encoder {
             opts,
             lay,
-            quant,
+            quants,
             tr,
             rects,
             grid,
@@ -970,16 +992,16 @@ impl Encoder {
     pub fn encode(&self, input: &Input, out: &mut Vec<u8>) -> Result<(), Error> {
         self.check(input)?;
         let n = self.rects.len();
-        let shared = Shared { lay: self.lay, quant: &self.quant, tr: &self.tr };
+        let shared = Shared { lay: self.lay, quants: &self.quants, tr: &self.tr };
         let next = AtomicUsize::new(0);
         let workers = self.threads.min(n).max(1);
         let work = |res: &mut Vec<(usize, Vec<u8>)>| {
-            let mut sc = self
-                .pool
-                .lock()
-                .unwrap()
-                .pop()
-                .unwrap_or_else(|| Scratch::new(self.lay.width / self.grid.0 + 2, self.quant.context_count));
+            let mut sc = self.pool.lock().unwrap().pop().unwrap_or_else(|| {
+                Scratch::new(
+                    self.lay.width / self.grid.0 + 2,
+                    self.quants.iter().map(|q| q.context_count).max().unwrap_or(1),
+                )
+            });
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= n {
