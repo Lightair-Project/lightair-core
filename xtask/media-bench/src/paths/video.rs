@@ -637,8 +637,14 @@ pub fn export(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
     r.best = Cell::Text("same command (GIF has no hardware or threaded path)".into());
     r.set_lightair(lightair::gif_meas(&wd.join("export_lightair.gif")));
     r.judge(|l, _, _| l.wall_ms <= m.wall_ms);
-    if r.best.meas().is_none() && r.lightair.meas().is_some() {
-        r.verdict = if r.lightair.meas().unwrap().wall_ms <= m.wall_ms { Verdict::Pass } else { Verdict::Fail };
+    if r.best.meas().is_none()
+        && let Some(l) = r.lightair.meas()
+    {
+        // the target is speed and SSIM at least as good (compared as printed, 3 decimals)
+        let ssim = |note: &str| note.split("SSIM ").nth(1).and_then(|t| t.trim_end_matches(')').parse::<f64>().ok());
+        let (sl, st) = (ssim(&l.note), ssim(&m.note));
+        let quality_ok = matches!((sl, st), (Some(a), Some(b)) if a + 1e-9 >= b);
+        r.verdict = if l.wall_ms <= m.wall_ms && quality_ok { Verdict::Pass } else { Verdict::Fail };
     }
     rows.push(r);
     let _ = std::fs::remove_file(out);
