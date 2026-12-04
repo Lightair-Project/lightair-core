@@ -251,37 +251,48 @@ pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
                 let by_index = res.iter().zip(&want_idx).filter(|(s, w)| s.index == **w as u64).count();
                 // the decoded luma plane against FFmpeg's exact frame of that number, unscaled
                 // and unconverted (the decoders are bit-exact: a match is 99 dB)
-                let mut worst_y = 99.0f64;
-                for (s, &n) in res.iter().zip(&want_idx) {
-                    let pix = if s.luma_wide { "yuv420p10le" } else { "yuv420p" };
-                    let reference = av(&[
-                        "-noautorotate",
-                        "-i",
-                        &self::s(&p),
-                        "-vf",
-                        &format!("select=eq(n\\,{n})"),
-                        "-fps_mode",
-                        "passthrough",
-                        "-frames:v",
-                        "1",
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        pix,
-                        "-",
-                    ]);
-                    let (_, rf) = run_ff(reference, Options { keep_stdout: true, feed: None })?;
-                    let y = &rf.stdout[..s.luma.len().min(rf.stdout.len())];
-                    worst_y = worst_y.min(if y.len() == s.luma.len() { metrics::psnr(&s.luma, y) } else { 0.0 });
+                // PSNR of each seek's luma against FFmpeg's frame number `n + shift`
+                let luma_vs = |shift: i64| -> Result<f64> {
+                    let mut worst = 99.0f64;
+                    for (s, &n) in res.iter().zip(&want_idx) {
+                        let pix = if s.luma_wide { "yuv420p10le" } else { "yuv420p" };
+                        let reference = av(&[
+                            "-noautorotate",
+                            "-i",
+                            &self::s(&p),
+                            "-vf",
+                            &format!("select=eq(n\\,{})", (n as i64 + shift).max(0)),
+                            "-fps_mode",
+                            "passthrough",
+                            "-frames:v",
+                            "1",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            pix,
+                            "-",
+                        ]);
+                        let (_, rf) = run_ff(reference, Options { keep_stdout: true, feed: None })?;
+                        let y = &rf.stdout[..s.luma.len().min(rf.stdout.len())];
+                        worst = worst.min(if y.len() == s.luma.len() { metrics::psnr(&s.luma, y) } else { 0.0 });
+                    }
+                    Ok(worst)
+                };
+                // the decoders are bit-exact (99 dB); ProRes through VideoToolbox is not
+                // identical to FFmpeg's software decode (about 45 dB), a wrong frame is under 30
+                let worst_y = luma_vs(0)?;
+                let mut off_by = String::new();
+                if worst_y < 40.0 && luma_vs(-1)? >= 40.0 {
+                    off_by = "; every frame is the one FFmpeg numbers one earlier: this file's edit list starts inside a frame, which Lightair shows from the start of the edit and FFmpeg skips".into();
                 }
-                let exact = if worst_y >= 60.0 { by_index } else { 0 };
+                let exact = if worst_y >= 40.0 { by_index } else { 0 };
                 let (med_cached, med_rgba) =
                     (proc::percentile(&mut cached.clone(), 0.5), proc::percentile(&mut rgba.clone(), 0.5));
                 let frame_ms = (times[times.len() - 1] - times[0]) * 1000.0 / (times.len() - 1) as f64;
                 r.lightair = Cell::Meas(summarise(
                     &cold,
                     format!(
-                        "; picture ready (a GPU picture counts), cold; exact frame {exact}/{} (frame number {by_index}/{}, luma plane against FFmpeg's frame worst {worst_y:.0} dB); the same seek again {med_cached:.3} ms (a frame is {frame_ms:.1} ms); as RGBA at {}x{} through the Editor's frame_at: median {med_rgba:.0} ms",
+                        "; picture ready (a GPU picture counts), cold; exact frame {exact}/{} (frame number {by_index}/{}, luma plane against FFmpeg's frame worst {worst_y:.0} dB{off_by}); the same seek again {med_cached:.3} ms (a frame is {frame_ms:.1} ms); as RGBA at {}x{} through the Editor's frame_at: median {med_rgba:.0} ms",
                         picks.len(),
                         picks.len(),
                         SCRUB.0,
