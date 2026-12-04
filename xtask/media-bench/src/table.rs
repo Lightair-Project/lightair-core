@@ -28,7 +28,8 @@ impl Cell {
         match self {
             Cell::Text(t) => t.clone(),
             Cell::Meas(m) => {
-                let mut s = format!("{}, cpu {} ({:.0}%), {:.0} MB", dur(m.wall_ms), dur(m.cpu_ms), m.cpu_pct(), m.rss_mb);
+                let mut s =
+                    format!("{}, cpu {} ({:.0}%), {:.0} MB", dur(m.wall_ms), dur(m.cpu_ms), m.cpu_pct(), m.rss_mb);
                 let mut note = m.note.as_str();
                 if let (Some(r), true) = (m.rate(), note.starts_with("fps")) {
                     s.push_str(&format!(", {r:.0} fps"));
