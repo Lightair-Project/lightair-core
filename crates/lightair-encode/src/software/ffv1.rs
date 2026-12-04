@@ -73,6 +73,13 @@ pub struct Options {
     pub threads: usize,
     /// The alternative range coder state transition table (smaller files than the default).
     pub custom_states: bool,
+    /// The entropy coder.
+    pub coder: Coder,
+    /// The context model.
+    pub contexts: Contexts,
+    /// [`Encoder::with_sample`] also learns the range coder's initial states from the picture
+    /// (they go in the configuration record) when that makes pictures smaller.
+    pub train_states: bool,
 }
 
 impl Options {
@@ -87,6 +94,9 @@ impl Options {
             slices: 0,
             threads: 0,
             custom_states: true,
+            coder: Coder::Auto,
+            contexts: Contexts::Auto,
+            train_states: true,
         }
     }
 
@@ -101,8 +111,38 @@ impl Options {
             slices: 0,
             threads: 0,
             custom_states: true,
+            coder: Coder::Auto,
+            contexts: Contexts::Auto,
+            train_states: true,
         }
     }
+}
+
+/// Which entropy coder a stream uses (fixed for the whole stream by its configuration record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coder {
+    /// Golomb-Rice codes (8-bit samples only) or the range coder, whichever makes the first
+    /// picture smaller: decided by [`Encoder::with_sample`]; [`Encoder::new`], which has no
+    /// picture to try, takes the range coder.
+    Auto,
+    /// The range coder.
+    Range,
+    /// Golomb-Rice codes with run mode: faster, and smaller on flat synthetic pictures. 8-bit
+    /// samples only (a wider stream falls back to the range coder).
+    Golomb,
+}
+
+/// How many contexts the samples are sorted into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contexts {
+    /// Decided by [`Encoder::with_sample`] (from the first picture); [`Encoder::new`] takes
+    /// `Large`.
+    Auto,
+    /// One set of tables with three inputs for every plane: few contexts, quick to learn.
+    Small,
+    /// Three inputs for luma and alpha, five for chroma: many contexts, finer modelling that pays
+    /// on large natural pictures.
+    Large,
 }
 
 /// One plane in memory; strides are in samples.
@@ -311,12 +351,21 @@ impl<'t> Rac<'t> {
     /// then taken one byte past the stream, the first byte of the slice footer (the high byte of
     /// the slice size), so the final byte is chosen with that byte in mind. Without it (the
     /// configuration record) readers see zeros past the end.
-    fn finish(mut self, sentinel: bool) -> Vec<u8> {
+    fn finish(self, sentinel: bool) -> Vec<u8> {
+        self.finish_before(sentinel, None)
+    }
+
+    /// As [`Rac::finish`], with the byte that follows the stream given when it is known (a Golomb
+    /// slice's first byte); `None` is the slice footer's first byte.
+    fn finish_before(mut self, sentinel: bool, next: Option<u8>) -> Vec<u8> {
         let mut ext = 0u32;
         if sentinel {
             let mut marker = 129u8;
             self.put(&mut marker, false);
-            ext = ((self.out.len() + 1) >> 16) as u32 & 0xFF;
+            ext = match next {
+                Some(b) => b as u32,
+                None => ((self.out.len() + 1) >> 16) as u32 & 0xFF,
+            };
         }
         // one more byte `h`, with the value h * 256 + ext inside [low, low + range)
         let h = if self.low > ext { (self.low - ext).div_ceil(256) } else { 0 };
@@ -440,14 +489,20 @@ impl Layout {
     }
 }
 
-fn config_record(lay: &Layout, quants: &[Quant], grid: (usize, usize), custom: bool) -> Vec<u8> {
+fn config_record(
+    lay: &Layout,
+    quants: &[Quant],
+    grid: (usize, usize),
+    coder_type: i32,
+    init: Option<&[Vec<[u8; 32]>]>,
+) -> Vec<u8> {
     let default_tr = Transitions::new(&DEFAULT_ONE_STATE);
     let mut rac = Rac::new(&default_tr, Vec::new());
     let mut st = [128u8; 32];
     rac.put_symbol(&mut st, 3, false); // version
     rac.put_symbol(&mut st, 4, false); // micro_version
-    rac.put_symbol(&mut st, if custom { 2 } else { 1 }, false); // coder_type
-    if custom {
+    rac.put_symbol(&mut st, coder_type, false); // coder_type
+    if coder_type == 2 {
         for i in 1..256 {
             let d = ALT_ONE_STATE[i] as i32 - DEFAULT_ONE_STATE[i] as i32;
             rac.put_symbol(&mut st, d, true);
@@ -471,8 +526,23 @@ fn config_record(lay: &Layout, quants: &[Quant], grid: (usize, usize), custom: b
             }
         }
     }
-    for _ in quants {
-        put_bool(&mut rac, &mut st, false); // states_coded
+    for i in 0..quants.len() {
+        match init {
+            Some(init) => {
+                put_bool(&mut rac, &mut st, true); // states_coded
+                // each state is coded as its difference from the same state of the context before,
+                // with a symbol coder of its own per state index
+                let mut st2 = [[128u8; 32]; 32];
+                for j in 0..init[i].len() {
+                    for k in 0..32 {
+                        let pred = if j > 0 { init[i][j - 1][k] } else { 128 };
+                        let delta = init[i][j][k].wrapping_sub(pred) as i8 as i32;
+                        rac.put_symbol(&mut st2[k], delta, true);
+                    }
+                }
+            }
+            None => put_bool(&mut rac, &mut st, false), // states_coded
+        }
     }
     rac.put_symbol(&mut st, 1, false); // ec
     rac.put_symbol(&mut st, 1, false); // intra
@@ -498,16 +568,23 @@ struct SliceRect {
 struct Scratch {
     /// Context states per group.
     states: [Vec<[u8; 32]>; 3],
+    /// Golomb-Rice mode: the same per group.
+    vlc: [Vec<Vlc>; 3],
+    /// Golomb-Rice mode: the slice's bits before they follow the header.
+    body: Vec<u8>,
     /// Per plane: current row and the two above (each `width + 4` with the sample for x at x + 2).
     rows: [[Vec<i32>; 3]; 4],
 }
 
 impl Scratch {
-    fn new(max_w: usize, contexts: usize) -> Scratch {
+    fn new(max_w: usize, contexts: usize, golomb: bool) -> Scratch {
         let row = || vec![0i32; max_w + 4];
         let plane = || [row(), row(), row()];
+        let (range_n, vlc_n) = if golomb { (0, contexts) } else { (contexts, 0) };
         Scratch {
-            states: [vec![[128; 32]; contexts], vec![[128; 32]; contexts], vec![[128; 32]; contexts]],
+            states: [vec![[128; 32]; range_n], vec![[128; 32]; range_n], vec![[128; 32]; range_n]],
+            vlc: [vec![Vlc::START; vlc_n], vec![Vlc::START; vlc_n], vec![Vlc::START; vlc_n]],
+            body: Vec::new(),
             rows: [plane(), plane(), plane(), plane()],
         }
     }
@@ -643,6 +720,260 @@ fn code_row(
     rac.range = range;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Golomb-Rice mode (coder_type 0)
+
+/// The adaptive state of one context in Golomb-Rice mode.
+#[derive(Clone, Copy)]
+struct Vlc {
+    drift: i32,
+    error_sum: i32,
+    count: i32,
+    bias: i32,
+}
+
+impl Vlc {
+    const START: Vlc = Vlc { drift: 0, error_sum: 4, count: 1, bias: 0 };
+}
+
+/// Bit length of the run-length codes, by run index.
+const LOG2_RUN: [u8; 41] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24,
+];
+
+/// Most significant bits first, into a byte vector.
+struct BitSink {
+    acc: u64,
+    n: u32,
+    out: Vec<u8>,
+}
+
+impl BitSink {
+    /// Pads with zero bits to a whole byte and returns the bytes.
+    fn finish(mut self) -> Vec<u8> {
+        let pad = (8 - self.n % 8) % 8;
+        self.acc <<= pad;
+        self.n += pad;
+        while self.n > 0 {
+            self.n -= 8;
+            self.out.push((self.acc >> self.n) as u8);
+        }
+        self.out
+    }
+}
+
+/// Codes one row of a plane in Golomb-Rice mode. `ri` is the plane's run index. Same layout of
+/// `cur`, `prev` and `prev2` as [`code_row`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn code_row_golomb(
+    sink: &mut BitSink,
+    states: &mut [Vlc],
+    q: &Quant,
+    cur: &mut [i32],
+    prev: &[i32],
+    prev2: &[i32],
+    w: usize,
+    bits: u32,
+    ri: &mut usize,
+) {
+    cur[0] = 0;
+    cur[1] = prev[2];
+    cur[w + 2] = cur[w + 1];
+    let half = 1i32 << (bits - 1);
+    let mask = (1i32 << bits) - 1;
+    let [q0, q1, q2, q3, q4] = &q.tabs;
+    let cur = &cur[..w + 3];
+    let prev = &prev[..w + 4];
+    let prev2 = &prev2[..w + 3];
+    // At most 16 bytes a sample (a run's codes and one symbol), and a line's closing run.
+    sink.out.reserve(w * 16 + 64);
+    let mut acc = sink.acc;
+    let mut nb = sink.n;
+    let base = sink.out.as_mut_ptr();
+    let mut pos = sink.out.len();
+
+    // `$len` bits (at most 32) of `$val`.
+    macro_rules! emit {
+        ($val:expr, $len:expr) => {{
+            let len: u32 = $len;
+            acc = (acc << len) | ($val) as u64;
+            nb += len;
+            if nb >= 32 {
+                nb -= 32;
+                // SAFETY: room was reserved for the row's worst case.
+                unsafe { (base.add(pos) as *mut u32).write_unaligned(((acc >> nb) as u32).to_be()) };
+                pos += 4;
+            }
+        }};
+    }
+
+    // One difference `$c` (in the signed range of `bits` bits) against `$st`.
+    macro_rules! vlc {
+        ($st:expr, $c:expr) => {{
+            let st: &mut Vlc = $st;
+            let c: i32 = $c;
+            // smallest k with count << k >= error_sum
+            let k0 = (st.count.leading_zeros() as i32 - st.error_sum.leading_zeros() as i32).max(0);
+            let k = (k0 + ((st.count << k0) < st.error_sum) as i32) as u32;
+            let v = ((c - st.bias + half) & mask) - half;
+            // the reader flips what it reads when the context's drift is far negative
+            let coded = if 2 * st.drift < -st.count { -1 - v } else { v };
+            let u = ((coded << 1) ^ (coded >> 31)) as u32;
+            let prefix = u >> k;
+            if prefix < 12 {
+                emit!((1u32 << k) | (u & ((1u32 << k) - 1)), prefix + 1 + k);
+            } else {
+                emit!(u - 11, 12 + bits);
+            }
+            st.error_sum += v.abs();
+            st.drift += v;
+            if st.count == 128 {
+                st.count >>= 1;
+                st.drift >>= 1;
+                st.error_sum >>= 1;
+            }
+            st.count += 1;
+            if st.drift <= -st.count {
+                st.bias = (st.bias - 1).max(-128);
+                st.drift = (st.drift + st.count).max(-st.count + 1);
+            } else if st.drift > 0 {
+                st.bias = (st.bias + 1).min(127);
+                st.drift = (st.drift - st.count).min(0);
+            }
+        }};
+    }
+
+    let mut ll = cur[0];
+    let mut l = cur[1];
+    let mut tl = prev[1];
+    let mut t = prev[2];
+    let mut run = 0u32;
+    let mut in_run = false;
+    for x in 0..w {
+        let tr = prev[x + 3];
+        let tt = prev2[x + 2];
+        let ctx = q0[((l - tl) & 255) as usize]
+            + q1[((tl - t) & 255) as usize]
+            + q2[((t - tr) & 255) as usize]
+            + q3[((ll - l) & 255) as usize]
+            + q4[((tt - t) & 255) as usize];
+        let pred = (l + t - tl).clamp(l.min(t), l.max(t));
+        let s = cur[x + 2];
+        let mut d = s - pred;
+        let sign = ctx >> 31;
+        let idx = ((ctx ^ sign) - sign) as usize;
+        d = (d ^ sign) - sign;
+        d = ((d + half) & mask) - half;
+        debug_assert!(idx < states.len());
+        // SAFETY: the context sum is below the table set's context count by construction.
+        let st = unsafe { states.get_unchecked_mut(idx) };
+        if !in_run && idx == 0 {
+            in_run = true;
+            run = 0;
+        }
+        if in_run {
+            if d == 0 {
+                run += 1;
+            } else {
+                // the run ends here: its codes, then the nonzero difference (zero is left out)
+                let mut len = run;
+                loop {
+                    let lg = LOG2_RUN[*ri] as u32;
+                    if len >= 1 << lg {
+                        emit!(1u32, 1);
+                        len -= 1 << lg;
+                        *ri += 1;
+                    } else {
+                        emit!(len, lg + 1);
+                        break;
+                    }
+                }
+                if *ri > 0 {
+                    *ri -= 1;
+                }
+                in_run = false;
+                vlc!(st, if d > 0 { d - 1 } else { d });
+            }
+        } else {
+            vlc!(st, d);
+        }
+        ll = l;
+        l = s;
+        tl = t;
+        t = tr;
+    }
+    if in_run {
+        // the run reaches the end of the line: whole chunks, then one more that overruns it
+        let mut len = run;
+        while len > 0 {
+            emit!(1u32, 1);
+            let chunk = 1u32 << LOG2_RUN[*ri];
+            if len < chunk {
+                break;
+            }
+            len -= chunk;
+            *ri += 1;
+        }
+    }
+    // SAFETY: `pos` bytes were written, within the reserved capacity.
+    unsafe { sink.out.set_len(pos) };
+    sink.acc = acc;
+    sink.n = nb;
+}
+
+/// How often each binary decision of the range coder came out 0 and 1, per context.
+type Counts = Vec<[[u32; 2]; 32]>;
+
+/// Tallies one row of a plane the way [`code_row`] would code it, without coding it.
+#[allow(clippy::too_many_arguments)]
+fn count_row(counts: &mut Counts, q: &Quant, cur: &mut [i32], prev: &[i32], prev2: &[i32], w: usize, bits: u32) {
+    cur[0] = 0;
+    cur[1] = prev[2];
+    cur[w + 2] = cur[w + 1];
+    let half = 1i32 << (bits - 1);
+    let mask = (1i32 << bits) - 1;
+    let [q0, q1, q2, q3, q4] = &q.tabs;
+    let (mut ll, mut l, mut tl, mut t) = (cur[0], cur[1], prev[1], prev[2]);
+    for x in 0..w {
+        let tr = prev[x + 3];
+        let tt = prev2[x + 2];
+        let ctx = q0[((l - tl) & 255) as usize]
+            + q1[((tl - t) & 255) as usize]
+            + q2[((t - tr) & 255) as usize]
+            + q3[((ll - l) & 255) as usize]
+            + q4[((tt - t) & 255) as usize];
+        let pred = (l + t - tl).clamp(l.min(t), l.max(t));
+        let s = cur[x + 2];
+        let mut d = s - pred;
+        let sign = ctx >> 31;
+        let idx = ((ctx ^ sign) - sign) as usize;
+        d = (d ^ sign) - sign;
+        d = ((d + half) & mask) - half;
+        let c = &mut counts[idx];
+        if d == 0 {
+            c[0][1] += 1;
+        } else {
+            c[0][0] += 1;
+            let a = d.unsigned_abs();
+            let e = 31 - a.leading_zeros();
+            for i in 0..e {
+                c[1 + i.min(9) as usize][1] += 1;
+            }
+            c[1 + e.min(9) as usize][0] += 1;
+            for i in (0..e).rev() {
+                c[22 + i.min(9) as usize][((a >> i) & 1) as usize] += 1;
+            }
+            c[11 + e.min(10) as usize][(d < 0) as usize] += 1;
+        }
+        ll = l;
+        l = s;
+        tl = t;
+        t = tr;
+    }
+}
+
 /// Rotates a plane's row buffers: the current row becomes the one above.
 #[inline(always)]
 fn rotate(rows: &mut [Vec<i32>; 3]) {
@@ -714,6 +1045,9 @@ struct Shared<'a> {
     lay: Layout,
     quants: &'a [Quant],
     tr: &'a Transitions,
+    golomb: bool,
+    /// Trained initial range coder states, per quantisation table set.
+    init: Option<&'a [Vec<[u8; 32]>]>,
 }
 
 impl Shared<'_> {
@@ -724,6 +1058,37 @@ impl Shared<'_> {
     }
 }
 
+/// Where a slice's samples go: the range coder, or Golomb-Rice bits.
+enum Sink<'a, 't> {
+    Range(&'a mut Rac<'t>),
+    Golomb(&'a mut BitSink),
+    /// Training: tallies per plane group instead of coding.
+    Count(&'a mut [Counts; 3]),
+}
+
+/// One row of plane `p` into the sink; the Golomb mode's run index is `ri`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn code_plane_row(
+    sink: &mut Sink,
+    sc_states: &mut [Vec<[u8; 32]>; 3],
+    sc_vlc: &mut [Vec<Vlc>; 3],
+    g: usize,
+    q: &Quant,
+    r: &mut [Vec<i32>; 3],
+    w: usize,
+    bits: u32,
+    ri: &mut usize,
+) {
+    let [cur, prev, prev2] = r;
+    match sink {
+        Sink::Range(rac) => code_row(rac, &mut sc_states[g], q, cur, prev, prev2, w, bits),
+        Sink::Golomb(bs) => code_row_golomb(bs, &mut sc_vlc[g], q, cur, prev, prev2, w, bits, ri),
+        Sink::Count(cs) => count_row(&mut cs[g], q, cur, prev, prev2, w, bits),
+    }
+    rotate(r);
+}
+
 #[allow(clippy::needless_range_loop)]
 fn encode_slice(
     sh: &Shared,
@@ -732,6 +1097,7 @@ fn encode_slice(
     first: bool,
     sc: &mut Scratch,
     mut out: Vec<u8>,
+    mut count: Option<&mut [Counts; 3]>,
 ) -> Vec<u8> {
     let lay = &sh.lay;
     out.clear();
@@ -755,12 +1121,35 @@ fn encode_slice(
     rac.put_symbol(&mut hst, 0, false); // sar_den
 
     let used = [true, lay.chroma, lay.alpha];
-    for (g, _) in sc.states.iter_mut().zip(used).filter(|(_, u)| *u) {
-        g.fill([128; 32]);
+    for (gi, (g, _)) in sc.states.iter_mut().zip(used).enumerate().filter(|(_, (_, u))| *u) {
+        match sh.init {
+            Some(init) => {
+                let set = &init[sh.set_of(gi)];
+                g[..set.len()].copy_from_slice(set);
+            }
+            None => g.fill([128; 32]),
+        }
+    }
+    for (g, _) in sc.vlc.iter_mut().zip(used).filter(|(_, u)| *u) {
+        g.fill(Vlc::START);
     }
     let bits = lay.diff_bits();
     let signed16 = lay.bits == 16 && !lay.rgb;
-    let Scratch { states, rows } = sc;
+    let Scratch { states, vlc, body, rows } = sc;
+    let mut bit_sink = BitSink { acc: 0, n: 0, out: std::mem::take(body) };
+    bit_sink.out.clear();
+    let mut ri = 0usize;
+    macro_rules! sink {
+        () => {
+            if let Some(c) = count.as_deref_mut() {
+                Sink::Count(c)
+            } else if sh.golomb {
+                Sink::Golomb(&mut bit_sink)
+            } else {
+                Sink::Range(&mut rac)
+            }
+        };
+    }
     if !lay.rgb {
         let Input::Planar { planes } = input else { unreachable!() };
         for p in 0..lay.planes() {
@@ -779,13 +1168,12 @@ fn encode_slice(
             for row in r.iter_mut() {
                 row[..pw + 4].fill(0);
             }
-            let st = &mut states[lay.group(p)];
             let q = &sh.quants[sh.set_of(lay.group(p))];
+            ri = 0;
+            let mut sk = sink!();
             for y in 0..ph {
                 load_plane_row(plane, px, py + y, pw, signed16, &mut r[0]);
-                let [cur, prev, prev2] = r;
-                code_row(&mut rac, st, q, cur, prev, prev2, pw, bits);
-                rotate(r);
+                code_plane_row(&mut sk, states, vlc, lay.group(p), q, r, pw, bits, &mut ri);
             }
         }
     } else {
@@ -794,6 +1182,7 @@ fn encode_slice(
                 row[..rect.w + 4].fill(0);
             }
         }
+        let mut sk = sink!();
         for y in 0..rect.h {
             let yy = rect.y + y;
             match *input {
@@ -812,15 +1201,25 @@ fn encode_slice(
                 Input::Planar { .. } => unreachable!(),
             }
             for p in 0..lay.planes() {
-                let r = &mut rows[p];
-                let [cur, prev, prev2] = r;
                 let q = &sh.quants[sh.set_of(lay.group(p))];
-                code_row(&mut rac, &mut states[lay.group(p)], q, cur, prev, prev2, rect.w, bits);
-                rotate(r);
+                code_plane_row(&mut sk, states, vlc, lay.group(p), q, &mut rows[p], rect.w, bits, &mut ri);
             }
         }
     }
-    let mut out = rac.finish(true);
+    if count.is_some() {
+        return Vec::new();
+    }
+    let mut out = if sh.golomb {
+        let golomb_bytes = bit_sink.finish();
+        // the header's range coder ends just before the Golomb bits, which it reads one byte into
+        let mut head = rac.finish_before(true, Some(golomb_bytes[0]));
+        head.extend_from_slice(&golomb_bytes);
+        *body = golomb_bytes;
+        head
+    } else {
+        *body = bit_sink.out;
+        rac.finish(true)
+    };
     // footer: size, error status, CRC over the whole slice
     let size = out.len();
     out.extend_from_slice(&(size as u32).to_be_bytes()[1..]);
@@ -840,6 +1239,10 @@ pub struct Encoder {
     rects: Vec<SliceRect>,
     grid: (usize, usize),
     record: Vec<u8>,
+    golomb: bool,
+    large: bool,
+    /// Initial range coder states per quantisation table set (carried by the record).
+    init: Option<Vec<Vec<[u8; 32]>>>,
     threads: usize,
     pool: Mutex<Vec<Scratch>>,
     bufs: Mutex<Vec<Vec<u8>>>,
@@ -884,7 +1287,130 @@ fn choose_grid(w: usize, h: usize, target: usize, hs: u32, vs: u32) -> (usize, u
 }
 
 impl Encoder {
+    /// An encoder for `opts`. With [`Coder::Auto`] this is the range coder; use
+    /// [`Encoder::with_sample`] to let the first picture decide.
     pub fn new(opts: Options) -> Result<Encoder, Error> {
+        let golomb = opts.coder == Coder::Golomb && opts.bit_depth == 8;
+        let large = opts.contexts != Contexts::Small;
+        Encoder::build(opts, golomb, large)
+    }
+
+    /// An encoder for `opts` whose choices left to [`Coder::Auto`] and [`Contexts::Auto`] (and,
+    /// for the range coder, the state transition table) are the ones that make `sample` (a typical
+    /// picture, usually the first) smallest: every combination is encoded once, in memory.
+    /// Anything fixed by `opts` stays as it is.
+    pub fn with_sample(opts: Options, sample: &Input) -> Result<Encoder, Error> {
+        let golombs: &[bool] = match opts.coder {
+            Coder::Range => &[false],
+            Coder::Golomb if opts.bit_depth == 8 => &[true],
+            Coder::Golomb => &[false],
+            Coder::Auto if opts.bit_depth == 8 => &[true, false],
+            Coder::Auto => &[false],
+        };
+        let larges: &[bool] = match opts.contexts {
+            Contexts::Small => &[false],
+            Contexts::Large => &[true],
+            Contexts::Auto => &[false, true],
+        };
+        let mut best: Option<(usize, Encoder)> = None;
+        let mut packet = Vec::new();
+        for &golomb in golombs {
+            // the range coder's two tables (the option says which when it is not left to the picture)
+            let tables: &[bool] =
+                if !golomb && opts.custom_states { &[true, false] } else { &[opts.custom_states && !golomb] };
+            for &custom in tables {
+                for &large in larges {
+                    let mut o = opts.clone();
+                    o.custom_states = custom;
+                    let enc = Encoder::build(o, golomb, large)?;
+                    enc.encode(sample, &mut packet)?;
+                    if best.as_ref().is_none_or(|(n, _)| packet.len() < *n) {
+                        best = Some((packet.len(), enc));
+                    }
+                }
+            }
+        }
+        let (size, enc) = best.expect("at least one variant");
+        if enc.golomb || !opts.train_states {
+            return Ok(enc);
+        }
+        // initial states from the picture, kept when they save more than the record costs over a
+        // hundred pictures
+        let trained = enc.train(sample)?;
+        let record_before = enc.record.len();
+        let candidate = Encoder::build(enc.opts.clone(), false, enc.large)?.with_states(trained);
+        candidate.encode(sample, &mut packet)?;
+        let extra = candidate.record.len().saturating_sub(record_before);
+        Ok(if packet.len() + extra / 100 < size { candidate } else { enc })
+    }
+
+    /// Initial range coder states learned from `sample`: for every context and state index the
+    /// likelihood of a 1 over the whole picture, pulled toward the average over all contexts
+    /// while a context has been seen little; contexts never seen follow the one before (cheapest
+    /// to store). Stored in the configuration record, they save every slice its learning.
+    #[allow(clippy::needless_range_loop)]
+    fn train(&self, sample: &Input) -> Result<Vec<Vec<[u8; 32]>>, Error> {
+        self.check(sample)?;
+        let shared = Shared { lay: self.lay, quants: &self.quants, tr: &self.tr, golomb: false, init: None };
+        let contexts = self.quants.iter().map(|q| q.context_count).max().unwrap_or(1);
+        let mut counts: [Counts; 3] = std::array::from_fn(|_| vec![[[0u32; 2]; 32]; contexts]);
+        let mut sc = Scratch::new(self.lay.width / self.grid.0 + 2, contexts, false);
+        for (i, rect) in self.rects.iter().enumerate() {
+            encode_slice(&shared, sample, rect, i == 0, &mut sc, Vec::new(), Some(&mut counts));
+        }
+        let mut sets = Vec::new();
+        for (si, q) in self.quants.iter().enumerate() {
+            let n = q.context_count;
+            let mut sum = vec![[[0u64; 2]; 32]; n];
+            for g in 0..3 {
+                if shared.set_of(g) != si {
+                    continue;
+                }
+                for j in 0..n {
+                    for k in 0..32 {
+                        for b in 0..2 {
+                            sum[j][k][b] += counts[g][j][k][b] as u64;
+                        }
+                    }
+                }
+            }
+            let mut prior = [0.5f64; 32];
+            for k in 0..32 {
+                let (n0, n1) = sum.iter().fold((0u64, 0u64), |a, c| (a.0 + c[k][0], a.1 + c[k][1]));
+                prior[k] = (n1 as f64 + 1.0) / ((n0 + n1) as f64 + 2.0);
+            }
+            let mut set: Vec<[u8; 32]> = Vec::with_capacity(n);
+            for j in 0..n {
+                let mut st = if j > 0 { set[j - 1] } else { [128u8; 32] };
+                for k in 0..32 {
+                    let (n0, n1) = (sum[j][k][0] as f64, sum[j][k][1] as f64);
+                    if n0 + n1 > 0.0 {
+                        let weight = 2.0;
+                        let p = (n1 + weight * prior[k]) / (n0 + n1 + weight);
+                        st[k] = (p * 256.0).round().clamp(1.0, 255.0) as u8;
+                    }
+                }
+                set.push(st);
+            }
+            sets.push(set);
+        }
+        Ok(sets)
+    }
+
+    /// The same encoder with `init` as the range coder's initial states.
+    fn with_states(mut self, init: Vec<Vec<[u8; 32]>>) -> Encoder {
+        let coder_type = if self.opts.custom_states { 2 } else { 1 };
+        self.record = config_record(&self.lay, &self.quants, self.grid, coder_type, Some(&init));
+        self.init = Some(init);
+        self
+    }
+
+    /// Whether the stream is coded with Golomb-Rice codes.
+    pub fn is_golomb(&self) -> bool {
+        self.golomb
+    }
+
+    fn build(opts: Options, golomb: bool, large: bool) -> Result<Encoder, Error> {
         if opts.width == 0 || opts.height == 0 || opts.width > 65535 || opts.height > 65535 {
             return Err(Error::Unsupported("FFV1 pictures are 1 to 65535 pixels each way".into()));
         }
@@ -932,8 +1458,11 @@ impl Encoder {
         // (Over CIF size the format asks for at least four slices; a size whose chroma borders
         // can't fall on whole samples in four takes the most it can.)
         let grid = choose_grid(lay.width, lay.height, target.min(64), hs, vs);
-        let quants = Quant::for_depth(opts.bit_depth);
-        let tr = Transitions::new(if opts.custom_states { &ALT_ONE_STATE } else { &DEFAULT_ONE_STATE });
+        let mut quants = Quant::for_depth(opts.bit_depth);
+        if !large {
+            quants.truncate(1);
+        }
+        let tr = Transitions::new(if opts.custom_states && !golomb { &ALT_ONE_STATE } else { &DEFAULT_ONE_STATE });
         let mut rects = Vec::new();
         for gy in 0..grid.1 {
             for gx in 0..grid.0 {
@@ -944,7 +1473,14 @@ impl Encoder {
                 rects.push(SliceRect { gx, gy, x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
             }
         }
-        let record = config_record(&lay, &quants, grid, opts.custom_states);
+        let coder_type = if golomb {
+            0
+        } else if opts.custom_states {
+            2
+        } else {
+            1
+        };
+        let record = config_record(&lay, &quants, grid, coder_type, None);
         Ok(Encoder {
             opts,
             lay,
@@ -953,6 +1489,9 @@ impl Encoder {
             rects,
             grid,
             record,
+            golomb,
+            large,
+            init: None,
             threads,
             pool: Mutex::new(Vec::new()),
             bufs: Mutex::new(Vec::new()),
@@ -1020,7 +1559,13 @@ impl Encoder {
     pub fn encode(&self, input: &Input, out: &mut Vec<u8>) -> Result<(), Error> {
         self.check(input)?;
         let n = self.rects.len();
-        let shared = Shared { lay: self.lay, quants: &self.quants, tr: &self.tr };
+        let shared = Shared {
+            lay: self.lay,
+            quants: &self.quants,
+            tr: &self.tr,
+            golomb: self.golomb,
+            init: self.init.as_deref(),
+        };
         let next = AtomicUsize::new(0);
         let workers = self.threads.min(n).max(1);
         let work = |res: &mut Vec<(usize, Vec<u8>)>| {
@@ -1028,6 +1573,7 @@ impl Encoder {
                 Scratch::new(
                     self.lay.width / self.grid.0 + 2,
                     self.quants.iter().map(|q| q.context_count).max().unwrap_or(1),
+                    self.golomb,
                 )
             });
             loop {
@@ -1036,7 +1582,7 @@ impl Encoder {
                     break;
                 }
                 let buf = self.bufs.lock().unwrap().pop().unwrap_or_default();
-                let bytes = encode_slice(&shared, input, &self.rects[i], i == 0, &mut sc, buf);
+                let bytes = encode_slice(&shared, input, &self.rects[i], i == 0, &mut sc, buf, None);
                 res.push((i, bytes));
             }
             self.pool.lock().unwrap().push(sc);
