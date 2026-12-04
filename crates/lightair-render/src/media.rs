@@ -107,6 +107,11 @@ pub trait VideoReader: Send {
         let mut buf = Vec::new();
         self.next(&mut buf).then_some(Picture::Rgba(buf))
     }
+    /// Reads from `start_ms` from now on, keeping what it has open (its decoder, what it has
+    /// decoded); false when it can't (it's opened again instead).
+    fn seek(&mut self, _start_ms: u64) -> bool {
+        false
+    }
 }
 
 /// A decoded frame: RGBA bytes, or (macOS, iOS) an IOSurface-backed pixel buffer the compositor
@@ -145,9 +150,17 @@ pub fn set_backend(backend: Arc<dyn Backend>) {
     *BACKEND.write().unwrap_or_else(|e| e.into_inner()) = Some(backend);
 }
 
-/// The backend media are read through.
+/// The backend media are read through: the one set, else (`LIGHTAIR_MEDIA=native`, for tests
+/// and the bench) Lightair's own with FFmpeg behind it, else FFmpeg's.
 pub fn backend() -> Arc<dyn Backend> {
-    BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Arc::new(Ffmpeg))
+    if let Some(b) = BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return b;
+    }
+    static ASKED: std::sync::LazyLock<Option<Arc<dyn Backend>>> = std::sync::LazyLock::new(|| {
+        (std::env::var("LIGHTAIR_MEDIA").as_deref() == Ok("native"))
+            .then(|| Arc::new(crate::native::Chain::default()) as Arc<dyn Backend>)
+    });
+    ASKED.clone().unwrap_or_else(|| Arc::new(Ffmpeg))
 }
 
 /// FFmpeg, run as a helper program: the desktop's backend until Lightair's own reads everything
@@ -328,7 +341,10 @@ impl Stream {
         if self.dec.is_none() || behind || far {
             // going back: from a second before, so the frames around land in `recent`
             let from = if behind { ms.saturating_sub(1_000) } else { ms };
-            self.dec = Decoder::open(&self.path, from, self.fps, self.size).ok();
+            let sought = self.dec.as_mut().is_some_and(|d| d.seek(from));
+            if !sought {
+                self.dec = Decoder::open(&self.path, from, self.fps, self.size).ok();
+            }
             self.at = None;
             self.recent.clear();
         }
@@ -528,6 +544,11 @@ impl Decoder {
             self.read += 1;
         }
         ok
+    }
+
+    /// Reads from `start_ms` from now on, when the reader can without opening the file again.
+    pub fn seek(&mut self, start_ms: u64) -> bool {
+        self.frames.seek(start_ms)
     }
 
     /// The next frame as the reader has it (see [`VideoReader::next_picture`]).
