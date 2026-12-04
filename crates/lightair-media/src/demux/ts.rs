@@ -1440,7 +1440,7 @@ fn detect_layout(w: &mut Window) -> Result<(usize, usize, u64)> {
     let head = w.peek(64 << 10)?.to_vec();
     for (psize, lead) in [(188usize, 0usize), (192, 4), (204, 0)] {
         let need = psize * 5;
-        for off in 0..psize.min(head.len()) {
+        for off in 0..head.len().min(crate::sniff::TS_SCAN.max(psize)) {
             if head.len() < off + need {
                 break;
             }

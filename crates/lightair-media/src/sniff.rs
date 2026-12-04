@@ -249,8 +249,19 @@ fn is_mpeg_ts(head: &[u8]) -> bool {
         // One packet alone is no evidence; two or more at the right distance are.
         n >= 3 || (n >= 2 && head.len() < 3 * stride)
     };
-    run(0, 188) || run(4, 192)
+    if run(0, 188) || run(4, 192) {
+        return true;
+    }
+    // junk before the first packet: five sync bytes in a row at a packet distance, within the
+    // first few kilobytes
+    [(188usize, 0usize), (192, 4), (204, 0)].into_iter().any(|(stride, lead)| {
+        (0..TS_SCAN)
+            .any(|off| head.len() > off + lead + 4 * stride && (0..5).all(|k| head[off + lead + k * stride] == 0x47))
+    })
 }
+
+/// How far into a file a transport stream's first packet may be.
+pub(crate) const TS_SCAN: usize = 4096;
 
 /// A QuickTime file without `ftyp` starts with one of its top-level atoms.
 fn is_quicktime_atoms(head: &[u8]) -> bool {
