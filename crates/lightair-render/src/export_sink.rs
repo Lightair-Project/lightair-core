@@ -7,17 +7,21 @@
 //! - **VideoToolbox** (macOS: H.264, HEVC 8- and 10-bit, HEVC with alpha, every ProRes): the
 //!   frame is converted into the encoder's own IOSurface pixel buffers (NV12, P010, 10-bit 4:2:2,
 //!   16-bit A·Y'CbCr 4:4:4, BGRA), nothing read back to the CPU.
-//! - **Software encoders** (VP9 with and without alpha, AV1, FFV1, GIF, PNG): converted on the
-//!   GPU, read back once.
+//! - **The GPU's encoder on Windows** (H.264, HEVC Main and Main 10, AV1 where the GPU has it:
+//!   NVENC, AMF or oneVPL, else Media Foundation; `export_win.rs`): the frame is converted into
+//!   the encoder's own shared Direct3D 11 textures (NV12, P010) from the renderer's Direct3D 12
+//!   device, a shared fence ordering the two, nothing read back. ProRes has no encoder there.
+//! - **Software encoders** (VP9 with and without alpha, AV1 where the GPU has no AV1 encoder,
+//!   FFV1, GIF, PNG): converted on the GPU, read back once.
 //! - **Sound**: AAC, Apple Lossless and Opus through the platform, FLAC and PCM here; WAV and
 //!   FLAC files written directly.
 //! - Every picture is tagged with its colour (BT.709, limited range, the sequence's space);
 //!   10-bit formats get 10 bits from the renderer's float output; 8-bit ones are dithered.
 //!   Keyframes are put at the sequence's cuts. Subtitles go in as `tx3g`, `S_TEXT` or WebVTT.
 //!
-//! What it can't make here (Media Foundation's encoders on Windows for now, a codec this build
-//! lacks) it says before the first frame ([`Failure::started`] false), so the caller can fall
-//! back to FFmpeg's export.
+//! What it can't make here (a codec this build or this computer lacks: no hardware HEVC encoder,
+//! ProRes on Windows) it says before the first frame ([`Failure::started`] false), so the caller
+//! can fall back to FFmpeg's export.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,6 +39,10 @@ use crate::media::MediaError;
 use crate::seqrender::SequenceRenderer;
 use crate::sound::out::{Format, SoundOut, Target};
 use crate::to_yuv::{Coding, Converter, Pass, Place, Readback};
+
+#[cfg(windows)]
+#[path = "export_win.rs"]
+mod win;
 
 /// Why the native export stopped, and whether it had started writing (an error before the first
 /// frame leaves room to try FFmpeg's).
@@ -63,6 +71,22 @@ pub fn rate_of(fps: f64) -> (u32, u32) {
         return (fps.round().max(1.0) as u32, 1);
     }
     ((fps * 1000.0).round().max(1.0) as u32, 1000)
+}
+
+/// The quality 0..100 of an export as the GPU's encoder's 0..1 on Windows, on the scale FFmpeg's
+/// export gave NVENC (`-cq` 36 − 0.2q for H.264, 38 − 0.2q for HEVC, of 51) and SVT-AV1 (CRF
+/// 50 − 0.3q of 63) for AV1: the encoders' constant-quality level is (1 − quality) × 51 (63 for
+/// NVENC's AV1).
+#[cfg(windows)]
+fn gpu_quality_of(codec: VCodec, rate: Rate) -> Option<f32> {
+    let Rate::Quality(q) = rate else { return None };
+    let q = q.min(100) as f32;
+    let k = match codec {
+        VCodec::Av1 => 1.0 - (50.0 - 0.3 * q) / 63.0,
+        VCodec::Hevc { .. } => 1.0 - (38.0 - 0.2 * q) / 51.0,
+        _ => 1.0 - (36.0 - 0.2 * q) / 51.0,
+    };
+    Some(k.clamp(0.0, 1.0))
 }
 
 /// The quality 0..100 of an export as the encoder's 0..1, on the scale FFmpeg's export gave each
@@ -206,6 +230,13 @@ fn sink_into(m: &Shared) -> lightair_encode::encoder::VideoSink {
     let m = m.clone();
     Box::new(move |out| match out {
         VideoOutput::Packet(p) => lock(&m).video(p),
+        // the GPU's encoders on Windows drop a picture when they're behind: an export can't
+        // lose one
+        #[cfg(windows)]
+        VideoOutput::Dropped { .. } => {
+            lock(&m).error.get_or_insert_with(|| "the video encoder dropped a picture".into());
+        }
+        #[cfg(not(windows))]
         VideoOutput::Dropped { .. } => {}
         VideoOutput::Failed(e) => {
             let mut g = lock(&m);
@@ -352,6 +383,9 @@ enum VideoOut {
         /// GPU has finished it (its flag set), so drawing the next frames overlaps encoding.
         pending: std::collections::VecDeque<Pending>,
     },
+    /// Windows: the GPU's own encoder, fed its shared input textures.
+    #[cfg(windows)]
+    Hardware(win::Hardware),
     Vp9 {
         encoder: lightair_encode::software::vp9::Encoder,
         read: Readback,
@@ -433,6 +467,8 @@ impl Job {
         let place = Place::fit((frame.width(), frame.height()), self.size);
         let Some(video) = &mut self.video else { return Ok(()) };
         let g = &mut self.gpu;
+        // (written to by reference only for VideoToolbox's buffers)
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut enc = g.device.create_command_encoder(&Default::default());
         match video {
             #[cfg(target_os = "macos")]
@@ -446,7 +482,7 @@ impl Job {
                 let targets: Vec<crate::to_yuv::Target> = passes
                     .iter()
                     .zip(&textures)
-                    .map(|((pass, _), texture)| crate::to_yuv::Target { pass: *pass, texture })
+                    .map(|((pass, _), texture)| crate::to_yuv::Target::whole(*pass, texture))
                     .collect();
                 g.converter.convert(&g.queue, &mut enc, frame, &self.coding, &place, self.border, &targets);
                 g.queue.submit([enc.finish()]);
@@ -458,6 +494,13 @@ impl Job {
                 pending.push_back(Pending { buffer, pts, keyframe, done });
                 let wait = pending.len() > PENDING_MAX;
                 hand_over(&g.device, encoder, pending, wait)?;
+            }
+            #[cfg(windows)]
+            VideoOut::Hardware(hw) => {
+                drop(enc);
+                let muxer = self.muxer.clone();
+                let failed = move || muxer.as_ref().and_then(|m| lock(m).error.clone());
+                hw.picture(g, frame, &self.coding, &place, self.border, pts, keyframe, &failed)?;
             }
             VideoOut::Vp9 { encoder, read, alpha, ten_bit } => {
                 let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
@@ -614,6 +657,8 @@ impl Job {
                 encoder.flush();
                 drop(encoder);
             }
+            #[cfg(windows)]
+            Some(VideoOut::Hardware(hw)) => hw.finish()?,
             Some(VideoOut::Vp9 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
             Some(VideoOut::Av1 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
             Some(VideoOut::Gif { mut writer, mut held, path, opts, delay_ns, .. }) => {
@@ -855,6 +900,8 @@ pub fn supported(s: &ExportSettings) -> Result<(), String> {
     if c.has_video() {
         match s.video {
             VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::ProRes if cfg!(target_os = "macos") => {}
+            // the GPU's encoder (no ProRes encoder on Windows: decision D2)
+            VideoCodec::H264 | VideoCodec::Hevc if cfg!(windows) => {}
             VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Gif | VideoCodec::Png => {}
             VideoCodec::Ffv1 if crate::exporter::FFV1_READY => {}
             v => return Err(format!("{} isn't exported natively on this platform yet", v.name())),
@@ -1159,8 +1206,41 @@ impl Writer {
         let ten = s.ten_bit;
         // the encoder, and how its pictures are coded
         let mut coding = Coding::ycbcr(EXPORT_COLOR, 8, 8, (2, 2));
+        // Windows: the GPU's own encoder for H.264, HEVC and AV1 (AV1 in software when the GPU
+        // has no AV1 encoder; H.264 and HEVC fall back to FFmpeg's export)
+        #[allow(unused_mut)]
+        let mut gpu_video: Option<(VideoOut, Coding)> = None;
+        #[cfg(windows)]
+        if has_video && matches!(s.video, VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1) {
+            let codec = match s.video {
+                VideoCodec::H264 => VCodec::H264,
+                VideoCodec::Hevc => VCodec::Hevc { main10: ten },
+                _ => VCodec::Av1,
+            };
+            let ten = ten && codec != VCodec::H264;
+            let opened = win::Input::for_device(&gpu, ten)
+                .ok_or_else(|| "the graphics device can't draw 10-bit pictures for the encoder".to_string())
+                .and_then(|input| {
+                    let mut v = video_settings(codec, &s, size, fps, input.encoder_input());
+                    v.keyframe_interval_s = keyframe_s;
+                    v.quality = gpu_quality_of(codec, s.rate);
+                    let m = muxer.as_ref().expect("a video container");
+                    let hw = win::Hardware::open(&gpu.device, v, input, sink_into(m))?;
+                    Ok((VideoOut::Hardware(hw), input.coding(EXPORT_COLOR)))
+                });
+            match opened {
+                Ok(v) => gpu_video = Some(v),
+                Err(e) if codec == VCodec::Av1 => {
+                    tracing::info!(error = %e, "no GPU AV1 encoder for the export; SVT-AV1 makes it");
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let video = if !has_video {
             None
+        } else if let Some((out, c)) = gpu_video {
+            coding = c;
+            Some(out)
         } else {
             let d = &gpu.device;
             use wgpu::TextureFormat as F;

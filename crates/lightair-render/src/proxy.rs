@@ -2,9 +2,10 @@
 //! §6.8), FFmpeg's ways behind them for what these can't make yet.
 //!
 //! - **Proxies**: the media backend's pictures (a hardware decoder's, turned and scaled on the
-//!   GPU at their precision) fitted in 1920×1080, encoded as HEVC (Main 10 when the source has
-//!   more than 8 bits), a keyframe every half second, tagged; written to `.part.mp4` and put in
-//!   place once whole.
+//!   GPU at their precision; on Windows the decoder's Direct3D 11 textures, opened there) fitted
+//!   in 1920×1080, encoded as HEVC (Main 10 when the source has more than 8 bits; H.264 on a
+//!   Windows PC whose GPU has no HEVC encoder), a keyframe every half second, tagged; written to
+//!   `.part.mp4` and put in place once whole.
 //! - **Reversed clips**: the pictures read a GOP's worth at a time from the end, kept on the GPU,
 //!   handed to the encoder last first; the sound read backwards in Rust
 //!   ([`crate::sound::out::reversed`]).
@@ -104,9 +105,42 @@ impl Frames {
                 let planes = crate::convert::upload(&gpu.device, &gpu.queue, image)?;
                 crate::convert::convert(&gpu.device, &gpu.queue, &planes, &spec, format, reuse)
             }
+            // Windows: the decoder's Direct3D 11 texture opened on the GPU and converted there,
+            // as the Editor draws it (nothing read back)
+            #[cfg(windows)]
+            Pixels::D3d11(t) => {
+                let planes = crate::texture_win::planes(&gpu.device, t)?;
+                let converted = crate::convert::convert(&gpu.device, &gpu.queue, &planes, &spec, format, reuse);
+                // the decoder reuses its texture once the frame is dropped: wait until the GPU
+                // has read it
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                converted
+            }
             #[allow(unreachable_patterns)]
             _ => None,
         }
+    }
+}
+
+/// The writer for `settings` (HEVC); on Windows, H.264 when the GPU has no HEVC encoder (or
+/// none for 10 bits). `sound` makes the sound each time it's asked.
+fn open_writer(
+    settings: &ExportSettings,
+    size: (u32, u32),
+    fps: (u32, u32),
+    part: &Path,
+    keyframe_s: f32,
+    sound: &dyn Fn() -> Result<Option<Box<dyn Sound>>, MediaError>,
+) -> Result<Writer, MediaError> {
+    let failed = |e: String| MediaError::Failed(e);
+    match Writer::open(settings, size, fps, part, keyframe_s, sound()?, Vec::new()) {
+        Ok(w) => Ok(w),
+        Err(e) if cfg!(windows) && settings.video == VideoCodec::Hevc => {
+            tracing::info!(error = %e, "no HEVC encoder here; H.264 makes it");
+            let h264 = ExportSettings { video: VideoCodec::H264, ten_bit: false, ..*settings };
+            Writer::open(&h264, size, fps, part, keyframe_s, sound()?, Vec::new()).map_err(failed)
+        }
+        Err(e) => Err(failed(e)),
     }
 }
 
@@ -178,8 +212,7 @@ fn native_proxy(
     }
     let part = out.with_extension("part.mp4");
     let gpu = crate::compose::shared_gpu().map_err(|e| early(MediaError::Failed(e)))?;
-    let mut writer =
-        Writer::open(&settings, size, fps, &part, 0.5, None, Vec::new()).map_err(|e| early(MediaError::Failed(e)))?;
+    let mut writer = open_writer(&settings, size, fps, &part, 0.5, &|| Ok(None)).map_err(early)?;
     let mut frames = Frames::open(file, 0).map_err(early)?;
     let total_ns = (duration_ms.max(1) * 1_000_000) as f32;
     let mut reuse: Option<wgpu::Texture> = None;
@@ -270,21 +303,17 @@ fn native_reverse(
     // the sound, read backwards into a WAV first
     let wav = crate::sound::cache().join(format!("reversed-{}.wav", lightair_model::Id::new()));
     let gone = Gone(wav.clone());
-    let sound: Option<Box<dyn Sound>> = if sound {
+    if sound {
         crate::sound::out::reversed(file, track, (from_ms, to_ms), &wav).map_err(early)?;
-        Some(Box::new(WavSound::open(&wav).map_err(early)?))
-    } else {
-        None
+    }
+    let sounds = || -> Result<Option<Box<dyn Sound>>, MediaError> {
+        Ok(if sound { Some(Box::new(WavSound::open(&wav)?)) } else { None })
     };
-    let settings = ExportSettings {
-        audio: sound.as_ref().map(|_| AudioCodec::Aac),
-        audio_kbps: 256,
-        ..hevc(ten, Rate::Quality(85))
-    };
+    let settings =
+        ExportSettings { audio: sound.then_some(AudioCodec::Aac), audio_kbps: 256, ..hevc(ten, Rate::Quality(85)) };
     let gpu = crate::compose::shared_gpu().map_err(|e| early(MediaError::Failed(e)))?;
     let part = out.with_extension("part.mp4");
-    let mut writer =
-        Writer::open(&settings, size, fps, &part, 2.0, sound, Vec::new()).map_err(|e| early(MediaError::Failed(e)))?;
+    let mut writer = open_writer(&settings, size, fps, &part, 2.0, &sounds).map_err(early)?;
     // pictures kept between reads: 16-bit float for deep sources, else 8-bit
     let keep = if ten { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
     let step = 1000.0 / fps_f;

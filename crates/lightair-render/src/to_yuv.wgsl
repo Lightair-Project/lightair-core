@@ -118,12 +118,18 @@ fn fs_alpha(in: VsOut) -> @location(0) vec4<u32> {
 
 @fragment
 fn fs_chroma(in: VsOut) -> @location(0) vec4<u32> {
-    let cxy = vec2<u32>(in.pos.xy);
+    let c = chroma_at(in.pos.xy);
+    return vec4<u32>(c.x, c.y, 0u, 1u);
+}
+
+// The chroma sample at chroma position `pos`: Cb and Cr codes.
+fn chroma_at(pos: vec2<f32>) -> vec2<u32> {
+    let cxy = vec2<u32>(pos);
     let sx = p.sub.x;
     let sy = p.sub.y;
     // the luma sample this chroma sample sits on (left-sited across, centred down)
-    let lx = floor(in.pos.x) * sx + 0.5;
-    let ly = floor(in.pos.y) * sy + 0.5 * sy;
+    let lx = floor(pos.x) * sx + 0.5;
+    let ly = floor(pos.y) * sy + 0.5 * sy;
     var acc = vec4<f32>(0.0);
     if sx > 1.5 {
         let w = vec3<f32>(0.25, 0.5, 0.25);
@@ -139,7 +145,23 @@ fn fs_chroma(in: VsOut) -> @location(0) vec4<u32> {
         acc = rgba_at(vec2<f32>(lx, ly));
     }
     let c = chroma_codes(colour(acc));
-    return vec4<u32>(quantise(c.x, cxy), quantise(c.y, cxy + vec2<u32>(3u, 5u)), 0u, 1u);
+    return vec2<u32>(quantise(c.x, cxy), quantise(c.y, cxy + vec2<u32>(3u, 5u)));
+}
+
+// Y' and Cb, Cr as normalised samples, for planes that are only seen through unorm views (a
+// shared NV12 or P010 texture's): the container's code over its largest (`limits.w`), which a
+// unorm target stores back as that very code.
+@fragment
+fn fs_luma_unorm(in: VsOut) -> @location(0) vec4<f32> {
+    let xy = vec2<u32>(in.pos.xy);
+    let y = luma_code(colour(rgba_at(in.pos.xy)));
+    return vec4<f32>(f32(quantise(y, xy)) / p.limits.w, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_chroma_unorm(in: VsOut) -> @location(0) vec4<f32> {
+    let c = chroma_at(in.pos.xy);
+    return vec4<f32>(f32(c.x) / p.limits.w, f32(c.y) / p.limits.w, 0.0, 1.0);
 }
 
 // A, Y', Cb, Cr at full size in one plane.

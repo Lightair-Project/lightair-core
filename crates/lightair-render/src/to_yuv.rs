@@ -5,8 +5,10 @@
 //! bits are dithered (an ordered pattern, the same every frame); wider ones are rounded.
 //!
 //! The planes are any textures of the right formats: an encoder's own pixel buffers (macOS,
-//! [`crate::to_yuv::Converter::convert`] into Metal textures over their IOSurfaces), or
-//! textures read back for a software encoder ([`crate::to_yuv::Readback`]).
+//! [`crate::to_yuv::Converter::convert`] into Metal textures over their IOSurfaces), an
+//! encoder's own input textures (Windows: the planes of a shared NV12 or P010 texture, written
+//! through plane views as normalised samples), or textures read back for a software encoder
+//! ([`crate::to_yuv::Readback`]).
 
 use lightair_encode::Color;
 
@@ -47,6 +49,11 @@ pub enum Pass {
     RgbaUint,
     /// R'G'B'A into `Rgba8Unorm` or `Bgra8Unorm`.
     RgbaUnorm,
+    /// Y' as a normalised sample into an `R8Unorm` or `R16Unorm` plane view (the code over the
+    /// container's largest code, so it lands exactly).
+    LumaUnorm,
+    /// Cb, Cr as normalised samples into an `Rg8Unorm` or `Rg16Unorm` plane view.
+    ChromaUnorm,
 }
 
 impl Pass {
@@ -58,6 +65,8 @@ impl Pass {
             Pass::Aycc => "fs_aycc",
             Pass::RgbaUint => "fs_rgba_uint",
             Pass::RgbaUnorm => "fs_rgba_unorm",
+            Pass::LumaUnorm => "fs_luma_unorm",
+            Pass::ChromaUnorm => "fs_chroma_unorm",
         }
     }
 }
@@ -77,7 +86,8 @@ pub struct Coding {
     pub alpha: bool,
     /// The colour is written without the alpha multiplied in.
     pub straight: bool,
-    /// The alpha channel's largest code (255, 65535).
+    /// The alpha channel's largest code (255, 65535); for the normalised passes
+    /// ([`Pass::LumaUnorm`], [`Pass::ChromaUnorm`]) the container's largest code.
     pub alpha_max: u32,
     /// Dither for 8-bit codes, in codes (1.0: ±½); 0 for wider codes.
     pub dither: f32,
@@ -182,10 +192,19 @@ impl Uniforms {
     }
 }
 
-/// One target of a conversion: a pass and the texture it writes.
+/// One target of a conversion: a pass and the texture it writes (the plane of it, for a
+/// multi-planar texture).
 pub struct Target<'a> {
     pub pass: Pass,
     pub texture: &'a wgpu::Texture,
+    pub aspect: wgpu::TextureAspect,
+}
+
+impl<'a> Target<'a> {
+    /// `pass` writing all of `texture`.
+    pub fn whole(pass: Pass, texture: &'a wgpu::Texture) -> Target<'a> {
+        Target { pass, texture, aspect: wgpu::TextureAspect::All }
+    }
 }
 
 /// The pipelines, made once per device.
@@ -323,8 +342,10 @@ impl Converter {
             ],
         });
         for t in targets {
-            let pipeline = self.pipeline(t.pass, t.texture.format()).clone();
-            let out = t.texture.create_view(&Default::default());
+            // a plane view's format is the plane's (R8Unorm, Rg16Unorm…)
+            let format = t.texture.format().aspect_specific_format(t.aspect).unwrap_or(t.texture.format());
+            let pipeline = self.pipeline(t.pass, format).clone();
+            let out = t.texture.create_view(&wgpu::TextureViewDescriptor { aspect: t.aspect, ..Default::default() });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lightair-to-yuv"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -412,7 +433,7 @@ impl Readback {
     }
 
     pub fn targets(&self) -> Vec<Target<'_>> {
-        self.textures.iter().map(|(pass, texture)| Target { pass: *pass, texture }).collect()
+        self.textures.iter().map(|(pass, texture)| Target::whole(*pass, texture)).collect()
     }
 
     /// Records the copies into the read-back buffers.

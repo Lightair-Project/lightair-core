@@ -475,9 +475,12 @@ impl ExportSettings {
         self
     }
 
-    /// Whether Lightair offers it (the lossless archive only once its encoder is ready).
+    /// Whether Lightair offers it (the lossless archive only once its encoder is ready; ProRes
+    /// not on Windows, which has no ProRes encoder: decision D2).
     pub fn available(&self) -> bool {
-        !(self.container.has_video() && self.video == VideoCodec::Ffv1 && !FFV1_READY)
+        let video = self.container.has_video();
+        !(video && self.video == VideoCodec::Ffv1 && !FFV1_READY)
+            && !(video && self.video == VideoCodec::ProRes && cfg!(windows))
     }
 
     /// The settings made to fit together after one changed: a video codec and audio codec the
