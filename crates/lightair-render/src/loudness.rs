@@ -80,6 +80,38 @@ pub struct Normalize {
 }
 
 impl Normalize {
+    /// Makes up the loudness a limiter takes back: iterates gain, limit, measure on the gain
+    /// (secant steps, at most 12 passes, stopping within half of [`TOLERANCE_LU`]) and keeps the
+    /// gain that landed closest to `target`. `measure` renders the stretch through the given
+    /// normalisation and says its integrated loudness (`None`: silence, nothing to make up).
+    pub fn made_up(self, target: f32, mut measure: impl FnMut(Normalize) -> Option<f32>) -> Normalize {
+        let mut n = self;
+        let mut tried: Vec<(f32, f32)> = Vec::new(); // (gain dB, loudness after)
+        let mut best: Option<(f32, f32)> = None; // (error, gain)
+        for _ in 0..12 {
+            let Some(after) = measure(n) else { break };
+            let err = target - after;
+            if best.is_none_or(|(e, _)| err.abs() < e) {
+                best = Some((err.abs(), n.gain_db));
+            }
+            if err.abs() <= TOLERANCE_LU * 0.5 {
+                break;
+            }
+            tried.push((n.gain_db, after));
+            // the limiter takes back part of each dB added: the slope of loudness on gain is
+            // between 0 and 1, from the last two passes when they say it
+            let slope = match tried.as_slice() {
+                [.., (g0, l0), (g1, l1)] if (g1 - g0).abs() > 1e-4 => ((l1 - l0) / (g1 - g0)).clamp(0.05, 1.0),
+                _ => 1.0,
+            };
+            n.gain_db = (n.gain_db + err / slope).clamp(-40.0, 60.0);
+        }
+        if let Some((_, gain)) = best {
+            n.gain_db = gain;
+        }
+        n
+    }
+
     /// The gain as a factor.
     pub fn gain(&self) -> f32 {
         10f32.powf(self.gain_db / 20.0)

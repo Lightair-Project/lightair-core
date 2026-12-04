@@ -117,33 +117,9 @@ impl SoundOut {
             let before = out.measure(None);
             out.normalize = before.normalize_under(t.lufs, t.ceiling_db);
             out.before = Some(before);
-            // the limiter took some loudness: made up by iterating gain, limit, measure on the
-            // gain (secant steps, a bounded number of passes), and the closest gain kept
-            if let Some(mut n) = out.normalize.filter(|n| n.limit) {
-                let mut tried: Vec<(f32, f32)> = Vec::new(); // (gain dB, loudness after)
-                let mut best: Option<(f32, f32)> = None; // (error, gain)
-                for _ in 0..12 {
-                    let Some(after) = out.measure(Some(n)).integrated else { break };
-                    let err = t.lufs - after;
-                    if best.is_none_or(|(e, _)| err.abs() < e) {
-                        best = Some((err.abs(), n.gain_db));
-                    }
-                    if err.abs() <= loudness::TOLERANCE_LU * 0.5 {
-                        break;
-                    }
-                    tried.push((n.gain_db, after));
-                    // the limiter takes back part of each dB added: the slope of loudness on gain
-                    // is between 0 and 1, from the last two passes when they say it
-                    let slope = match tried.as_slice() {
-                        [.., (g0, l0), (g1, l1)] if (g1 - g0).abs() > 1e-4 => ((l1 - l0) / (g1 - g0)).clamp(0.05, 1.0),
-                        _ => 1.0,
-                    };
-                    n.gain_db = (n.gain_db + err / slope).clamp(-40.0, 60.0);
-                }
-                if let Some((_, gain)) = best {
-                    n.gain_db = gain;
-                    out.normalize = Some(n);
-                }
+            // the limiter took some loudness: made up (secant steps on the gain, the closest kept)
+            if let Some(n) = out.normalize.filter(|n| n.limit) {
+                out.normalize = Some(n.made_up(t.lufs, |n| out.measure(Some(n)).integrated));
             }
         }
         out.pass = Self::pass(format, out.first);

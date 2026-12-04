@@ -344,8 +344,8 @@ impl Mix {
     /// renders to `target` LUFS (`None`: as mixed), its true peak under `ceiling_db`
     /// ([`crate::loudness::CEILING_DB`], or [`crate::loudness::LOSSY_CEILING_DB`] for sound then
     /// encoded lossily). When the limiter takes loudness away, the result is measured again and
-    /// the gain raised by what it missed, until it lands within
-    /// [`crate::loudness::TOLERANCE_LU`] (at most four times). What it first measured.
+    /// the gain raised by what it missed, by secant steps
+    /// ([`Normalize::made_up`]: at most 12 passes, the closest gain kept). What it first measured.
     pub fn normalize_to(&mut self, target: Option<f32>, range: (u64, u64), ceiling_db: f32) -> Option<Loudness> {
         let Some(target) = target else {
             self.normalize = None;
@@ -353,21 +353,17 @@ impl Mix {
         };
         let l = self.loudness(range);
         self.normalize = l.normalize_under(target, ceiling_db);
-        for _ in 0..4 {
-            let Some(mut n) = self.normalize.filter(|n| n.limit) else { break };
-            let mut meter = Meter::new(self.rate);
-            let mut at = range.0;
-            while at < range.1 {
-                let ms = (range.1 - at).min(1_000);
-                meter.push(&self.normalized(self.frames_of(at), (ms * self.rate as u64 / 1000) as usize, n));
-                at += ms;
-            }
-            let Some(after) = meter.loudness().integrated else { break };
-            if (target - after).abs() <= crate::loudness::TOLERANCE_LU {
-                break;
-            }
-            n.gain_db = (n.gain_db + target - after).clamp(-40.0, 60.0);
-            self.normalize = Some(n);
+        if let Some(n) = self.normalize.filter(|n| n.limit) {
+            self.normalize = Some(n.made_up(target, |n| {
+                let mut meter = Meter::new(self.rate);
+                let mut at = range.0;
+                while at < range.1 {
+                    let ms = (range.1 - at).min(1_000);
+                    meter.push(&self.normalized(self.frames_of(at), (ms * self.rate as u64 / 1000) as usize, n));
+                    at += ms;
+                }
+                meter.loudness().integrated
+            }));
         }
         Some(l)
     }
