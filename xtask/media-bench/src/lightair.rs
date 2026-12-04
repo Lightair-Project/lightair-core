@@ -129,6 +129,8 @@ pub struct Seek {
     pub rgba_ms: f64,
     /// The index of the frame shown, among the frame times given.
     pub index: u64,
+    /// The shown frame's presentation time in ms, in the edited timeline.
+    pub time_ms: f64,
     /// The luma plane of the frame decoded on the CPU, row by row with no padding (16-bit\n    /// little-endian samples, 10 bits in the low bits, when `luma_wide`).
     pub luma: Vec<u8>,
     pub luma_wide: bool,
@@ -189,6 +191,9 @@ mod unlinked {
     }
     pub fn decode_hash_soft(_: &Path) -> Option<String> {
         None
+    }
+    pub fn decode_raw(_: &Path, _: bool, _: usize) -> Res<Vec<u8>> {
+        Err(NO.into())
     }
 }
 #[cfg(not(feature = "lightair"))]

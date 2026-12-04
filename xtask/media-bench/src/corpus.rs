@@ -75,16 +75,28 @@ fn simple(
 const BAR_RGB: [[u8; 3]; 8] =
     [[191, 191, 191], [191, 191, 0], [0, 191, 191], [0, 191, 0], [191, 0, 191], [191, 0, 0], [0, 0, 191], [16, 16, 16]];
 
-/// The bars' RGB values and the picture's size (bars are 80 px wide).
-pub fn bars() -> ([[u8; 3]; 8], (u32, u32)) {
-    (BAR_RGB, (640, 360))
-}
+/// The HDR bars' signal values: BT.2020 primaries and secondaries at 148 (PQ 0.58, 203 nits,
+/// BT.2408's reference white), a mid grey and a 180 grey that the tone mapping has to roll off.
+const BAR_HDR: [[u8; 3]; 8] = [
+    [148, 148, 148],
+    [148, 148, 0],
+    [0, 148, 148],
+    [0, 148, 0],
+    [148, 0, 148],
+    [148, 0, 0],
+    [0, 0, 148],
+    [180, 180, 180],
+];
 
 fn write_bars_ppm(path: &Path, w: usize, h: usize) -> Result<()> {
+    write_bars(path, w, h, &BAR_RGB)
+}
+
+fn write_bars(path: &Path, w: usize, h: usize, bars: &[[u8; 3]; 8]) -> Result<()> {
     let mut data = format!("P6\n{w} {h}\n255\n").into_bytes();
     for _ in 0..h {
         for x in 0..w {
-            data.extend_from_slice(&BAR_RGB[x * 8 / w]);
+            data.extend_from_slice(&bars[x * 8 / w]);
         }
     }
     std::fs::write(path, data)?;
@@ -511,6 +523,33 @@ fn items() -> Vec<Item> {
                 s(&["-color_primaries", prim, "-color_trc", trc, "-colorspace", "bt2020nc", "-color_range", "tv", "-an", "-movflags", "+faststart"]),
             ])
         }));
+    }
+    // HDR colour bars from known signal values: the 8-bit bars read as PQ or HLG signal, BT.2020
+    // narrow range, 10-bit 4:2:0 (what `colour_ref` computes the display colours of)
+    for (name, trc) in [("bars_pq_hevc10.mp4", "smpte2084"), ("bars_hlg_hevc10.mp4", "arib-std-b67")] {
+        v.push(item(
+            name,
+            "HDR colour bars from known signal values (PQ or HLG, BT.2020 narrow range, HEVC Main 10): tone mapping and gamut (dE2000)",
+            &["colour", "hdr", "decode"],
+            false,
+            move |dir, out| {
+                let ppm = dir.join(".bars_hdr.ppm");
+                write_bars(&ppm, 640, 360, &BAR_HDR)?;
+                let params = format!("colorprim=bt2020:transfer={trc}:colormatrix=bt2020nc:range=limited:log-level=error");
+                let r = ff(
+                    s(&[
+                        "-loop", "1", "-framerate", "30", "-i", &ppm.to_string_lossy(), "-t", "2",
+                        "-vf", &format!("scale=out_color_matrix=bt2020:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc={trc}:colorspace=bt2020nc"),
+                        "-c:v", "libx265", "-preset", "veryfast", "-crf", "6", "-pix_fmt", "yuv420p10le", "-profile:v", "main10",
+                        "-tag:v", "hvc1", "-x265-params", &params,
+                        "-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc", "-color_range", "tv", "-an", "-movflags", "+faststart",
+                    ]),
+                    out,
+                );
+                let _ = std::fs::remove_file(&ppm);
+                r
+            },
+        ));
     }
     for (m, tag_cs, tag_trc, tag_prim) in [
         ("bt601", "smpte170m", "smpte170m", "smpte170m"),

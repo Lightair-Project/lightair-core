@@ -7,6 +7,8 @@
 //!
 //! A bench tool: it runs FFmpeg as a program and is never shipped.
 
+mod avf;
+mod colour_ref;
 mod corpus;
 mod lightair;
 #[cfg(feature = "lightair")]

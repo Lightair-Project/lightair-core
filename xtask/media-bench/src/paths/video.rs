@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::*;
+use crate::colour_ref::{self, Signal, Spec};
 use crate::lightair;
 use crate::metrics;
 use crate::table::Verdict;
@@ -143,6 +144,10 @@ impl Lcg {
 
 const SCRUB: (u32, u32) = (480, 270);
 
+/// Two frames are the same when their times agree to this (the first frame of an edit that
+/// starts inside a frame is shown from time 0 though it began a little earlier).
+const AVF_TOLERANCE_MS: f64 = 2.0;
+
 pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
     for name in [
         "h264_1080p30_bf.mp4",
@@ -274,25 +279,62 @@ pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
                         ]);
                         let (_, rf) = run_ff(reference, Options { keep_stdout: true, feed: None })?;
                         let y = &rf.stdout[..s.luma.len().min(rf.stdout.len())];
-                        worst = worst.min(if y.len() == s.luma.len() { metrics::psnr(&s.luma, y) } else { 0.0 });
+                        worst = worst.min(if y.len() != s.luma.len() {
+                            0.0
+                        } else if s.luma_wide {
+                            metrics::psnr16(&s.luma, y, 1023.0).0.min(99.0)
+                        } else {
+                            metrics::psnr(&s.luma, y)
+                        });
                     }
                     Ok(worst)
                 };
-                // the decoders are bit-exact (99 dB); ProRes through VideoToolbox is not
-                // identical to FFmpeg's software decode (about 45 dB), a wrong frame is under 30
+                // the decoders are bit-exact (99 dB); ProRes is not identical to FFmpeg's software
+                // decode (it is not bit-exact by its specification: about 74 dB), a wrong frame is under 30
                 let worst_y = luma_vs(0)?;
                 let mut off_by = String::new();
                 if worst_y < 40.0 && luma_vs(-1)? >= 40.0 {
                     off_by = "; every frame is the one FFmpeg numbers one earlier: this file's edit list starts inside a frame, which Lightair shows from the start of the edit and FFmpeg skips".into();
                 }
-                let exact = if worst_y >= 40.0 { by_index } else { 0 };
+                // the second oracle: the frame the operating system shows at each time
+                let avf = crate::avf::frame_times_ms(&p, &at_ms);
+                let avf_note;
+                let mut matches_os = None;
+                match &avf {
+                    Some(t) => {
+                        let ok = res
+                            .iter()
+                            .zip(t)
+                            .filter(|(s, a)| a.is_some_and(|a| (s.time_ms - a).abs() <= AVF_TOLERANCE_MS))
+                            .count();
+                        let worst_dt = res
+                            .iter()
+                            .zip(t)
+                            .filter_map(|(s, a)| a.map(|a| (s.time_ms - a).abs()))
+                            .fold(0.0f64, f64::max);
+                        matches_os = Some(ok);
+                        avf_note = format!(
+                            "; AVFoundation shows the same frame at {ok}/{} times (worst time difference {worst_dt:.2} ms)",
+                            picks.len()
+                        );
+                    }
+                    None => avf_note = "; AVFoundation oracle not available".to_string(),
+                }
+                if worst_y < 40.0 && matches_os == Some(picks.len()) {
+                    off_by.push_str("; matches the OS (AVFoundation); FFmpeg differs by its edit-list handling");
+                }
+                let exact = match matches_os {
+                    Some(n) => n,
+                    None if worst_y >= 40.0 => by_index,
+                    None => 0,
+                };
                 let (med_cached, med_rgba) =
                     (proc::percentile(&mut cached.clone(), 0.5), proc::percentile(&mut rgba.clone(), 0.5));
                 let frame_ms = (times[times.len() - 1] - times[0]) * 1000.0 / (times.len() - 1) as f64;
                 r.lightair = Cell::Meas(summarise(
                     &cold,
                     format!(
-                        "; picture ready (a GPU picture counts), cold; exact frame {exact}/{} (frame number {by_index}/{}, luma plane against FFmpeg's frame worst {worst_y:.0} dB{off_by}); the same seek again {med_cached:.3} ms (a frame is {frame_ms:.1} ms); as RGBA at {}x{} through the Editor's frame_at: median {med_rgba:.0} ms",
+                        "; picture ready (a GPU picture counts), cold; exact frame {exact}/{} (against AVFoundation, the OS; FFmpeg's frame number {by_index}/{}, luma plane against FFmpeg's frame worst {worst_y:.0} dB{off_by}{avf_note}); the same seek again {med_cached:.3} ms (a frame is {frame_ms:.1} ms); as RGBA at {}x{} through the Editor's frame_at: median {med_rgba:.0} ms",
                         picks.len(),
                         picks.len(),
                         SCRUB.0,
@@ -604,21 +646,50 @@ pub fn export(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
     Ok(())
 }
 
-const BARS: &[(&str, &str)] = &[
-    ("bars_bt601_limited.mp4", "BT.601 limited"),
-    ("bars_bt601_full.mp4", "BT.601 full"),
-    ("bars_bt709_limited.mp4", "BT.709 limited"),
-    ("bars_bt709_full.mp4", "BT.709 full"),
-    ("bars_bt2020_limited.mp4", "BT.2020 limited"),
-    ("bars_bt2020_full.mp4", "BT.2020 full"),
-    ("bars_bt709_limited_untagged_720p.mp4", "BT.709 limited, no tags (720p)"),
-];
+/// The colour rows: file, label, how the file's values reach an sRGB display (`colour_ref`).
+fn bars_files() -> Vec<(&'static str, &'static str, Spec)> {
+    let sdr = |kr_kb, full_range, bt2020| Spec { kr_kb, full_range, depth: 8, signal: Signal::Sdr, bt2020 };
+    let (k601, k709, k2020) = ((0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593));
+    let hdr = |signal| Spec { kr_kb: k2020, full_range: false, depth: 10, signal, bt2020: true };
+    vec![
+        ("bars_bt601_limited.mp4", "BT.601 limited", sdr(k601, false, false)),
+        ("bars_bt601_full.mp4", "BT.601 full", sdr(k601, true, false)),
+        ("bars_bt709_limited.mp4", "BT.709 limited", sdr(k709, false, false)),
+        ("bars_bt709_full.mp4", "BT.709 full", sdr(k709, true, false)),
+        ("bars_bt2020_limited.mp4", "BT.2020 limited", sdr(k2020, false, true)),
+        ("bars_bt2020_full.mp4", "BT.2020 full", sdr(k2020, true, true)),
+        ("bars_bt709_limited_untagged_720p.mp4", "BT.709 limited, no tags (720p)", sdr(k709, false, false)),
+        ("bars_pq_hevc10.mp4", "PQ, BT.2020, tone mapped", hdr(Signal::Pq)),
+        ("bars_hlg_hevc10.mp4", "HLG, BT.2020, tone mapped", hdr(Signal::Hlg)),
+    ]
+}
 
-/// dE2000 of each bar's centre in an RGBA picture against the bars' RGB values: (mean, max).
-fn bars_de(rgba: &[u8], w: usize, h: usize) -> (f64, f64) {
-    let (bars, _) = corpus::bars();
+/// The Y', Cb, Cr codes at each bar's centre in the file's first frame (FFmpeg's software
+/// decode, 4:2:0, raw), at the file's bit depth.
+fn bar_codes(p: &Path, w: usize, h: usize, depth: u32) -> Result<Vec<[u16; 3]>> {
+    let pix = if depth > 8 { "yuv420p10le" } else { "yuv420p" };
+    let (_, d) = run_ff(
+        av(&["-hwaccel", "none", "-i", &s(p), "-frames:v", "1", "-pix_fmt", pix, "-f", "rawvideo", "-"]),
+        Options { keep_stdout: true, feed: None },
+    )?;
+    let b = if depth > 8 { 2 } else { 1 };
+    let at = |plane_off: usize, stride: usize, x: usize, y: usize| -> u16 {
+        let o = plane_off + (y * stride + x) * b;
+        if b == 2 { u16::from_le_bytes([d.stdout[o], d.stdout[o + 1]]) } else { d.stdout[o] as u16 }
+    };
+    let (cw, ch) = (w / 2, h / 2);
+    Ok((0..8)
+        .map(|i| {
+            let (cx, cy) = ((i * 2 + 1) * w / 16, h / 2);
+            [at(0, w, cx, cy), at(w * h * b, cw, cx / 2, cy / 2), at((w * h + cw * ch) * b, cw, cx / 2, cy / 2)]
+        })
+        .collect())
+}
+
+/// dE2000 of each bar's centre in an RGBA picture against the expected colours: (mean, max).
+fn bars_de(rgba: &[u8], w: usize, h: usize, want: &[[u8; 3]]) -> (f64, f64) {
     let (mut sum, mut max) = (0.0, 0.0f64);
-    for (i, want) in bars.iter().enumerate() {
+    for (i, want) in want.iter().enumerate() {
         let (cx, cy) = ((i * 2 + 1) * w / 16, h / 2);
         let mut acc = [0f64; 3];
         for dy in 0..9 {
@@ -634,19 +705,36 @@ fn bars_de(rgba: &[u8], w: usize, h: usize) -> (f64, f64) {
         sum += de;
         max = max.max(de);
     }
-    (sum / bars.len() as f64, max)
+    (sum / want.len() as f64, max)
 }
 
 pub fn colour(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
-    for (name, label) in BARS.iter().take(ctx.n(BARS.len(), 3)) {
+    let files = bars_files();
+    for (name, label, spec) in files.iter().take(ctx.n(files.len(), 3)) {
         let Some(p) = file(name) else { continue };
         let v = vinfo(&p)?;
         let (w, h) = (v.w as usize, v.h as usize);
+        let hdr = !matches!(spec.signal, Signal::Sdr);
+        // pass below this: 1 for SDR; HDR's 10-bit steep curves get a little more
+        let limit = if hdr { 2.0 } else { 1.0 };
+        // the coded samples at each bar's centre, from a bit-exact decode of the file itself
+        let codes = bar_codes(&p, w, h, spec.depth)?;
+        let want: Vec<[u8; 3]> = codes.iter().map(|c| colour_ref::display(spec, *c, false)).collect();
+        let want_g24: Vec<[u8; 3]> = codes.iter().map(|c| colour_ref::display(spec, *c, true)).collect();
         let mut r = Row::new(
             "colour",
             &format!("Colour: bars through the decode path ({label})"),
             name,
-            "dE2000 < 1 against the source colours",
+            &format!(
+                "dE2000 < {limit} against the display colours worked out from {}",
+                if hdr {
+                    "BT.2100, BT.2408 and BT.2087"
+                } else if spec.bt2020 {
+                    "BT.2020 and BT.2087"
+                } else {
+                    "the source colours"
+                }
+            ),
         );
         let today = av(&[
             "-i",
@@ -676,16 +764,23 @@ pub fn colour(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
         ]);
         let text = |args: Vec<String>| -> Result<Cell> {
             let (_, d) = run_ff(args, Options { keep_stdout: true, feed: None })?;
-            let (mean, max) = bars_de(&d.stdout, w, h);
+            let (mean, max) = bars_de(&d.stdout, w, h, &want);
             Ok(Cell::Text(format!("dE2000 mean {mean:.2}, max {max:.2}")))
         };
         r.today = text(today)?;
         r.best = text(best)?;
         match lightair::first_frame_rgba(&p) {
             Ok((fw, fh, px)) => {
-                let (mean, max) = bars_de(&px, fw as usize, fh as usize);
-                r.lightair = Cell::Text(format!("dE2000 mean {mean:.2}, max {max:.2}"));
-                r.verdict = if max < 1.0 { Verdict::Pass } else { Verdict::Fail };
+                let (mean, max) = bars_de(&px, fw as usize, fh as usize, &want);
+                let mut t = format!("dE2000 mean {mean:.2}, max {max:.2}");
+                if spec.bt2020 && !hdr {
+                    let (m2, x2) = bars_de(&px, fw as usize, fh as usize, &want_g24);
+                    t.push_str(&format!(
+                        " (against a pure 2.4 power decoding, BT.1886's display: mean {m2:.2}, max {x2:.2})"
+                    ));
+                }
+                r.lightair = Cell::Text(t);
+                r.verdict = if max < limit { Verdict::Pass } else { Verdict::Fail };
             }
             Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
         }
@@ -694,15 +789,57 @@ pub fn colour(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
     Ok(())
 }
 
+/// ProRes is not bit-exact by its specification (the inverse transform has a tolerance), so its
+/// decoders are compared by PSNR per plane, over this many frames; it passes at or above this.
+const PRORES_FRAMES: usize = 30;
+const PRORES_MIN_DB: f64 = 70.0;
+
+/// "Y 74.2 dB (max 1), Cb ..." for 10-bit 4:2:2 planar bytes against a reference, and whether
+/// every plane reaches `PRORES_MIN_DB`.
+fn plane_psnr_text(got: &[u8], reference: &[u8], w: usize, h: usize) -> (String, bool) {
+    let frame = w * h * 2 * 2;
+    let n = (got.len().min(reference.len())) / frame;
+    if n == 0 {
+        return ("no whole frame to compare".into(), false);
+    }
+    let (ys, cs) = (w * h * 2, (w / 2) * h * 2);
+    let mut text = Vec::new();
+    let mut ok = got.len() == reference.len();
+    for (i, name) in ["Y", "Cb", "Cr"].into_iter().enumerate() {
+        // the plane over every frame, pooled
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for f in 0..n {
+            let (off, len) = match i {
+                0 => (0, ys),
+                1 => (ys, cs),
+                _ => (ys + cs, cs),
+            };
+            let o = f * frame + off;
+            a.extend_from_slice(&got[o..o + len]);
+            b.extend_from_slice(&reference[o..o + len]);
+        }
+        let (db, max) = metrics::psnr16(&a, &b, 1023.0);
+        ok &= db >= PRORES_MIN_DB;
+        text.push(if db.is_infinite() {
+            format!("{name} identical")
+        } else {
+            format!("{name} {db:.1} dB (max diff {max})")
+        });
+    }
+    (format!("{} over {n} frames", text.join(", ")), ok)
+}
+
 pub fn correctness(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
+    // bit-exact decoders: the planes' hash is FFmpeg's software decode's
     for (name, pix) in [
         ("h264_1080p30_bf.mp4", "yuv420p"),
         ("hevc_4k60_8bit.mp4", "yuv420p"),
         ("hevc_4k60_10bit.mp4", "yuv420p10le"),
-        ("prores_422hq_1080p30.mov", "yuv422p10le"),
+        ("av1_1080p30.mp4", "yuv420p"),
+        ("vp9_720p25.webm", "yuv420p"),
     ]
     .into_iter()
-    .take(ctx.n(4, 1))
+    .take(ctx.n(5, 1))
     {
         let Some(p) = file(name) else { continue };
         let hash = |hw: &str| -> Result<String> {
@@ -726,16 +863,27 @@ pub fn correctness(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             )?;
             Ok(String::from_utf8_lossy(&d.stdout).trim().trim_start_matches("SHA256=").chars().take(12).collect())
         };
-        let (vt, sw) = (hash("videotoolbox")?, hash("none")?);
+        let sw = hash("none")?;
+        // a hardware decode FFmpeg can't do for this codec is just left out
+        let vt = hash("videotoolbox").ok();
         let mut r = Row::new("correct", "Decode correctness (YUV hash)", name, "identical to FFmpeg's software decode");
-        r.best = Cell::Text(format!("VideoToolbox {vt}"));
-        r.today =
-            Cell::Text(format!("software {sw}{}", if vt == sw { " (identical)" } else { " (VideoToolbox DIFFERS)" }));
+        r.best = Cell::Text(match &vt {
+            Some(v) => format!("VideoToolbox {v}"),
+            None => "no VideoToolbox decode for this file".into(),
+        });
+        r.today = Cell::Text(format!(
+            "software {sw}{}",
+            match &vt {
+                Some(v) if *v == sw => " (VideoToolbox identical)",
+                Some(_) => " (VideoToolbox DIFFERS)",
+                None => "",
+            }
+        ));
         let soft = lightair::decode_hash_soft(&p);
         match lightair::decode_hash(&p) {
             Ok(h) => {
                 let same = |a: &str, b: &str| a.starts_with(b) || b.starts_with(a);
-                let ok = same(&sw, &h);
+                let ok = same(&sw, &h) && soft.as_deref().is_none_or(|sh| same(&sw, sh));
                 r.lightair = Cell::Text(match &soft {
                     Some(sh) => format!(
                         "{h} (the reader's decoder); Lightair's software decoder {sh} ({})",
@@ -747,6 +895,68 @@ pub fn correctness(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             }
             Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
         }
+        rows.push(r);
+    }
+    // ProRes: by PSNR per plane against FFmpeg's software decode
+    if ctx.n(1, 0) > 0
+        && let Some(p) = file("prores_422hq_1080p30.mov")
+    {
+        let v = vinfo(&p)?;
+        let (w, h) = (v.w as usize, v.h as usize);
+        let n = PRORES_FRAMES.to_string();
+        let raw = |hw: &str| -> Result<Vec<u8>> {
+            let (_, d) = run_ff(
+                av(&[
+                    "-hwaccel",
+                    hw,
+                    "-i",
+                    &s(&p),
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    &n,
+                    "-pix_fmt",
+                    "yuv422p10le",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ]),
+                Options { keep_stdout: true, feed: None },
+            )?;
+            Ok(d.stdout)
+        };
+        let reference = raw("none")?;
+        let mut r = Row::new(
+            "correct",
+            "Decode correctness (ProRes: PSNR per plane against FFmpeg's software decode)",
+            "prores_422hq_1080p30.mov",
+            &format!("every plane >= {PRORES_MIN_DB:.0} dB (ProRes is not bit-exact by its specification)"),
+        );
+        let (vt_text, _) = plane_psnr_text(&raw("videotoolbox")?, &reference, w, h);
+        r.best = Cell::Text(format!("FFmpeg's VideoToolbox: {vt_text}"));
+        r.today = Cell::Text(format!("software decode is the reference ({PRORES_FRAMES} frames)"));
+        let mut parts = Vec::new();
+        let mut all = true;
+        let mut any = false;
+        for (label, soft) in [("the reader's decoder (VideoToolbox)", false), ("Lightair's software decoder", true)] {
+            match lightair::decode_raw(&p, soft, PRORES_FRAMES) {
+                Ok(got) => {
+                    let (t, ok) = plane_psnr_text(&got, &reference, w, h);
+                    parts.push(format!("{label}: {t}{}", if ok { "" } else { " BELOW THE THRESHOLD" }));
+                    all &= ok;
+                    any = true;
+                }
+                Err(e) => parts.push(format!("{label}: pending ({e})")),
+            }
+        }
+        r.lightair = Cell::Text(parts.join("; "));
+        r.verdict = if !any {
+            Verdict::Pending
+        } else if all {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        };
         rows.push(r);
     }
     Ok(())

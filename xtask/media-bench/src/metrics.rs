@@ -294,3 +294,16 @@ pub fn click_onsets(x: &[f32], rate: u32) -> Vec<f64> {
     }
     out
 }
+
+/// PSNR and the largest absolute difference between two planes of 16-bit little-endian samples
+/// (`peak` the full-scale value, 1023 for 10 bits); infinite PSNR when identical.
+pub fn psnr16(a: &[u8], b: &[u8], peak: f64) -> (f64, u32) {
+    let (mut sum, mut max, mut n) = (0f64, 0u32, 0u64);
+    for (x, y) in a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0) {
+        let d = (u16::from_le_bytes(*x) as i32 - u16::from_le_bytes(*y) as i32).unsigned_abs();
+        sum += (d as f64) * (d as f64);
+        max = max.max(d);
+        n += 1;
+    }
+    if n == 0 || sum == 0.0 { (f64::INFINITY, max) } else { (10.0 * (peak * peak / (sum / n as f64)).log10(), max) }
+}

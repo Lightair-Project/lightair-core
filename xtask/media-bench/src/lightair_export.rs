@@ -68,7 +68,14 @@ fn frames() -> Res<(Arc<Vec<u8>>, Vec<wgpu::Texture>)> {
 }
 
 /// Encodes `textures` (cycled to `total`) as `settings` say into `out`.
-fn encode(settings: &ExportSettings, size: (u32, u32), fps: u32, textures: &[wgpu::Texture], total: u64, out: &Path) -> Res<Meas> {
+fn encode(
+    settings: &ExportSettings,
+    size: (u32, u32),
+    fps: u32,
+    textures: &[wgpu::Texture],
+    total: u64,
+    out: &Path,
+) -> Res<Meas> {
     let _ = std::fs::remove_file(out);
     let (cpu0, t0) = (self_cpu_ms(), Instant::now());
     let mut w = Writer::open(settings, size, (fps, 1), out, 2.0, None, Vec::new())?;
@@ -111,11 +118,26 @@ fn reference_yuv(rgba: &Arc<Vec<u8>>, matrix: &str, out: &Path) -> Res<()> {
     let frames = rgba.clone();
     let (_, d) = run_ff(
         av(&[
-            "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{W}x{H}"), "-i", "-", "-vf",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{W}x{H}"),
+            "-i",
+            "-",
+            "-vf",
             &format!("scale=out_color_matrix={matrix}:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"),
-            "-f", "rawvideo", "-",
+            "-f",
+            "rawvideo",
+            "-",
         ]),
-        proc::Options { keep_stdout: true, feed: Some(Box::new(move |w: &mut dyn Write| { let _ = w.write_all(&frames); })) },
+        proc::Options {
+            keep_stdout: true,
+            feed: Some(Box::new(move |w: &mut dyn Write| {
+                let _ = w.write_all(&frames);
+            })),
+        },
     )
     .map_err(e)?;
     std::fs::write(out, d.stdout).map_err(e)
@@ -169,8 +191,7 @@ fn probe_note(path: &Path) -> String {
         .args(["-of", "default=nw=1:nk=1"])
         .arg(path)
         .output();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default()
+    out.map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
 
 /// Lightair's export of the generated frames with the preset FFmpeg's row uses.
@@ -200,15 +221,18 @@ pub fn export_meas(preset: &str, out: &Path) -> Res<Meas> {
     let reference = work_dir().join("export_lightair_ref.yuv");
     reference_yuv(&rgba, "bt709", &reference)?;
     let reference601 = work_dir().join("export_ffmpeg_ref.yuv");
-    std::fs::write(&reference601, crate::paths::gen_frames("yuv420p", &format!("{W}x{H}"), 30).map_err(e)?).map_err(e)?;
+    std::fs::write(&reference601, crate::paths::gen_frames("yuv420p", &format!("{W}x{H}"), 30).map_err(e)?)
+        .map_err(e)?;
     let mb = size_mb(out);
     let kbps = (mb * 8000.0 / (TOTAL as f64 / 30.0)).round() as u32;
     let ours = vmaf_of(out, &reference);
     let matched = if preset.starts_with("ProRes") {
         None
     } else {
-        let ff = work_dir().join(format!("export_ffmpeg_matched.{}", if preset.starts_with("ProRes") { "mov" } else { "mp4" }));
-        let r = ffmpeg_at(rgba, &today, kbps, &ff).ok().map(|fm| (size_mb(&ff), vmaf_of(&ff, &reference601), fm.wall_ms));
+        let ff = work_dir()
+            .join(format!("export_ffmpeg_matched.{}", if preset.starts_with("ProRes") { "mov" } else { "mp4" }));
+        let r =
+            ffmpeg_at(rgba, &today, kbps, &ff).ok().map(|fm| (size_mb(&ff), vmaf_of(&ff, &reference601), fm.wall_ms));
         let _ = std::fs::remove_file(&ff);
         r
     };
@@ -261,17 +285,49 @@ pub fn gif_meas(out: &Path) -> Res<Meas> {
     let mut m = encode(&settings, size, 15, &half, (TOTAL / 3 / 2).max(1), out)?;
     // the first frame against the source frame scaled the same way
     let (_, gif0) = run_ff(
-        av(&["-i", &s(out), "-frames:v", "1", "-vf", &format!("scale={}:{}", size.0, size.1), "-f", "rawvideo", "-pix_fmt", "rgba", "-"]),
+        av(&[
+            "-i",
+            &s(out),
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={}:{}", size.0, size.1),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ]),
         proc::Options { keep_stdout: true, feed: None },
     )
     .map_err(e)?;
     let first = Arc::new(rgba[..(W * H * 4) as usize].to_vec());
     let (_, src0) = run_ff(
         av(&[
-            "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{W}x{H}"), "-i", "-", "-frames:v", "1", "-vf",
-            &format!("scale={}:{}:flags=lanczos", size.0, size.1), "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{W}x{H}"),
+            "-i",
+            "-",
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={}:{}:flags=lanczos", size.0, size.1),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
         ]),
-        proc::Options { keep_stdout: true, feed: Some(Box::new(move |w: &mut dyn Write| { let _ = w.write_all(&first); })) },
+        proc::Options {
+            keep_stdout: true,
+            feed: Some(Box::new(move |w: &mut dyn Write| {
+                let _ = w.write_all(&first);
+            })),
+        },
     )
     .map_err(e)?;
     m.note = format!(

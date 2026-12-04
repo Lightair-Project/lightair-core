@@ -200,6 +200,7 @@ pub fn scrub(path: &Path, times_ms: &[u64], frame_times: &[f64], size: (u32, u32
             cached_ms,
             rgba_ms,
             index,
+            time_ms: tb.to_ns(f.pts) as f64 / 1e6,
             luma: Vec::new(),
             luma_wide: false,
         });
@@ -475,25 +476,25 @@ pub fn first_frame_rgba(path: &Path) -> Res<(u32, u32, Vec<u8>)> {
     Ok((p.width, p.height, px))
 }
 
-/// Feeds a CPU picture's planes to `h` as planar rows at the sizes FFmpeg's `yuv420p`,
+/// Gives `out` a CPU picture's planes as planar rows at the sizes FFmpeg's `yuv420p`,
 /// `yuv420p10le` and `yuv422p10le` have (the biplanar formats' chroma split, their 10 bits
-/// brought down from the high end of 16).
-fn hash_frame(h: &mut Sha256, f: &VideoFrame) -> Res<()> {
+/// brought down from the high end of 16): the bytes of FFmpeg's raw output for that format.
+fn emit_frame(f: &VideoFrame, out: &mut dyn FnMut(&[u8])) -> Res<()> {
     let Pixels::Cpu(img) = &f.image.pixels else { return Err("not a CPU picture".into()) };
     let (w, hh) = (img.width as usize, img.height as usize);
-    let rows = |h: &mut Sha256, plane: usize, width: usize, height: usize, bytes: usize| {
+    let mut rows = |plane: usize, width: usize, height: usize, bytes: usize| {
         let p = &img.planes[plane];
         for y in 0..height {
-            h.update(&p.data[y * p.stride..y * p.stride + width * bytes]);
+            out(&p.data[y * p.stride..y * p.stride + width * bytes]);
         }
     };
     match img.format {
         PixelFormat::Yuv { depth, chroma_shift: (sx, sy) } => {
             let b = if depth > 8 { 2 } else { 1 };
             let (cw, ch) = (w.div_ceil(1 << sx), hh.div_ceil(1 << sy));
-            rows(h, 0, w, hh, b);
-            rows(h, 1, cw, ch, b);
-            rows(h, 2, cw, ch, b);
+            rows(0, w, hh, b);
+            rows(1, cw, ch, b);
+            rows(2, cw, ch, b);
         }
         PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::P210 => {
             let wide = img.format != PixelFormat::Nv12;
@@ -507,20 +508,27 @@ fn hash_frame(h: &mut Sha256, f: &VideoFrame) -> Res<()> {
                     p.data[y * p.stride + x] as u16
                 }
             };
-            let put = |h: &mut Sha256, v: u16| {
-                if wide { h.update(v.to_le_bytes()) } else { h.update([v as u8]) }
-            };
             let (yp, cp) = (&img.planes[0], &img.planes[1]);
-            for y in 0..hh {
-                for x in 0..w {
-                    put(h, sample(yp, x, y));
+            // one row at a time
+            let mut line: Vec<u8> = Vec::with_capacity(w * 2);
+            let mut put_row = |out: &mut dyn FnMut(&[u8]), n: usize, get: &dyn Fn(usize) -> u16| {
+                line.clear();
+                for x in 0..n {
+                    let v = get(x);
+                    if wide {
+                        line.extend_from_slice(&v.to_le_bytes());
+                    } else {
+                        line.push(v as u8);
+                    }
                 }
+                out(&line);
+            };
+            for y in 0..hh {
+                put_row(out, w, &|x| sample(yp, x, y));
             }
             for c in 0..2 {
                 for y in 0..ch {
-                    for x in 0..cw {
-                        put(h, sample(cp, x * 2 + c, y));
-                    }
+                    put_row(out, cw, &|x| sample(cp, x * 2 + c, y));
                 }
             }
         }
@@ -533,50 +541,71 @@ fn hash_text(h: Sha256) -> String {
     h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The decoded picture planes of the first video track, every frame in order, as SHA-256 of
-/// what FFmpeg's `-f hash` would hash (its planar pixel format); the first 12 hex digits. The
-/// decoder is the one the reader picks on this computer (VideoToolbox, rav1d, libvpx...).
-pub fn decode_hash(path: &Path) -> Res<String> {
+/// Every frame (at most `max`) of the first video track in order through `sink`, as
+/// [`emit_frame`] lays them out. `soft`: Lightair's own software decoder (what a computer with
+/// no platform decoder runs), else the decoder the reader picks on this computer
+/// (VideoToolbox, rav1d, libvpx...). Returns the number of frames.
+fn decode_frames(path: &Path, soft: bool, max: usize, sink: &mut dyn FnMut(&[u8])) -> Res<usize> {
     setup();
-    let m = reader::open(path).map_err(e)?;
-    let mut v = m.video(cpu_options()).map_err(e)?;
-    let mut h = Sha256::new();
     let mut n = 0;
-    while let Some(f) = v.next_frame().map_err(e)? {
-        hash_frame(&mut h, &f)?;
-        n += 1;
-    }
-    if n == 0 {
-        return Err("no frames".into());
-    }
-    Ok(hash_text(h))
-}
-
-/// As [`decode_hash`] through Lightair's software decoder (what a computer with no platform
-/// decoder runs), `None` when there is none for the codec.
-pub fn decode_hash_soft(path: &Path) -> Option<String> {
-    let info = lightair_media::probe(path).ok()?;
-    let track = info.tracks.iter().find(|t| t.kind == TrackKind::Video)?.clone();
-    let mut dec = lightair_media::decode::soft::video_decoder(&track, cpu_options()).ok()?;
-    let mut demux = lightair_media::demux::open(path).ok()?;
-    demux.select(&[track.index]);
-    let mut h = Sha256::new();
-    let mut n = 0;
-    let mut drain = |dec: &mut Box<dyn lightair_media::decode::VideoDecoder>, h: &mut Sha256| -> Option<()> {
-        while let Some(f) = dec.receive().ok()? {
-            hash_frame(h, &f).ok()?;
+    if !soft {
+        let m = reader::open(path).map_err(e)?;
+        let mut v = m.video(cpu_options()).map_err(e)?;
+        while n < max {
+            let Some(f) = v.next_frame().map_err(e)? else { break };
+            emit_frame(&f, sink)?;
             n += 1;
         }
-        Some(())
+        return if n == 0 { Err("no frames".into()) } else { Ok(n) };
+    }
+    let info = lightair_media::probe(path).map_err(e)?;
+    let track = info.tracks.iter().find(|t| t.kind == TrackKind::Video).ok_or("no video track")?.clone();
+    let mut dec = lightair_media::decode::soft::video_decoder(&track, cpu_options()).map_err(e)?;
+    let mut demux = lightair_media::demux::open(path).map_err(e)?;
+    demux.select(&[track.index]);
+    let mut drain = |dec: &mut Box<dyn lightair_media::decode::VideoDecoder>, n: &mut usize| -> Res<()> {
+        while *n < max {
+            let Some(f) = dec.receive().map_err(e)? else { break };
+            emit_frame(&f, sink)?;
+            *n += 1;
+        }
+        Ok(())
     };
-    while let Some(p) = demux.read().ok()? {
+    while n < max {
+        let Some(p) = demux.read().map_err(e)? else { break };
         if p.track != track.index {
             continue;
         }
-        dec.send(&p).ok()?;
-        drain(&mut dec, &mut h)?;
+        dec.send(&p).map_err(e)?;
+        drain(&mut dec, &mut n)?;
     }
-    dec.flush().ok()?;
-    drain(&mut dec, &mut h)?;
-    (n > 0).then(|| hash_text(h))
+    if n < max {
+        dec.flush().map_err(e)?;
+        drain(&mut dec, &mut n)?;
+    }
+    if n == 0 { Err("no frames".into()) } else { Ok(n) }
+}
+
+/// The decoded picture planes of the first video track, every frame in order, as SHA-256 of
+/// what FFmpeg's `-f hash` would hash (its planar pixel format); the first 12 hex digits.
+pub fn decode_hash(path: &Path) -> Res<String> {
+    let mut h = Sha256::new();
+    decode_frames(path, false, usize::MAX, &mut |b| h.update(b))?;
+    Ok(hash_text(h))
+}
+
+/// As [`decode_hash`] through Lightair's software decoder, `None` when there is none for the
+/// codec.
+pub fn decode_hash_soft(path: &Path) -> Option<String> {
+    let mut h = Sha256::new();
+    decode_frames(path, true, usize::MAX, &mut |b| h.update(b)).ok()?;
+    Some(hash_text(h))
+}
+
+/// The first `frames` frames as FFmpeg's raw planar bytes, by the reader's decoder or by
+/// Lightair's software decoder.
+pub fn decode_raw(path: &Path, soft: bool, frames: usize) -> Res<Vec<u8>> {
+    let mut out = Vec::new();
+    decode_frames(path, soft, frames, &mut |b| out.extend_from_slice(b))?;
+    Ok(out)
 }
