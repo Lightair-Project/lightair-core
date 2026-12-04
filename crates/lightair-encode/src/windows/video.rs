@@ -1,6 +1,9 @@
-//! H.264 and HEVC through the GPU's Media Foundation encoder: NVIDIA's (NVENC), AMD's (VCN /
-//! AMF) and Intel's (Quick Sync) drivers each install one as an asynchronous hardware transform,
-//! so one code path drives all three.
+//! The GPU's hardware video encoder, fed the compositor's Direct3D 11 textures: the GPU
+//! maker's own interface first (NVENC, AMF or oneVPL, in `sdk`: H.264, HEVC and AV1 with full
+//! control of the encoder), else H.264 and HEVC through the maker's Media Foundation encoder
+//! (NVIDIA's, AMD's and Intel's drivers each install one as an asynchronous hardware
+//! transform, so one code path drives all three). [`set_encoder_api`](super::set_encoder_api)
+//! chooses Media Foundation alone.
 //!
 //! The encoder owns a small pool of Direct3D 11 textures, shared with the compositor through NT
 //! handles, and a shared fence. The compositor takes a free slot ([`VideoEncoder::acquire`]),
@@ -59,6 +62,8 @@ use windows::core::{GUID, HRESULT, Interface};
 use super::blit::Blit;
 use super::d3d::{self, Converter, Fence, Pool};
 use super::mf::{self, EncoderInfo, Runtime, Vendor, pack, platform, set_bool, set_u32};
+use super::sdk::{self, Outlet, Session};
+use super::tuning::{self, Backend, EncoderApi};
 use crate::Error;
 use crate::encoder::{
     EncodedVideo, Hardware, InputFormat, VideoEncode, VideoOutput, VideoSettings, VideoSink, frame_ns, keyframe_frames,
@@ -107,13 +112,15 @@ pub struct InputSlot {
     pub handle: u64,
 }
 
-/// The hardware encoders this machine has for `codec`, best first.
+/// The hardware encoders this machine has for `codec`, best first: the GPU maker's own
+/// interface's (unless Media Foundation alone is chosen), then Media Foundation's.
 pub fn hardware_encoders(codec: VideoCodec) -> Result<Vec<EncoderInfo>, Error> {
     let _runtime = Runtime::start()?;
-    let Some(subtype) = subtype(codec) else {
-        return Ok(Vec::new());
-    };
-    Ok(find(subtype)?.into_iter().map(|(_, info)| info).collect())
+    let mut out = if sdk::encoder_api() == EncoderApi::VendorSdk { sdk::vendor_encoders(codec) } else { Vec::new() };
+    if let Some(subtype) = subtype(codec) {
+        out.extend(find(subtype)?.into_iter().map(|(_, info)| info));
+    }
+    Ok(out)
 }
 
 fn subtype(codec: VideoCodec) -> Option<GUID> {
@@ -186,6 +193,14 @@ struct Mft {
     rate_control: RateControl,
 }
 
+/// What encodes: a GPU maker's own interface or a Media Foundation transform.
+enum Engine {
+    /// Media Foundation's transform and its event thread.
+    Mf { pipeline: Arc<Pipeline>, thread: Option<JoinHandle<()>> },
+    /// NVENC, AMF or oneVPL, with its own thread.
+    Sdk(Session),
+}
+
 /// One running transform and its event thread; a reopen makes a new one.
 struct Pipeline {
     mft: Mft,
@@ -242,8 +257,7 @@ const REORDER_SLOTS: u32 = 4;
 
 pub struct VideoEncoder {
     shared: Arc<Shared>,
-    pipeline: Arc<Pipeline>,
-    thread: Option<JoinHandle<()>>,
+    engine: Engine,
     device: ID3D11Device,
     manager: IMFDXGIDeviceManager,
     fence: Fence,
@@ -267,11 +281,12 @@ impl VideoEncoder {
 
     /// [`VideoEncoder::new`] with a device, rate control, pool size or maker of choice.
     ///
-    /// There is no software fallback here: with no hardware encoder for the codec this fails
-    /// with [`Error::Unsupported`] (for `Hardware::Prefer` too), and the host uses
-    /// `software::H264Encoder` instead.
+    /// The GPU maker's own interface is tried first (H.264, HEVC, AV1), then its Media
+    /// Foundation encoder (H.264, HEVC). There is no software fallback here: with no hardware
+    /// encoder for the codec this fails with [`Error::Unsupported`] (for `Hardware::Prefer`
+    /// too), and the host uses a software encoder instead.
     pub fn with_options(settings: VideoSettings, options: Options, sink: VideoSink) -> Result<VideoEncoder, Error> {
-        if subtype(settings.codec).is_none() {
+        if subtype(settings.codec).is_none() && !tuning::vendor_sdk_codec(settings.codec) {
             return Err(Error::Unsupported(format!("Windows has no {} encoder", settings.codec.name())));
         }
         if !settings.width.is_multiple_of(2)
@@ -305,11 +320,10 @@ impl VideoEncoder {
             pool,
         });
         let kbps = shared.settings.bitrate_kbps;
-        let (pipeline, thread) = start(&shared, &device, &manager, &options, kbps)?;
+        let engine = start_any(&shared, &device, &manager, &options, kbps)?;
         Ok(VideoEncoder {
             shared,
-            pipeline,
-            thread: Some(thread),
+            engine,
             device,
             manager,
             fence,
@@ -332,12 +346,62 @@ impl VideoEncoder {
 
     /// Which encoder is running (its name and maker).
     pub fn info(&self) -> EncoderInfo {
-        self.pipeline.mft.info.clone()
+        match &self.engine {
+            Engine::Mf { pipeline, .. } => pipeline.mft.info.clone(),
+            Engine::Sdk(session) => session.info(),
+        }
     }
 
-    /// The rate control in use.
+    /// The interface driving the GPU's encoder.
+    pub fn backend(&self) -> Backend {
+        match &self.engine {
+            Engine::Mf { .. } => Backend::MediaFoundation,
+            Engine::Sdk(session) => session.backend(),
+        }
+    }
+
+    /// The rate control in use (constant quality counts as variable).
     pub fn rate_control(&self) -> RateControl {
-        self.pipeline.mft.rate_control
+        match &self.engine {
+            Engine::Mf { pipeline, .. } => pipeline.mft.rate_control,
+            Engine::Sdk(session) => session.rate_control(),
+        }
+    }
+
+    /// The Media Foundation transform, when that's what runs.
+    fn pipeline(&self) -> Option<&Arc<Pipeline>> {
+        match &self.engine {
+            Engine::Mf { pipeline, .. } => Some(pipeline),
+            Engine::Sdk(_) => None,
+        }
+    }
+
+    /// Gives a picture to the maker's interface, with a keyframe asked for before; the slot
+    /// is the caller's again on `Err`.
+    fn submit_sdk(
+        &self,
+        session: &Session,
+        texture: &ID3D11Texture2D,
+        slot: Option<u32>,
+        pts_ns: i64,
+        keyframe: bool,
+        free_after_convert: bool,
+    ) -> Result<(), Error> {
+        let force = keyframe | self.keyframe_wanted.swap(false, Ordering::AcqRel);
+        match session.submit(texture, slot, pts_ns, force, free_after_convert) {
+            Ok(queued) => {
+                if !queued && force {
+                    self.keyframe_wanted.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if force {
+                    self.keyframe_wanted.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// The shared fence's NT handle (as an integer): the compositor opens it once
@@ -390,7 +454,14 @@ impl VideoEncoder {
             self.shared.pool.release(index);
             return Err(Error::Platform { what: "the compositor's picture never finished", status: 0 });
         }
-        let input_view = match &self.pipeline.converter {
+        if let Engine::Sdk(session) = &self.engine {
+            let result = self.submit_sdk(session, &slot.texture, Some(index), pts_ns, keyframe, ours);
+            if result.is_err() {
+                self.shared.pool.release(index);
+            }
+            return result;
+        }
+        let input_view = match self.pipeline().and_then(|p| p.converter.as_ref()) {
             Some(converter) => {
                 let mut view = slot.input_view.lock();
                 if view.is_none() {
@@ -411,7 +482,10 @@ impl VideoEncoder {
     /// and input format, shown at `pts_ns`. The caller keeps it unchanged until the picture
     /// for `pts_ns` comes out of the sink.
     pub fn encode_texture(&self, texture: &ID3D11Texture2D, pts_ns: i64, keyframe: bool) -> Result<(), Error> {
-        let input_view = match &self.pipeline.converter {
+        if let Engine::Sdk(session) = &self.engine {
+            return self.submit_sdk(session, texture, None, pts_ns, keyframe, false);
+        }
+        let input_view = match self.pipeline().and_then(|p| p.converter.as_ref()) {
             Some(converter) => Some(converter.input_view(texture)?),
             None => None,
         };
@@ -501,7 +575,9 @@ impl VideoEncoder {
         keyframe: bool,
         free_converted_slot: bool,
     ) -> Result<(), Error> {
-        let pipe = &self.pipeline;
+        let Some(pipe) = self.pipeline() else {
+            return Err(Error::Invalid("no Media Foundation transform"));
+        };
         let mut slot = slot;
         let force = keyframe | self.keyframe_wanted.swap(false, Ordering::AcqRel);
         let restore = |e: Error| {
@@ -576,7 +652,9 @@ impl VideoEncoder {
 
     /// Frees what a frame held; returns its time.
     fn free(&self, f: InFlight) -> i64 {
-        release_in_flight(&self.shared, &self.pipeline, &f);
+        if let Some(pipe) = self.pipeline() {
+            release_in_flight(&self.shared, pipe, &f);
+        }
         f.pts_ns
     }
 
@@ -588,8 +666,13 @@ impl VideoEncoder {
     /// The average bitrate from the next frame on (with VBR, the ceiling follows it).
     pub fn set_bitrate(&self, kbps: u32) {
         self.bitrate_kbps.store(kbps, Ordering::Release);
-        let _st = self.pipeline.state.lock();
-        apply_bitrate(&self.pipeline.mft.codec, &self.shared.settings, self.pipeline.mft.rate_control, kbps);
+        match &self.engine {
+            Engine::Mf { pipeline, .. } => {
+                let _st = pipeline.state.lock();
+                apply_bitrate(&pipeline.mft.codec, &self.shared.settings, pipeline.mft.rate_control, kbps);
+            }
+            Engine::Sdk(session) => session.set_bitrate(kbps),
+        }
     }
 
     pub fn bitrate_kbps(&self) -> u32 {
@@ -609,7 +692,10 @@ impl VideoEncoder {
     /// Encodes every frame still inside the encoder; their pictures reach the sink before this
     /// returns. Never call it from the sink.
     pub fn flush(&self) {
-        let pipe = &self.pipeline;
+        let pipe = match &self.engine {
+            Engine::Mf { pipeline, .. } => pipeline,
+            Engine::Sdk(session) => return session.flush(),
+        };
         let deadline = Instant::now() + Duration::from_secs(2);
         {
             let mut st = pipe.state.lock();
@@ -640,14 +726,13 @@ impl VideoEncoder {
         let _ = unsafe { t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
     }
 
-    /// A new transform in place of one that failed, on the same device and pool, at the
+    /// A new encoder in place of one that failed, on the same device and pool, at the
     /// bitrate now, starting on a keyframe. After [`Error::Invalidated`] (the GPU was removed
     /// or reset) the device is gone too: make a new `VideoEncoder` instead.
     pub fn reopen(&mut self) -> Result<(), Error> {
-        let (pipeline, thread) = start(&self.shared, &self.device, &self.manager, &self.options, self.bitrate_kbps())?;
-        let old = std::mem::replace(&mut self.pipeline, pipeline);
-        let old_thread = self.thread.replace(thread);
-        stop(&self.shared, &old, old_thread);
+        let engine = start_any(&self.shared, &self.device, &self.manager, &self.options, self.bitrate_kbps())?;
+        let old = std::mem::replace(&mut self.engine, engine);
+        shut(&self.shared, old);
         self.keyframe_wanted.store(true, Ordering::Release);
         Ok(())
     }
@@ -655,8 +740,19 @@ impl VideoEncoder {
 
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
-        let thread = self.thread.take();
-        stop(&self.shared, &self.pipeline, thread);
+        // a maker's session stops when it's dropped, with the fields
+        if let Engine::Mf { pipeline, thread } = &mut self.engine {
+            let thread = thread.take();
+            stop(&self.shared, pipeline, thread);
+        }
+    }
+}
+
+/// Stops an engine: a transform's thread joined and its frames freed, or a session ended.
+fn shut(shared: &Shared, engine: Engine) {
+    match engine {
+        Engine::Mf { pipeline, thread } => stop(shared, &pipeline, thread),
+        Engine::Sdk(session) => drop(session),
     }
 }
 
@@ -745,6 +841,59 @@ fn apply_bitrate(codec: &ICodecAPI, settings: &VideoSettings, rate_control: Rate
             set_u32(codec, &CODECAPI_AVEncCommonMaxBitRate, ceiling);
             set_u32(codec, &CODECAPI_AVEncCommonBufferSize, ceiling);
         }
+    }
+}
+
+/// The GPU maker's own encoder, else its Media Foundation transform (see
+/// [`tuning::order`]); the error of the last one tried when none starts.
+fn start_any(
+    shared: &Arc<Shared>,
+    device: &ID3D11Device,
+    manager: &IMFDXGIDeviceManager,
+    options: &Options,
+    kbps: u32,
+) -> Result<Engine, Error> {
+    let settings = &shared.settings;
+    let vendor = d3d::vendor(device).map(Vendor::id);
+    let order = tuning::order(vendor, sdk::encoder_api(), settings.codec);
+    let mut last = None;
+    for backend in order {
+        if backend == Backend::MediaFoundation {
+            match start(shared, device, manager, options, kbps) {
+                Ok((pipeline, thread)) => return Ok(Engine::Mf { pipeline, thread: Some(thread) }),
+                Err(e) => last = Some(e),
+            }
+            continue;
+        }
+        let outlet = outlet(shared);
+        match Session::start(backend, device, settings, options.rate_control, kbps, options.pool_size, outlet) {
+            Ok(session) => return Ok(Engine::Sdk(session)),
+            Err(e) => {
+                tracing::warn!(error = %e, encoder = backend.name(), "the GPU maker's encoder didn't start; trying the next");
+                last = Some(e);
+            }
+        }
+    }
+    let fallback = match settings.hardware {
+        Hardware::Prefer => " (use a software encoder)",
+        Hardware::Require => "",
+    };
+    Err(last.unwrap_or_else(|| {
+        Error::Unsupported(format!("this PC has no hardware {} encoder{fallback}", settings.codec.name()))
+    }))
+}
+
+/// Where a maker's session sends its freed slots and its pictures.
+fn outlet(shared: &Arc<Shared>) -> Outlet {
+    let (a, b) = (shared.clone(), shared.clone());
+    Outlet {
+        release: Arc::new(move |index| a.pool.release(index)),
+        emit: Arc::new(move |out| {
+            if matches!(out, VideoOutput::Packet(_)) {
+                b.packets.fetch_add(1, Ordering::Relaxed);
+            }
+            (b.sink.lock())(out);
+        }),
     }
 }
 

@@ -41,6 +41,7 @@ parking_lot.workspace = true
 # Opus in software: the reference encoder as pure Rust (BSD-3-Clause), no C build
 unsafe-libopus = "0.2"
 windows = { version = "0.62", features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
@@ -50,7 +51,9 @@ windows = { version = "0.62", features = [
   "Win32_Security",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
+  "Win32_System_LibraryLoader",
   "Win32_System_Ole",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_System_Variant",
 ] }
