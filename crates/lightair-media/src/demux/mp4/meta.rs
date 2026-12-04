@@ -14,8 +14,8 @@ pub(super) struct MovieMeta {
     pub itun_smpb: Option<(u32, u32, u64)>,
 }
 
-/// Reads `moov/udta` and `moov/meta` (and `udta/meta`). `chapter_scale` converts `chpl`'s
-/// 100 ns units: always nanoseconds out.
+/// Reads `moov/udta` and `moov/meta` (and `udta/meta`); `creation` is `mvhd`'s creation time,
+/// used when no item gives a date. Chapter times come out in nanoseconds.
 pub(super) fn parse(moov: &[u8], creation: Option<u64>) -> MovieMeta {
     let mut m = MovieMeta::default();
     if let Some(udta) = find(moov, b"udta") {

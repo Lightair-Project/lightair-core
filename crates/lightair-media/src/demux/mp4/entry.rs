@@ -6,7 +6,7 @@
 use bytes::Bytes;
 
 use super::boxes::{Buf, children, find, fourcc_str};
-use crate::headers::{aac, flac, opus};
+use crate::headers::{aac, flac, hevc, opus};
 use crate::packet::{Codec, Colour, PcmFormat, ProResKind, TextFormat, TrackKind};
 use crate::time::Rational;
 
@@ -81,12 +81,29 @@ fn video(body: &[u8], e: &mut Entry) -> Option<()> {
         }
         b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => {
             e.config = find(kids, b"hvcC").map(Bytes::copy_from_slice).unwrap_or_default();
-            // A second layer that isn't a second view (stereo has `vexu`) is the alpha layer.
-            if let Some(l) = find(kids, b"lhvC")
-                && find(kids, b"vexu").is_none()
-            {
-                e.alpha_config = Some(Bytes::copy_from_slice(l));
-                e.alpha = true;
+            // A second layer that isn't a second view (stereo has `vexu`) is the alpha layer:
+            // its parameter sets in an `lhvC`, or (as Apple's encoder writes it) in the `hvcC`
+            // itself with a non-zero layer id.
+            if find(kids, b"vexu").is_none() {
+                if let Some(l) = find(kids, b"lhvC") {
+                    e.alpha_config = Some(Bytes::copy_from_slice(l));
+                    e.alpha = true;
+                } else if let Some(c) = hevc::parse_hvcc(&e.config) {
+                    let second_layer =
+                        c.units(hevc::NAL_SPS).any(|s| s.len() >= 2 && ((s[0] & 1) << 5 | s[1] >> 3) != 0);
+                    // An alpha_channel_info SEI (payload type 165) says so too.
+                    let alpha_sei = c.units(39).any(|n| {
+                        let mut t = 0usize;
+                        for &b in n.iter().skip(2) {
+                            t += b as usize;
+                            if b != 0xff {
+                                break;
+                            }
+                        }
+                        t == 165
+                    });
+                    e.alpha = second_layer || alpha_sei;
+                }
             }
             Some(Codec::Hevc)
         }

@@ -1,5 +1,7 @@
 //! One `trak`: its header, media header, handler, sample entry, sample tables and edits.
 
+use bytes::Bytes;
+
 use super::boxes::{Buf, children, find, path};
 use super::edits;
 use super::entry::{self, Entry};
@@ -21,7 +23,10 @@ pub(super) struct Trak {
     pub handler_name: Option<String>,
     pub udta_name: Option<String>,
     pub entry: Option<Entry>,
+    /// Counts and decode times only (see [`build_index`]).
     pub index: Index,
+    /// The sample table box, kept for building the full index when the track is read.
+    pub stbl: Option<Bytes>,
     pub edits: Option<Vec<edits::Entry>>,
     /// Track ids this track's `tref/chap` names (its chapter text tracks).
     pub chapters: Vec<u32>,
@@ -29,7 +34,9 @@ pub(super) struct Trak {
     pub roll: Option<u32>,
 }
 
-pub(super) fn parse(trak: &[u8], qt: bool, warn: &mut dyn FnMut(String)) -> Option<Trak> {
+/// Parses a `trak` inside `moov` (`trak` is a slice of it). The sample tables are only counted
+/// and timed here; [`build_index`] on [`Trak::stbl`] reads them in full.
+pub(super) fn parse(moov: &Bytes, trak: &[u8], qt: bool, warn: &mut dyn FnMut(String)) -> Option<Trak> {
     let tkhd = find(trak, b"tkhd")?;
     let mut b = Buf::new(tkhd);
     let (v, flags) = b.version_flags()?;
@@ -62,7 +69,7 @@ pub(super) fn parse(trak: &[u8], qt: bool, warn: &mut dyn FnMut(String)) -> Opti
 
     let entry = stbl.and_then(|s| find(s, b"stsd")).and_then(|s| entry::parse_stsd(s, handler, qt));
     let index = match stbl {
-        Some(s) => build_index(s, warn),
+        Some(s) => build_index(s, true, warn),
         None => Index::empty(),
     };
     let roll = stbl.and_then(roll_distance);
@@ -86,6 +93,7 @@ pub(super) fn parse(trak: &[u8], qt: bool, warn: &mut dyn FnMut(String)) -> Opti
         udta_name,
         entry,
         index,
+        stbl: stbl.map(|s| moov.slice_ref(s)),
         edits,
         chapters,
         roll,
@@ -195,27 +203,39 @@ fn table<'a>(stbl: &'a [u8], kind: &[u8; 4]) -> Option<(u8, Buf<'a>)> {
     Some((v, b))
 }
 
+/// A table's entries of `N` bytes after its count, as many as the count says and the box holds.
+fn entries<'a, const N: usize>(b: &mut Buf<'a>) -> &'a [[u8; N]] {
+    let count = b.u32().unwrap_or(0) as usize;
+    let all = b.rest().as_chunks::<N>().0;
+    &all[..count.min(all.len())]
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
 /// Builds the index from `stts`, `ctts`, `stss`, `stsc`, `stsz`/`stz2`, `stco`/`co64`, `sdtp`.
-pub(super) fn build_index(stbl: &[u8], warn: &mut dyn FnMut(String)) -> Index {
+/// `light` reads only the sample count and the decode times (enough to describe a track
+/// without reading it).
+pub(super) fn build_index(stbl: &[u8], light: bool, warn: &mut dyn FnMut(String)) -> Index {
     let mut ix = Index::empty();
     // Sizes.
     let mut count: u32;
     if let Some((_, mut b)) = table(stbl, b"stsz") {
         let size = b.u32().unwrap_or(0);
-        count = b.u32().unwrap_or(0);
         if size != 0 {
+            count = b.u32().unwrap_or(0);
             ix.sizes = Sizes::Const(size);
         } else {
-            let n = (count as usize).min(b.remaining() / 4);
-            let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
-                v.push(b.u32().unwrap_or(0));
-            }
-            if n < count as usize {
+            let declared = Buf::new(b.rest()).u32().unwrap_or(0);
+            let e = entries::<4>(&mut b);
+            if e.len() < declared as usize {
                 warn("the sample size table is cut short".into());
             }
-            count = n as u32;
-            ix.sizes = Sizes::Each(v);
+            count = e.len() as u32;
+            if !light {
+                ix.sizes = Sizes::Each(e.iter().map(|x| u32::from_be_bytes(*x)).collect());
+            }
         }
     } else if let Some((_, mut b)) = table(stbl, b"stz2") {
         let field = b.u32().unwrap_or(0) & 0xff;
@@ -224,21 +244,22 @@ pub(super) fn build_index(stbl: &[u8], warn: &mut dyn FnMut(String)) -> Index {
             4 | 8 | 16 => field as usize,
             _ => return ix,
         };
-        let n = (count as usize).min(b.remaining() * 8 / bits);
         let rest = b.rest();
-        let mut v = Vec::with_capacity(n);
-        for i in 0..n {
-            v.push(match bits {
-                4 => {
-                    let byte = rest[i / 2];
-                    if i % 2 == 0 { (byte >> 4) as u32 } else { (byte & 0xf) as u32 }
-                }
-                8 => rest[i] as u32,
-                _ => u16::from_be_bytes([rest[2 * i], rest[2 * i + 1]]) as u32,
-            });
-        }
+        let n = (count as usize).min(rest.len() * 8 / bits);
         count = n as u32;
-        ix.sizes = Sizes::Each(v);
+        if !light {
+            let v = (0..n)
+                .map(|i| match bits {
+                    4 => {
+                        let byte = rest[i / 2];
+                        if i % 2 == 0 { (byte >> 4) as u32 } else { (byte & 0xf) as u32 }
+                    }
+                    8 => rest[i] as u32,
+                    _ => u16::from_be_bytes([rest[2 * i], rest[2 * i + 1]]) as u32,
+                })
+                .collect();
+            ix.sizes = Sizes::Each(v);
+        }
     } else {
         return ix;
     }
@@ -247,69 +268,55 @@ pub(super) fn build_index(stbl: &[u8], warn: &mut dyn FnMut(String)) -> Index {
     }
 
     // Chunks.
-    let mut offsets: Vec<u64> = Vec::new();
-    if let Some((_, mut b)) = table(stbl, b"stco") {
-        let n = (b.u32().unwrap_or(0) as usize).min(b.remaining() / 4);
-        offsets.reserve(n);
-        for _ in 0..n {
-            offsets.push(b.u32().unwrap_or(0) as u64);
+    if !light {
+        let mut offsets: Vec<u64> = Vec::new();
+        if let Some((_, mut b)) = table(stbl, b"stco") {
+            offsets = entries::<4>(&mut b).iter().map(|x| u32::from_be_bytes(*x) as u64).collect();
+        } else if let Some((_, mut b)) = table(stbl, b"co64") {
+            offsets = entries::<8>(&mut b).iter().map(|x| u64::from_be_bytes(*x)).collect();
         }
-    } else if let Some((_, mut b)) = table(stbl, b"co64") {
-        let n = (b.u32().unwrap_or(0) as usize).min(b.remaining() / 8);
-        offsets.reserve(n);
-        for _ in 0..n {
-            offsets.push(b.u64().unwrap_or(0));
-        }
-    }
-    let mut stsc: Vec<(u32, u32)> = Vec::new();
-    if let Some((_, mut b)) = table(stbl, b"stsc") {
-        let n = (b.u32().unwrap_or(0) as usize).min(b.remaining() / 12);
-        stsc.reserve(n);
-        for _ in 0..n {
-            let first = b.u32().unwrap_or(1).max(1);
-            let per = b.u32().unwrap_or(0);
-            b.u32();
-            stsc.push((first, per));
-        }
-    }
-    let mut chunks = Vec::with_capacity(offsets.len());
-    let mut total: u64 = 0;
-    let mut k = 0usize;
-    for (c, &off) in offsets.iter().enumerate() {
-        if total >= count as u64 {
-            break;
-        }
-        let chunk_no = c as u32 + 1;
-        while k + 1 < stsc.len() && stsc[k + 1].0 <= chunk_no {
-            k += 1;
-        }
-        let per = match stsc.get(k) {
-            Some(&(first, per)) if first <= chunk_no => per,
-            _ => 0,
+        let stsc: Vec<(u32, u32)> = match table(stbl, b"stsc") {
+            Some((_, mut b)) => entries::<12>(&mut b).iter().map(|x| (be32(&x[0..]).max(1), be32(&x[4..]))).collect(),
+            None => Vec::new(),
         };
-        if per == 0 {
-            continue;
+        let mut chunks = Vec::with_capacity(offsets.len());
+        let mut total: u64 = 0;
+        let mut k = 0usize;
+        for (c, &off) in offsets.iter().enumerate() {
+            if total >= count as u64 {
+                break;
+            }
+            let chunk_no = c as u32 + 1;
+            while k + 1 < stsc.len() && stsc[k + 1].0 <= chunk_no {
+                k += 1;
+            }
+            let per = match stsc.get(k) {
+                Some(&(first, per)) if first <= chunk_no => per,
+                _ => 0,
+            };
+            if per == 0 {
+                continue;
+            }
+            chunks.push(Chunk { offset: off, first: total as u32 });
+            total += per as u64;
         }
-        chunks.push(Chunk { offset: off, first: total as u32 });
-        total += per as u64;
-    }
-    if total < count as u64 {
-        if total > 0 || !offsets.is_empty() {
-            warn("the chunk tables cover fewer samples than the size table".into());
+        if total < count as u64 {
+            if total > 0 || !offsets.is_empty() {
+                warn("the chunk tables cover fewer samples than the size table".into());
+            }
+            count = total as u32;
         }
-        count = total as u32;
+        ix.chunks = chunks;
     }
-    ix.chunks = chunks;
     ix.n = count;
 
     // Decode times.
     let mut dts: i64 = 0;
     let mut i: u32 = 0;
     if let Some((_, mut b)) = table(stbl, b"stts") {
-        let n = (b.u32().unwrap_or(0) as usize).min(b.remaining() / 8);
-        for _ in 0..n {
-            let c = b.u32().unwrap_or(0);
-            let delta = b.u32().unwrap_or(0);
+        for x in entries::<8>(&mut b) {
+            let c = be32(&x[0..]);
+            let delta = be32(&x[4..]);
             if c == 0 || i >= count {
                 continue;
             }
@@ -329,20 +336,20 @@ pub(super) fn build_index(stbl: &[u8], warn: &mut dyn FnMut(String)) -> Index {
             ix.times.push(TimeRun { first: i, delta, dts });
         }
         dts += (count - i) as i64 * delta as i64;
-        if ix.times.is_empty() {
-            ix.times.push(TimeRun { first: 0, delta, dts: 0 });
-        }
     }
     ix.end_dts = dts;
+    if light {
+        return ix;
+    }
 
     // Composition offsets.
     if let Some((_, mut b)) = table(stbl, b"ctts") {
-        let n = (b.u32().unwrap_or(0) as usize).min(b.remaining() / 8);
-        let mut runs: Vec<(u32, i32)> = Vec::with_capacity(n.min(count as usize));
+        let e = entries::<8>(&mut b);
+        let mut runs: Vec<(u32, i32)> = Vec::with_capacity(e.len().min(count as usize));
         let mut i: u32 = 0;
-        for _ in 0..n {
-            let c = b.u32().unwrap_or(0);
-            let off = b.i32().unwrap_or(0);
+        for x in e {
+            let c = be32(&x[0..]);
+            let off = be32(&x[4..]) as i32;
             if c == 0 || i >= count {
                 continue;
             }
@@ -356,9 +363,7 @@ pub(super) fn build_index(stbl: &[u8], warn: &mut dyn FnMut(String)) -> Index {
                 let mut dense = vec![0i32; count as usize];
                 for (k, &(f, o)) in runs.iter().enumerate() {
                     let end = runs.get(k + 1).map(|x| x.0).unwrap_or(count);
-                    for d in dense.iter_mut().take(end as usize).skip(f as usize) {
-                        *d = o;
-                    }
+                    dense[f as usize..end as usize].fill(o);
                 }
                 Cts::Dense(dense)
             } else {
@@ -369,15 +374,15 @@ pub(super) fn build_index(stbl: &[u8], warn: &mut dyn FnMut(String)) -> Index {
 
     // Sync samples.
     if let Some((_, mut b)) = table(stbl, b"stss") {
-        let n = (b.u32().unwrap_or(0) as usize).min(b.remaining() / 4);
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            let s = b.u32().unwrap_or(0);
-            if s >= 1 && s <= count {
-                v.push(s - 1);
-            }
+        let mut v: Vec<u32> = entries::<4>(&mut b)
+            .iter()
+            .map(|x| u32::from_be_bytes(*x))
+            .filter(|&s| s >= 1 && s <= count)
+            .map(|s| s - 1)
+            .collect();
+        if !v.is_sorted() {
+            v.sort_unstable();
         }
-        v.sort_unstable();
         v.dedup();
         ix.sync = Sync::List(v);
     } else if let Some((_, b)) = table(stbl, b"sdtp") {

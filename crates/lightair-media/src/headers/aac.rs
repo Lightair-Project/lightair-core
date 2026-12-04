@@ -129,10 +129,7 @@ pub fn parse_asc(data: &[u8]) -> Option<AudioSpecificConfig> {
         // Backwards-compatible SBR/PS signalling after the core config.
         if !explicit_ext && r.remaining() >= 16 {
             let mut probe = r.clone();
-            if probe.u16(11) == Some(0x2b7)
-                && object_type(&mut probe) == Some(AOT_SBR)
-                && probe.bit() == Some(true)
-            {
+            if probe.u16(11) == Some(0x2b7) && object_type(&mut probe) == Some(AOT_SBR) && probe.bit() == Some(true) {
                 sbr = true;
                 ext_rate = rate(&mut probe);
                 if probe.remaining() >= 12 && probe.u16(11) == Some(0x548) {

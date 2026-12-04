@@ -1,11 +1,13 @@
 //! MP4, MOV, M4A, 3GP: progressive and fragmented, from ISO/IEC 14496-12/14/15 and the QuickTime
 //! File Format.
 //!
-//! Opening reads the top-level boxes' headers and the `moov` (wherever it is); a fragmented file's
-//! `moof`s are read as they're reached, so a recording still being written opens and keeps
-//! growing as it's read. Each track's sample tables become a compact [`index::Index`]; edit lists
-//! and AAC priming are applied to the timestamps ([`edits`]); packets come out in file order
-//! across the selected tracks.
+//! Opening reads the top-level boxes' headers and the `moov` (wherever it is), counting and
+//! timing each track's samples; the full sample index ([`index::Index`], compact) is built from
+//! the tables when a track is first read or sought, so probing touches no more than the headers.
+//! A fragmented file's first `moof`s are read at once and its end is estimated from `mfra` or its
+//! last `moof`; the rest are read as reading reaches them, so a recording still being written
+//! opens and keeps growing as it's read. Edit lists and AAC priming are applied to the
+//! timestamps ([`edits`]); packets come out in file order across the selected tracks.
 //!
 //! Damaged files: a `mdat` cut short ends cleanly at the last whole sample, samples placed past
 //! the file's end are skipped, and garbage between fragments is skipped by scanning for the next
@@ -37,8 +39,8 @@ use crate::{Error, Result};
 const MAX_MOOV: u64 = 512 << 20;
 /// The largest `moof`.
 const MAX_MOOF: u64 = 64 << 20;
-/// The largest single sample.
-const MAX_SAMPLE: u64 = 1 << 30;
+/// The largest single sample (an 8K ProRes 4444 XQ frame is under half of it).
+const MAX_SAMPLE: u64 = 256 << 20;
 /// PCM frames per packet (PCM is stored one frame per sample).
 const PCM_PACKET_FRAMES: u32 = 4096;
 /// Gaps up to this are read through rather than sought over.
@@ -64,6 +66,12 @@ const DEFAULT_TRACK_NAMES: [&str; 16] = [
     "Mainconcept MP4 Video Media Handler",
 ];
 
+/// A handler name a muxer wrote by itself (the list above, or a recorder's encoder id such as
+/// `simple_aac_recording0`).
+fn is_default_name(n: &str) -> bool {
+    DEFAULT_TRACK_NAMES.contains(&n) || n.starts_with("simple_aac") || n.starts_with("simple_video")
+}
+
 /// `trex` defaults for a fragmented track.
 #[derive(Debug, Clone, Copy, Default)]
 struct Trex {
@@ -75,6 +83,8 @@ struct Trex {
 struct TrackState {
     id: u32,
     index: Index,
+    /// `index` is the full one (not only counts and times).
+    full: bool,
     edits: EditMap,
     timescale: u32,
     /// First sample read (samples before it aren't needed for anything shown).
@@ -95,6 +105,9 @@ struct TrackState {
     has_edits: bool,
     /// Decode times move back by this (negative composition offsets).
     dts_shift: i64,
+    /// A fragmented track's end in media time, estimated from the last fragment before every
+    /// fragment has been read.
+    end_hint: Option<i64>,
 }
 
 /// An MP4 or QuickTime file's demuxer.
@@ -116,6 +129,8 @@ pub struct Mp4Demuxer {
     scan_pos: u64,
     /// The scan stopped at an incomplete box (a file still being written).
     scan_waiting: bool,
+    /// Every fragment has been read.
+    scan_done: bool,
     /// A top-level box runs past the end of the file.
     cut_short: bool,
     scratch: Vec<u8>,
@@ -147,6 +162,7 @@ impl Mp4Demuxer {
             fragmented: false,
             scan_pos: 0,
             scan_waiting: false,
+            scan_done: false,
             cut_short: false,
             scratch: Vec::new(),
         };
@@ -169,7 +185,7 @@ impl Mp4Demuxer {
                     if body_len > MAX_MOOV {
                         return Err(Error::Invalid("the movie header is too large".into()));
                     }
-                    moov = Some(d.read_body(pos + h.head, body_len)?);
+                    moov = Some(Bytes::from(d.read_body(pos + h.head, body_len)?));
                 }
                 b"moof" => {
                     first_moof.get_or_insert(pos);
@@ -192,7 +208,9 @@ impl Mp4Demuxer {
         d.parse_moov(&moov)?;
         if d.fragmented {
             d.scan_pos = first_moof.unwrap_or(pos);
-            d.scan_fragments()?;
+            // The first fragments now (they hold each track's start); the rest as they're read.
+            d.scan_fragments(2)?;
+            d.estimate_fragment_ends()?;
             d.fragment_start_shift();
         }
         d.finish_tracks();
@@ -265,10 +283,16 @@ impl Mp4Demuxer {
         let n = usize::try_from(n).map_err(|_| Error::Invalid("box too large".into()))?;
         self.goto(offset)?;
         let mut v = Vec::new();
-        let got = (&mut self.src).take(n as u64).read_to_end(&mut v);
-        self.pos = u64::MAX;
-        got?;
-        Ok(v)
+        match (&mut self.src).take(n as u64).read_to_end(&mut v) {
+            Ok(_) => {
+                self.pos = offset + v.len() as u64;
+                Ok(v)
+            }
+            Err(e) => {
+                self.pos = u64::MAX;
+                Err(e.into())
+            }
+        }
     }
 
     /// The box header at `pos`, `None` at the end of the source.
@@ -300,7 +324,7 @@ impl Mp4Demuxer {
         Ok(Some(Head { kind, head, size }))
     }
 
-    fn parse_moov(&mut self, moov: &[u8]) -> Result<()> {
+    fn parse_moov(&mut self, moov: &Bytes) -> Result<()> {
         let mut creation = None;
         if let Some(mvhd) = find(moov, b"mvhd") {
             let mut b = Buf::new(mvhd);
@@ -320,7 +344,7 @@ impl Mp4Demuxer {
         let qt = self.format == Format::Mov;
         let mut warns = Vec::new();
         for b in children(moov).filter(|b| &b.kind == b"trak") {
-            match trak::parse(b.body, qt, &mut |w| warns.push(w)) {
+            match trak::parse(moov, b.body, qt, &mut |w| warns.push(w)) {
                 Some(t) if t.timescale > 0 => self.traks.push(t),
                 _ => warns.push("a track that can't be read was left out".into()),
             }
@@ -363,7 +387,7 @@ impl Mp4Demuxer {
             let tb = Timebase::per_second(t.timescale);
             let mut warns = Vec::new();
             let mut edits = match &t.edits {
-                Some(e) => EditMap::new(e, self.movie_tb, tb, &mut |w| warns.push(w)),
+                Some(e) => EditMap::new(e, self.movie_tb, tb, &t.handler != b"soun", &mut |w| warns.push(w)),
                 None => EditMap::default(),
             };
             let has_edits = !edits.is_identity();
@@ -373,19 +397,16 @@ impl Mp4Demuxer {
             let entry = t.entry.as_ref();
             let codec = entry.and_then(|e| e.codec.clone());
             let audio = &t.handler == b"soun";
-            // Gapless numbers from iTunes when there's no edit list: priming and length at the
-            // decoder's output rate, in the track's timescale.
+            // Gapless numbers from iTunes when there's no edit list: priming and length in the
+            // track's own samples (the core rate for HE-AAC, as Apple's encoder writes them).
             if !has_edits
                 && audio
                 && !smpb_used
                 && matches!(codec, Some(Codec::Aac))
                 && let Some((priming, _padding, length)) = smpb
             {
-                let rate = entry.map(|e| e.rate).filter(|&r| r > 0).unwrap_or(t.timescale);
-                let out = Timebase::per_second(rate);
-                let p = out.rescale(priming as i64, tb);
-                let l = out.rescale(length.min(i64::MAX as u64) as i64, tb);
-                edits = EditMap::shift(p, (length > 0).then_some(l));
+                let length = length.min(i64::MAX as u64 / 2) as i64;
+                edits = EditMap::shift(priming as i64, (length > 0).then_some(length));
                 smpb_used = true;
             }
             let roll = t.roll.unwrap_or(match codec {
@@ -399,15 +420,11 @@ impl Mp4Demuxer {
             });
             let pcm_frame_bytes =
                 if matches!(codec, Some(Codec::Pcm(_))) { entry.and_then(|e| e.pcm_frame_bytes) } else { None };
-            let mut index = t.index.clone();
-            if let Some(fb) = pcm_frame_bytes {
-                index.sizes = index::Sizes::Const(fb);
-            }
             let trex = trex.iter().find(|(id, _)| *id == t.id).map(|x| x.1).unwrap_or_default();
-            let frag_dts = index.end_dts;
             self.st.push(TrackState {
                 id: t.id,
-                index,
+                index: Index::empty(),
+                full: false,
                 edits,
                 timescale: t.timescale,
                 start: 0,
@@ -418,26 +435,34 @@ impl Mp4Demuxer {
                 pcm_frame_bytes,
                 roll: if audio { roll } else { 0 },
                 trex,
-                frag_dts,
+                frag_dts: 0,
                 has_edits,
                 dts_shift: 0,
+                end_hint: None,
             });
         }
-        // The index lives in the track state from here on.
-        self.traks = traks
-            .into_iter()
-            .map(|mut t| {
-                t.index = Index::empty();
-                t
-            })
-            .collect();
+        // The (light) index lives in the track state from here on.
+        self.traks = traks;
+        for (t, s) in self.traks.iter_mut().zip(self.st.iter_mut()) {
+            s.index = std::mem::replace(&mut t.index, Index::empty());
+        }
+        // Fragments add to the full index from the start.
+        if self.fragmented {
+            for k in 0..self.st.len() {
+                self.ensure_full(k);
+                self.st[k].frag_dts = self.st[k].index.end_dts;
+            }
+        }
         Ok(())
     }
 
-    /// Reads top-level boxes from `scan_pos` to the end, taking in each `moof`.
-    fn scan_fragments(&mut self) -> Result<bool> {
+    /// Reads top-level boxes from `scan_pos`, taking in `moof`s until `max` of them added
+    /// samples or the file ends (then `scan_done`, unless the last box is still being written).
+    fn scan_fragments(&mut self, max: usize) -> Result<bool> {
         let mut added = false;
+        let mut taken = 0;
         self.scan_waiting = false;
+        self.scan_done = false;
         self.current_len();
         let mut pos = self.scan_pos;
         while let Some(h) = self.head_at(pos)? {
@@ -466,7 +491,9 @@ impl Mp4Demuxer {
                     self.warn("a movie fragment too large to read was skipped".into());
                 } else {
                     let body = self.read_body(pos + h.head, size - h.head)?;
-                    added |= self.parse_moof(pos, &body);
+                    let (more, _) = self.parse_moof(pos, &body, false);
+                    added |= more;
+                    taken += more as usize;
                 }
             } else if !complete {
                 // A cut-short `mdat` (or anything else): whatever samples it holds are read up to
@@ -479,9 +506,93 @@ impl Mp4Demuxer {
                 break;
             }
             pos = end;
+            if taken >= max {
+                self.scan_pos = pos;
+                return Ok(added);
+            }
         }
         self.scan_pos = pos;
+        self.scan_done = !self.scan_waiting;
         Ok(added)
+    }
+
+    /// Scans fragments until every selected track's index reaches presentation time `ns` (or
+    /// the file ends).
+    fn scan_until(&mut self, ns: i64) -> Result<()> {
+        while self.fragmented && !self.scan_done && !self.scan_waiting {
+            let short = self
+                .st
+                .iter()
+                .any(|s| s.selected && Timebase::per_second(s.timescale).to_ns(s.edits.map(s.index.end_dts).0) <= ns);
+            if !short {
+                break;
+            }
+            self.scan_fragments(16)?;
+        }
+        self.refresh_fragment_tracks();
+        Ok(())
+    }
+
+    /// Track counts, lengths and read positions after more fragments came in.
+    fn refresh_fragment_tracks(&mut self) {
+        for s in &mut self.st {
+            // A cursor at the old end points past the last chunk: place it again.
+            s.cur = s.index.cursor(s.cur.i);
+        }
+        for k in 0..self.st.len().min(self.tracks.len()) {
+            self.tracks[k].samples = (!self.fragmented || self.scan_done).then_some(self.st[k].index.n as u64);
+            self.tracks[k].duration = self.track_duration(k);
+        }
+    }
+
+    /// Where a fragmented file's tracks end, from its last `moof` (found through `mfra`, or by
+    /// its bytes near the end), without reading the fragments between.
+    fn estimate_fragment_ends(&mut self) -> Result<()> {
+        let Some(len) = self.len else { return Ok(()) };
+        if self.scan_done || len <= self.scan_pos {
+            return Ok(());
+        }
+        let mut last: Option<u64> = None;
+        // `mfro` closes the file with the size of `mfra`, whose `tfra`s list fragment offsets.
+        if len >= 16 {
+            let tail = self.read_body(len - 16, 16)?;
+            if tail.len() == 16 && &tail[4..8] == b"mfro" {
+                let size = u32::from_be_bytes([tail[12], tail[13], tail[14], tail[15]]) as u64;
+                if size >= 16 && size <= len && size <= MAX_MOOF {
+                    let mfra = self.read_body(len - size, size)?;
+                    if mfra.len() >= 8 && &mfra[4..8] == b"mfra" {
+                        last = last_moof_from_mfra(&mfra[8..]).filter(|&o| o < len && o >= self.scan_pos);
+                    }
+                }
+            }
+        }
+        if last.is_none() {
+            // The last `moof` by its bytes, in the last 16 MB.
+            let window = (16u64 << 20).min(len - self.scan_pos);
+            let from = len - window;
+            let block = self.read_body(from, window)?;
+            let mut i = block.len().saturating_sub(12);
+            while i >= 4 {
+                if &block[i..i + 4] == b"moof" && &block[i + 8..i + 12] == b"mfhd" {
+                    last = Some(from + i as u64 - 4);
+                    break;
+                }
+                i -= 1;
+            }
+        }
+        let Some(at) = last else { return Ok(()) };
+        let Some(h) = self.head_at(at)? else { return Ok(()) };
+        let Some(size) = h.size else { return Ok(()) };
+        if &h.kind != b"moof" || size < h.head || size - h.head > MAX_MOOF || at + size > len {
+            return Ok(());
+        }
+        let body = self.read_body(at + h.head, size - h.head)?;
+        let (_, ends) = self.parse_moof(at, &body, true);
+        for (t, end) in ends {
+            let s = &mut self.st[t];
+            s.end_hint = Some(s.end_hint.map_or(end, |e| e.max(end)));
+        }
+        Ok(())
     }
 
     /// Finds the next `moof` header from `from` by its bytes.
@@ -509,9 +620,11 @@ impl Mp4Demuxer {
         }
     }
 
-    /// Takes in one `moof`: each `traf`'s runs appended to its track's index.
-    fn parse_moof(&mut self, moof_pos: u64, body: &[u8]) -> bool {
+    /// Takes in one `moof`: each `traf`'s runs appended to its track's index. `dry` only works
+    /// out where each track's runs end in time (for fragments with `tfdt`), changing nothing.
+    fn parse_moof(&mut self, moof_pos: u64, body: &[u8], dry: bool) -> (bool, Vec<(usize, i64)>) {
         let mut added = false;
+        let mut ends = Vec::new();
         let mut prev_end: Option<u64> = None;
         for traf in children(body).filter(|b| &b.kind == b"traf") {
             let Some(tfhd) = find(traf.body, b"tfhd") else { continue };
@@ -534,6 +647,9 @@ impl Mp4Demuxer {
             };
             let base = data;
             let mut dts = self.st[t].frag_dts;
+            if dry && find(traf.body, b"tfdt").is_none() {
+                continue;
+            }
             if let Some(tfdt) = find(traf.body, b"tfdt") {
                 let mut b = Buf::new(tfdt);
                 if let Some((v, _)) = b.version_flags() {
@@ -556,7 +672,7 @@ impl Mp4Demuxer {
                     + (tf & 0x800 != 0) as usize)
                     * 4;
                 let count =
-                    b.remaining().checked_div(per).map_or(count.min(1 << 20) as usize, |m| (count as usize).min(m));
+                    b.remaining().checked_div(per).map_or(count.min(1 << 16) as usize, |m| (count as usize).min(m));
                 if let Some(o) = offset {
                     data = (base as i64).saturating_add(o as i64).max(0) as u64;
                 }
@@ -576,7 +692,9 @@ impl Mp4Demuxer {
                     };
                     let cts = if tf & 0x800 != 0 {
                         let c = b.u32().unwrap_or(0);
-                        if v == 0 { c.min(i32::MAX as u32) as i32 } else { c as i32 }
+                        // Version 0 says unsigned; writers put negative offsets there too.
+                        let _ = v;
+                        c as i32
                     } else {
                         0
                     };
@@ -585,16 +703,21 @@ impl Mp4Demuxer {
                     run_bytes += size as u64;
                     run_dur += dur as i64;
                 }
-                let st = &mut self.st[t];
-                st.index.push_run(data, dts, &samples);
-                added |= !samples.is_empty();
+                if !dry {
+                    self.st[t].index.push_run(data, dts, &samples);
+                    added |= !samples.is_empty();
+                }
                 data += run_bytes;
                 dts += run_dur;
             }
-            self.st[t].frag_dts = dts;
+            if dry {
+                ends.push((t, dts));
+            } else {
+                self.st[t].frag_dts = dts;
+            }
             prev_end = Some(data);
         }
-        added
+        (added, ends)
     }
 
     /// A fragmented file without edit lists whose fragments start late (a live recording cut
@@ -619,12 +742,45 @@ impl Mp4Demuxer {
         }
     }
 
-    /// Where each track starts reading, the sample ranges skipped between edit segments, and
-    /// the public [`Track`] descriptions.
+    /// The public [`Track`] descriptions (from the light index unless the track was read).
     fn finish_tracks(&mut self) {
         let mut tracks = Vec::with_capacity(self.st.len());
         let chapter_ids: Vec<u32> = self.traks.iter().flat_map(|t| t.chapters.iter().copied()).collect();
         for k in 0..self.st.len() {
+            self.prepare(k);
+            let chapter = chapter_ids.contains(&self.st[k].id);
+            tracks.push(self.describe(k, chapter));
+        }
+        self.tracks = tracks;
+    }
+
+    /// Builds track `k`'s full index from its sample tables, if it hasn't been.
+    fn ensure_full(&mut self, k: usize) {
+        if self.st[k].full {
+            return;
+        }
+        let mut warns = Vec::new();
+        let mut index = match self.traks[k].stbl.take() {
+            Some(stbl) => trak::build_index(&stbl, false, &mut |w| warns.push(w)),
+            None => Index::empty(),
+        };
+        for w in warns {
+            self.warn(w);
+        }
+        if let Some(fb) = self.st[k].pcm_frame_bytes {
+            index.sizes = index::Sizes::Const(fb);
+        }
+        self.st[k].index = index;
+        self.st[k].full = true;
+        self.prepare(k);
+        if let Some(t) = self.tracks.get_mut(k) {
+            t.samples = Some(self.st[k].index.n as u64);
+        }
+    }
+
+    /// Where track `k` starts reading and the sample ranges skipped between edit segments.
+    fn prepare(&mut self, k: usize) {
+        {
             let start = restart(&self.st[k], self.st[k].edits.first_media());
             let start = {
                 let s = &self.st[k];
@@ -653,10 +809,7 @@ impl Mp4Demuxer {
             s.skips = skips;
             s.dts_shift = s.index.min_cts() as i64;
             s.cur = s.index.cursor(start);
-            let chapter = chapter_ids.contains(&s.id);
-            tracks.push(self.describe(k, chapter));
         }
-        self.tracks = tracks;
     }
 
     fn describe(&self, k: usize, chapter: bool) -> Track {
@@ -747,7 +900,8 @@ impl Mp4Demuxer {
         let title = t
             .udta_name
             .clone()
-            .or_else(|| t.handler_name.clone().filter(|n| !DEFAULT_TRACK_NAMES.contains(&n.as_str())));
+            .filter(|n| !is_default_name(n))
+            .or_else(|| t.handler_name.clone().filter(|n| !is_default_name(n)));
         Track {
             index: k,
             id: t.id as u64,
@@ -757,7 +911,7 @@ impl Mp4Demuxer {
             alpha_config: entry.alpha_config.clone(),
             timebase: tb,
             duration,
-            samples: Some(s.index.n as u64),
+            samples: (!self.fragmented || self.scan_done).then_some(s.index.n as u64),
             video,
             audio,
             language: t.language.clone(),
@@ -776,11 +930,12 @@ impl Mp4Demuxer {
             let d = self.traks[k].media_duration;
             return (d > 0).then_some(d.min(i64::MAX as u64) as i64);
         }
+        let end_dts = s.index.end_dts.max(s.end_hint.unwrap_or(0));
         if s.edits.is_identity() {
-            return Some(s.index.end_dts);
+            return Some(end_dts);
         }
         let (start, _) = s.edits.map(s.edits.first_media());
-        let rest = s.index.end_dts - s.edits.first_media().max(s.index.dts(0));
+        let rest = end_dts - s.edits.first_media().max(s.index.dts(0));
         Some(start + rest.max(0))
     }
 
@@ -788,6 +943,7 @@ impl Mp4Demuxer {
     fn read_chapter_tracks(&mut self) {
         let ids: Vec<u32> = self.traks.iter().flat_map(|t| t.chapters.iter().copied()).collect();
         let Some(k) = ids.iter().find_map(|id| self.st.iter().position(|s| s.id == *id)) else { return };
+        self.ensure_full(k);
         let mut chapters = Vec::new();
         let n = self.st[k].index.n.min(1000);
         let mut c = self.st[k].index.cursor(0);
@@ -930,14 +1086,21 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read(&mut self) -> Result<Option<Packet>> {
+        for k in 0..self.st.len() {
+            if self.st[k].selected && !self.st[k].full {
+                self.ensure_full(k);
+            }
+        }
         loop {
             let Some(k) = self.next_track() else {
-                if self.fragmented && self.scan_fragments()? {
-                    for k in 0..self.st.len() {
-                        self.tracks[k].samples = Some(self.st[k].index.n as u64);
-                        self.tracks[k].duration = self.track_duration(k);
+                if self.fragmented {
+                    let before = self.scan_pos;
+                    let more = self.scan_fragments(1)?;
+                    self.refresh_fragment_tracks();
+                    // More samples, or more of the file still to look through.
+                    if more || (!self.scan_done && !self.scan_waiting && self.scan_pos > before) {
+                        continue;
                     }
-                    continue;
                 }
                 return Ok(None);
             };
@@ -971,14 +1134,16 @@ impl Demuxer for Mp4Demuxer {
             }
             let end = smp.offset.saturating_add(size);
             if self.len.is_some_and(|l| end > l) && self.current_len().is_some_and(|l| end > l) {
-                let msg = if self.fragmented || self.cut_short {
+                // A fragmented file cut inside a sample is still being written (or stopped).
+                let growing = self.fragmented && (self.scan_waiting || smp.offset < self.len.unwrap_or(0));
+                let msg = if growing || self.cut_short {
                     "the file is cut short: reading stopped at the last whole sample"
                 } else {
                     "samples placed past the end of the file were skipped"
                 };
                 self.warn(msg.into());
-                if self.fragmented {
-                    // A growing file: come back to this sample later.
+                if growing {
+                    // A file still being written: come back to this sample later.
                     let s = &mut self.st[k];
                     s.cur = s.index.cursor(s.cur.i - count);
                     return Ok(None);
@@ -1010,6 +1175,15 @@ impl Demuxer for Mp4Demuxer {
         if track >= self.st.len() {
             return Err(Error::Invalid(format!("no track {track}")));
         }
+        for k in 0..self.st.len() {
+            if k == track || self.st[k].selected {
+                self.ensure_full(k);
+            }
+        }
+        if self.fragmented {
+            let ns = self.tracks[track].timebase.to_ns(ts);
+            self.scan_until(ns.saturating_add(1_000_000_000))?;
+        }
         let pts = self.seek_track(track, ts, mode);
         let ns = self.tracks[track].timebase.to_ns(pts);
         for k in 0..self.st.len() {
@@ -1028,4 +1202,30 @@ impl Demuxer for Mp4Demuxer {
     fn warnings(&self) -> Vec<String> {
         self.warnings.clone()
     }
+}
+
+/// The largest `moof` offset a `mfra` box's `tfra`s list.
+fn last_moof_from_mfra(mfra: &[u8]) -> Option<u64> {
+    let mut best = None;
+    for b in children(mfra).filter(|b| &b.kind == b"tfra") {
+        let mut r = Buf::new(b.body);
+        let Some((v, _)) = r.version_flags() else { continue };
+        let (Some(_id), Some(sizes), Some(n)) = (r.u32(), r.u32(), r.u32()) else { continue };
+        let extra = ((sizes >> 4) & 3) as usize + ((sizes >> 2) & 3) as usize + (sizes & 3) as usize + 3;
+        for _ in 0..n {
+            let off = if v == 1 {
+                r.u64();
+                r.u64()
+            } else {
+                r.u32();
+                r.u32().map(|x| x as u64)
+            };
+            let Some(off) = off else { break };
+            if r.skip(extra).is_none() {
+                break;
+            }
+            best = Some(best.map_or(off, |b: u64| b.max(off)));
+        }
+    }
+    best
 }

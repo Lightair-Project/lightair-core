@@ -38,8 +38,15 @@ pub(super) struct EditMap {
 }
 
 impl EditMap {
-    /// Builds the map; `warn` gets what was approximated.
-    pub fn new(entries: &[Entry], movie: Timebase, track: Timebase, warn: &mut dyn FnMut(String)) -> EditMap {
+    /// Builds the map; `warn` gets what was approximated. Without `rates` (sound), segments
+    /// play at normal speed whatever rate they state.
+    pub fn new(
+        entries: &[Entry],
+        movie: Timebase,
+        track: Timebase,
+        rates: bool,
+        warn: &mut dyn FnMut(String),
+    ) -> EditMap {
         let mut segs: Vec<Segment> = Vec::new();
         let mut pres: i64 = 0;
         let mut open_end = false;
@@ -59,7 +66,12 @@ impl EditMap {
                 pres = pres.saturating_add(dur);
                 continue;
             }
-            let rate = e.rate as i64;
+            let rate = if rates || e.rate == 65536 {
+                e.rate as i64
+            } else {
+                warn("a speed change in a sound track's edit list is played at normal speed".into());
+                65536
+            };
             // A zero duration on the last edit means "to the end" (fragmented files).
             let to_end = e.duration == 0 && k + 1 == n;
             let media_len = (dur as i128 * rate as i128 / 65536) as i64;
