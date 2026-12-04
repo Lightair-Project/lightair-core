@@ -22,6 +22,7 @@ use objc2_core_audio_types::{
     AudioFormatListItem, AudioStreamBasicDescription, AudioStreamPacketDescription,
     kAudioChannelLayoutTag_UseChannelBitmap, kAudioFormatAC3, kAudioFormatAppleLossless, kAudioFormatEnhancedAC3,
     kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
+    kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2,
 };
 
 use crate::decode::{AudioDecoder, AudioFrame};
@@ -91,9 +92,7 @@ pub(super) fn open(track: &Track) -> Result<Box<dyn AudioDecoder>> {
         rate: input.mSampleRate.round() as u32,
         channels: channels as u16,
         timebase: track.timebase,
-        // AudioToolbox's AC-3 decoders leave out the 256 samples of delay a decoder has (and
-        // the stream's priming counts on): their first sample is the stream's 256th
-        skipped: if matches!(track.codec, Codec::Ac3 | Codec::Eac3) { 256 } else { 0 },
+        offset: decoder_offset(&track.codec, input.mFormatID),
         next: None,
         ready: VecDeque::new(),
         out: vec![0.0; 8192 * channels as usize],
@@ -115,6 +114,20 @@ pub(super) fn open(track: &Track) -> Result<Box<dyn AudioDecoder>> {
         decoder.wave_order(channels);
     }
     Ok(Box::new(decoder))
+}
+
+/// How far the system decoder's output is shifted against the stream's timeline (which the
+/// priming in the container counts in), in output samples; measured against the source.
+/// - AC-3, E-AC-3: the decoders leave out the 256 samples of delay the format has, so their
+///   first sample is the stream's 256th.
+/// - HE-AAC (v1 and v2): the SBR decoder adds 962 samples of delay (481 at the core rate) that
+///   the priming doesn't include.
+fn decoder_offset(codec: &Codec, decoded: u32) -> i64 {
+    match codec {
+        Codec::Ac3 | Codec::Eac3 => 256,
+        Codec::Aac if decoded == kAudioFormatMPEG4AAC_HE || decoded == kAudioFormatMPEG4AAC_HE_V2 => -962,
+        _ => 0,
+    }
 }
 
 /// Whether the system has a decoder for the format.
@@ -234,8 +247,9 @@ pub struct AppleAudioDecoder {
     rate: u32,
     channels: u16,
     timebase: Timebase,
-    /// Samples at the start of the stream the system's decoder doesn't output.
-    skipped: i64,
+    /// Where the decoder's first sample falls against the stream's timeline, in samples at
+    /// `rate` (see [`decoder_offset`]).
+    offset: i64,
     /// Where the next decoded sample falls, in samples at `rate`: from the first packet after a
     /// reset, then counted, and taken from a packet again when they disagree (a gap).
     next: Option<i64>,
@@ -297,7 +311,7 @@ impl AppleAudioDecoder {
             end,
         };
         if let Some(pts) = pts {
-            let at = self.timebase.rescale(pts, Timebase::per_second(self.rate)) + self.skipped;
+            let at = self.timebase.rescale(pts, Timebase::per_second(self.rate)) + self.offset;
             match self.next {
                 // within a millisecond: the same run, counted on
                 Some(n) if (n - at).abs() <= self.rate as i64 / 1000 => {}

@@ -65,6 +65,9 @@ const WAIT_LIMIT: Duration = Duration::from_secs(2);
 /// Opens a decoder for `track`, or says why VideoToolbox can't decode it.
 pub(super) fn open(track: &Track, options: VideoOptions) -> Result<Box<dyn VideoDecoder>> {
     let video = track.video.as_ref().ok_or_else(|| Error::Invalid("a video track without a picture".into()))?;
+    let mut video = video.clone();
+    video.alpha |= track.alpha_config.is_some() || (track.codec == Codec::Hevc && hvcc_has_alpha(&track.config));
+    let video = &video;
     let codec = codec_type(&track.codec).ok_or_else(|| Error::NoDecoder(track.codec.name()))?;
     register_decoders(codec);
     let annex_b = matches!(track.codec, Codec::H264 | Codec::Hevc) && track.config.is_empty();
@@ -162,6 +165,73 @@ fn output_format(codec: &Codec, video: &VideoInfo, options: VideoOptions) -> u32
         (false, _, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         (false, _, true) => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     }
+}
+
+/// Whether an `hvcC` record describes an alpha layer in the same track: an
+/// `alpha_channel_info` SEI (payload 165) or a parameter set of a second layer among its NAL
+/// units (how VideoToolbox's encoder writes HEVC with alpha, without an `lhvC`).
+fn hvcc_has_alpha(hvcc: &[u8]) -> bool {
+    let Some(&arrays) = hvcc.get(22) else {
+        return false;
+    };
+    let mut o = 23;
+    for _ in 0..arrays {
+        let Some(head) = hvcc.get(o..o + 3) else {
+            return false;
+        };
+        let kind = head[0] & 0x3f;
+        let count = u16::from_be_bytes([head[1], head[2]]);
+        o += 3;
+        for _ in 0..count {
+            let Some(len) = hvcc.get(o..o + 2).map(|l| u16::from_be_bytes([l[0], l[1]]) as usize) else {
+                return false;
+            };
+            let Some(nal) = hvcc.get(o + 2..o + 2 + len) else {
+                return false;
+            };
+            o += 2 + len;
+            if nal.len() < 3 {
+                continue;
+            }
+            let layer = ((nal[0] & 1) << 5) | (nal[1] >> 3);
+            if matches!(kind, 33 | 34) && layer > 0 {
+                return true;
+            }
+            if kind == 39 && sei_has(&nal[2..], 165) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether an SEI NAL unit's payloads (after its two-byte header) include `wanted` (emulation
+/// prevention ignored: the types and sizes read here don't contain it in practice).
+fn sei_has(mut b: &[u8], wanted: u32) -> bool {
+    fn number(b: &mut &[u8]) -> Option<u32> {
+        let mut v = 0u32;
+        loop {
+            let (&x, rest) = b.split_first()?;
+            *b = rest;
+            v += x as u32;
+            if x != 0xff {
+                return Some(v);
+            }
+        }
+    }
+    while b.first().is_some_and(|&x| x != 0x80) {
+        let (Some(kind), Some(size)) = (number(&mut b), number(&mut b)) else {
+            return false;
+        };
+        if kind == wanted {
+            return true;
+        }
+        let Some(rest) = b.get(size as usize..) else {
+            return false;
+        };
+        b = rest;
+    }
+    false
 }
 
 /// A frame sent and not yet back.
@@ -674,6 +744,11 @@ fn format_description(
     }
     if c.full_range {
         keys.push(unsafe { kCMFormatDescriptionExtension_FullRangeVideo });
+        values.push(as_type(CFBoolean::new(true)));
+    }
+    if video.alpha && matches!(track.codec, Codec::Hevc) {
+        // without it the decoder leaves the alpha layer out
+        keys.push(unsafe { objc2_core_media::kCMFormatDescriptionExtension_ContainsAlphaChannel });
         values.push(as_type(CFBoolean::new(true)));
     }
     if matches!(track.codec, Codec::ProRes(_)) {
