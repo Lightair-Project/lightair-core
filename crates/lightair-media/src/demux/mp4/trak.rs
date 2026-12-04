@@ -49,8 +49,10 @@ pub(super) fn parse(moov: &Bytes, trak: &[u8], qt: bool, warn: &mut dyn FnMut(St
     b.skip(4)?;
     b.skip(if v == 1 { 8 } else { 4 })?;
     b.skip(8 + 2 + 2 + 2 + 2)?;
-    let m = [b.i32()?, b.i32()?, b.i32()?, b.i32()?];
-    b.skip(5 * 4)?;
+    // the matrix is stored a, b, u, c, d, v, x, y, w: the turn and mirror are a, b, c, d
+    let (ma, mb, _u, mc, md) = (b.i32()?, b.i32()?, b.i32()?, b.i32()?, b.i32()?);
+    let m = [ma, mb, mc, md];
+    b.skip(4 + 3 * 4)?;
     let tw = b.u32().unwrap_or(0);
     let th = b.u32().unwrap_or(0);
 
