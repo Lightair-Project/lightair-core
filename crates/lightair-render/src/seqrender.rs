@@ -1151,12 +1151,6 @@ impl SequenceRenderer {
         }
     }
 
-    /// The sound of the whole sequence as an FFmpeg filter over `inputs` (in order, from input
-    /// 1), or `None` when nothing makes a sound.
-    pub fn mix(&self) -> (Vec<PathBuf>, Option<String>) {
-        mix_of(self.seq())
-    }
-
     /// Renders the sequence into `out`. `progress(fraction)` returns false to stop.
     pub fn export(
         &mut self,
@@ -1169,7 +1163,14 @@ impl SequenceRenderer {
         crate::sound::prepare(self.seq())?;
         self.zero_copy = false;
         self.set_preview(None);
-        let (inputs, mix) = self.mix();
+        // its sound, mixed into a WAV the encoder reads
+        let sound = if codec == Codec::Gif {
+            None
+        } else {
+            crate::sound::out::into_cache(self.seq(), (0, total), crate::sound::out::Format::MIX, None)?
+        };
+        let _gone = Removed(sound.clone());
+        let (inputs, mix) = crate::sound::out::encoder_input(sound.as_deref());
         let mut enc = Encoder::start_with(out, self.seq.size, self.fps, codec, &inputs, &[], None, mix.as_deref())?;
         let mut failed = None;
         let mut stopped = false;
@@ -1216,31 +1217,10 @@ impl SequenceRenderer {
         let project_fps = self.fps;
         let fps = settings.fps_for(project_fps);
         self.fps = fps;
-        let (inputs, mix) = self.mix();
-        // the sound of the same stretch of time
-        // (the mix ends in `[aout]`: that becomes `[amix]`, trimmed into `[aout]`)
-        let mix = mix.map(|m| {
-            let body = m.strip_suffix("[aout]").unwrap_or(&m);
-            format!(
-                "{body}[amix];[amix]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[aout]",
-                start as f64 / 1000.0,
-                end as f64 / 1000.0
-            )
-        });
-        // brought to a loudness: the stretch made exactly into a WAV, which is all the sound
-        let target = settings.loudness.lufs().filter(|_| settings.audio.is_some() && settings.container.has_audio());
-        let loud = match (target, &mix) {
-            (Some(target), Some(_)) => {
-                let lossy = settings.audio.is_some_and(|a| a.lossy());
-                let ceiling = if lossy { crate::loudness::LOSSY_CEILING_DB } else { crate::loudness::CEILING_DB };
-                crate::sound::normalized_mix(self.seq(), (start, end), target, ceiling)?.map(|(wav, _)| wav)
-            }
-            _ => None,
-        };
-        let (inputs, mix) = match &loud {
-            Some(wav) => (vec![wav.clone()], Some("[1:a]anull[aout]".to_string())),
-            None => (inputs, mix),
-        };
+        // the sound of the same stretch of time, as the export asks for it (its rate, channels
+        // and loudness), mixed into a WAV the encoder reads
+        let loud = crate::sound::out::for_export(self.seq(), (start, end), settings)?;
+        let (inputs, mix) = crate::sound::out::encoder_input(loud.as_deref());
         // the captions as subtitles: in the file (through a SubRip file in the cache), beside it
         let cues =
             if settings.subtitles.is_off() { Vec::new() } else { crate::subtitles::cues(&self.seq, (start, end)) };
@@ -1319,7 +1299,20 @@ impl SequenceRenderer {
     }
 }
 
-pub use crate::sound::{mix_of, sound_to};
+#[doc(hidden)]
+pub use crate::sound::mix_of;
+pub use crate::sound::sound_to;
+
+/// A file removed when this goes.
+struct Removed(Option<PathBuf>);
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

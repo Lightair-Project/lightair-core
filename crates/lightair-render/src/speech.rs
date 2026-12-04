@@ -64,23 +64,17 @@ pub fn transcribe(audio: &[PathBuf], model: &Path) -> Result<Transcript, SpeechE
     if !model.is_file() {
         return Err(SpeechError::NoModel);
     }
-    let ffmpeg = crate::media::ffmpeg().map_err(|e| SpeechError::Failed(e.to_string()))?;
     let dir = std::env::temp_dir().join(format!("lightair-speech-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| SpeechError::Failed(e.to_string()))?;
-    // whisper takes 16 kHz mono
-    let wav = dir.join("speech.wav");
-    let mut mix = media::command(ffmpeg);
-    mix.args(["-v", "error", "-y"]);
-    for a in audio {
-        mix.arg("-i").arg(a);
-    }
-    if audio.len() > 1 {
-        mix.args(["-filter_complex", &format!("amix=inputs={}:normalize=0", audio.len())]);
-    }
-    let ok = mix.args(["-ac", "1", "-ar", "16000"]).arg(&wav).status().is_ok_and(|s| s.success());
-    if !ok {
-        return Err(SpeechError::Failed("couldn't read the audio".into()));
-    }
+    // whisper takes 16 kHz mono: a file that's that already goes as it is
+    let wav = match audio {
+        [one] if is_speech_wav(one) => one.clone(),
+        _ => {
+            let wav = dir.join("speech.wav");
+            speech_input(audio, &wav).map_err(|e| SpeechError::Failed(format!("couldn't read the audio: {e}")))?;
+            wav
+        }
+    };
     let base = dir.join("speech");
     let out = media::command(whisper)
         .arg("-m")
@@ -98,6 +92,70 @@ pub fn transcribe(audio: &[PathBuf], model: &Path) -> Result<Transcript, SpeechE
     let json = std::fs::read(base.with_extension("json")).map_err(|e| SpeechError::Failed(e.to_string()))?;
     let _ = std::fs::remove_dir_all(&dir);
     parse(&json).ok_or_else(|| SpeechError::Failed("whisper's answer couldn't be read".into()))
+}
+
+/// Whether `path` is a WAV at 16 kHz mono (what whisper takes).
+fn is_speech_wav(path: &Path) -> bool {
+    hound::WavReader::open(path).is_ok_and(|r| r.spec().sample_rate == 16_000 && r.spec().channels == 1)
+}
+
+/// Files' sound added together into `out`, a 16 kHz mono 16-bit WAV: each read through the
+/// media backend ten seconds at a time, mixed down to mono, its rate changed by the sinc
+/// resampler. As long as the longest.
+fn speech_input(audio: &[PathBuf], out: &Path) -> Result<(), crate::media::MediaError> {
+    use crate::sound::RATE;
+    use crate::sound::resample::{Quality, Resample};
+    const TO: u32 = 16_000;
+    let spec =
+        hound::WavSpec { channels: 1, sample_rate: TO, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let wav_err = |e: hound::Error| crate::media::MediaError::Failed(e.to_string());
+    let mut w = hound::WavWriter::create(out, spec).map_err(wav_err)?;
+    let write = |w: &mut hound::WavWriter<_>, v: &[f32]| -> Result<(), crate::media::MediaError> {
+        for s in v {
+            w.write_sample((s * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16).map_err(wav_err)?;
+        }
+        Ok(())
+    };
+    let n = 10 * RATE as usize;
+    let mut r = Resample::new(RATE, TO, 1, Quality::Best);
+    let mut open: Vec<bool> = vec![true; audio.len()];
+    let (mut frames, mut window, mut made) = (0u64, 0u64, Vec::new());
+    while open.iter().any(|o| *o) {
+        let mut mono = vec![0f32; n];
+        let mut longest = 0;
+        for (f, o) in audio.iter().zip(open.iter_mut()).filter(|(_, o)| **o) {
+            let read = match crate::sound::decode_range(f, None, RATE, 2, window * n as u64, n) {
+                Ok(v) => v,
+                // the first piece can't be read: the file can't
+                Err(e) if window == 0 => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            for (m, s) in mono.iter_mut().zip(read.as_chunks::<2>().0) {
+                *m += 0.5 * (s[0] + s[1]);
+            }
+            longest = longest.max(read.len() / 2);
+            *o = read.len() / 2 == n;
+        }
+        mono.truncate(longest);
+        frames += longest as u64;
+        r.push(&mono, &mut made);
+        write(&mut w, &made)?;
+        made.clear();
+        window += 1;
+    }
+    // the resampler's last samples, through silence after
+    let want = frames * TO as u64 / RATE as u64;
+    let zeros = vec![0f32; 1024];
+    let mut stuck = 0;
+    while r.made() < want && stuck < 64 {
+        let before = r.made();
+        r.push(&zeros, &mut made);
+        stuck = if r.made() == before { stuck + 1 } else { 0 };
+    }
+    let given = r.made() - (made.len() as u64);
+    made.truncate(want.saturating_sub(given) as usize);
+    write(&mut w, &made)?;
+    w.finalize().map_err(wav_err)
 }
 
 /// whisper.cpp's JSON (`-oj` with a word per segment) as a transcript.

@@ -4,13 +4,13 @@
 //! opening above the threshold and closing 6 dB under it), through the clip's volume and its
 //! track's fader. Each stretch of speech is held over the gaps between words; the bed starts
 //! down before the first word (by the attack, so it's down when the word lands) and comes back
-//! up after the hold (over the release). The result is one gain curve, in dB, that the FFmpeg
-//! graph (through a gain track in the cache) and the Rust mix apply alike, and that can be
-//! written as a clip's volume keys.
+//! up after the hold (over the release). The result is one gain curve, in dB, that the mix
+//! ([`crate::mix`]) multiplies the ducked clips by, sample by sample, and that can be written as
+//! a clip's volume keys. Not a compressor keyed by the voices: the curve looks ahead, gives the
+//! same sound whichever moment a render starts at, and can be edited by hand.
 
 use std::hash::{Hash, Hasher};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::media::MediaError;
 use crate::sequence::{Clip, Ducking, SeqRef};
@@ -20,8 +20,6 @@ const STEP_MS: u64 = 10;
 /// The hysteresis: speech that's been heard goes on until the level falls this far under the
 /// threshold (dB).
 const HYSTERESIS_DB: f32 = 6.0;
-/// The gain track's rate (samples a second): the curve is smooth, the graph resamples it.
-pub const GAIN_RATE: u32 = 1_000;
 
 /// The gain the ducked clips get over time: dB at moments (timeline ms), in a straight line
 /// between them, 0 before the first and after the last.
@@ -138,7 +136,7 @@ fn speech_of(seq: SeqRef<'_>, t: &crate::sequence::Track, c: &Clip, d: &Ducking)
     // its level, through its volume and its track's fader
     let mut out = Vec::new();
     let (open_db, close_db) = (d.threshold_db, d.threshold_db - HYSTERESIS_DB);
-    for ((file, track), _) in crate::sound::sound_files(seq, t, c, false) {
+    for (file, track) in crate::sound::sound_files(seq, t, c) {
         let Ok(levels) = levels(&file, track) else { continue };
         let mut open: Option<u64> = None;
         let mut at = start;
@@ -193,46 +191,6 @@ pub fn levels(file: &Path, track: Option<u32>) -> Result<Vec<f32>, MediaError> {
     std::fs::write(&part, out.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
     std::fs::rename(part, kept)?;
     Ok(out)
-}
-
-/// The curve as a gain track the FFmpeg graph multiplies the ducked mix by: a mono WAV of the
-/// gain (a factor) at [`GAIN_RATE`], from 0 to `until_ms` (1 after the curve ends), in the cache.
-pub fn gain_track(curve: &DuckCurve, until_ms: u64) -> Result<PathBuf, MediaError> {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (t, d) in &curve.points {
-        t.hash(&mut h);
-        d.to_bits().hash(&mut h);
-    }
-    until_ms.hash(&mut h);
-    let path = crate::sound::cache().join(format!("duck-{:016x}.wav", h.finish()));
-    if path.is_file() {
-        return Ok(path);
-    }
-    std::fs::create_dir_all(crate::sound::cache())?;
-    let n = (until_ms * GAIN_RATE as u64 / 1000) as usize + 1;
-    let samples: Vec<f32> = (0..n).map(|i| curve.gain_at(i as f64 * 1000.0 / GAIN_RATE as f64)).collect();
-    let part = crate::sound::part_beside(&path);
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&part)?);
-    let data = (samples.len() * 4) as u32;
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + data).to_le_bytes())?;
-    f.write_all(b"WAVEfmt ")?;
-    f.write_all(&16u32.to_le_bytes())?;
-    f.write_all(&3u16.to_le_bytes())?;
-    f.write_all(&1u16.to_le_bytes())?;
-    f.write_all(&GAIN_RATE.to_le_bytes())?;
-    f.write_all(&(GAIN_RATE * 4).to_le_bytes())?;
-    f.write_all(&4u16.to_le_bytes())?;
-    f.write_all(&32u16.to_le_bytes())?;
-    f.write_all(b"data")?;
-    f.write_all(&data.to_le_bytes())?;
-    for s in &samples {
-        f.write_all(&s.to_le_bytes())?;
-    }
-    f.flush()?;
-    drop(f);
-    std::fs::rename(&part, &path)?;
-    Ok(path)
 }
 
 impl crate::sequence::SeqMut<'_> {

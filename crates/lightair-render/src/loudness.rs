@@ -50,7 +50,7 @@ pub const CEILING_DB: f32 = -1.0;
 pub const LOSSY_CEILING_DB: f32 = -1.5;
 
 /// How close to its target a normalised export lands (LU).
-pub const TOLERANCE_LU: f32 = 0.2;
+pub const TOLERANCE_LU: f32 = 0.1;
 
 /// What a measurement found. Loudness in LUFS (`None`: silence, or too short to say), peaks in
 /// dB (`f32::NEG_INFINITY`: silence).

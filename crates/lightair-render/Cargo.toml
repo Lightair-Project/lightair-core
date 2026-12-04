@@ -21,6 +21,9 @@ wgpu = "30"
 pollster = "0.4"
 cosmic-text = "0.19"
 tiny-skia = "0.11"
+# the sound: rate changes (exports, speech input, the player), WAV files
+rubato = { version = "5.1", default-features = false }
+hound = "3.5"
 
 [dev-dependencies]
 tempfile = "3"

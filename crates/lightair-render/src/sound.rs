@@ -1,18 +1,26 @@
-//! A sequence's sound (docs/plans/video-editor.md, phase 4): every clip's sound cut, sped,
-//! faded, shaped by its volume keys, through its track's fader and pan, and mixed (as an FFmpeg
-//! filter, for the export and the player), music ducked under voices as the sequence's ducking
-//! says, then the master fader; each clip's voice clean-up and effects chain (its own, then its
-//! track's) made offline by the audio engine and cached; loudness measured; waveforms.
+//! A sequence's sound (docs/plans/video-editor.md, phase 4): what each clip's sound comes from
+//! (its sources, through its voice clean-up and effects chain, its own then its track's, made
+//! offline by the audio engine and cached), decoding through the media backend, waveforms; the
+//! mix itself is [`crate::mix`]'s, delivered to exports and speech by [`out`], at other rates by
+//! [`resample`]; its loudness measured.
+
+pub mod out;
+pub mod resample;
+
+#[doc(hidden)]
+pub mod graph;
+#[doc(hidden)]
+pub use graph::{mix_of, stream};
 
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 use lightair_audio::dsp::Params;
 
-use crate::loudness::{Loudness, Meter, Normalize, TOLERANCE_LU};
+use crate::loudness::Loudness;
 use crate::media::{self, MediaError};
 use crate::sequence::{Clip, ClipEffect, MediaKind, SeqRef, Track, TrackKind, VoiceClean};
 
@@ -156,30 +164,26 @@ pub fn combine(peaks: &[&[f32]]) -> Vec<f32> {
     (0..n).map(|i| peaks.iter().map(|p| p.get(i).copied().unwrap_or(0.0)).sum::<f32>().min(1.0)).collect()
 }
 
-/// Writes interleaved stereo f32 as a WAV.
+/// Writes interleaved stereo f32 as a WAV (32-bit float).
 pub fn write_wav(out: &Path, stereo: &[f32], rate: u32) -> std::io::Result<()> {
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let data = (stereo.len() * 4) as u32;
-    let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + data).to_le_bytes())?;
-    f.write_all(b"WAVEfmt ")?;
-    f.write_all(&16u32.to_le_bytes())?;
-    // IEEE float, 2 channels
-    f.write_all(&3u16.to_le_bytes())?;
-    f.write_all(&2u16.to_le_bytes())?;
-    f.write_all(&rate.to_le_bytes())?;
-    f.write_all(&(rate * 8).to_le_bytes())?;
-    f.write_all(&8u16.to_le_bytes())?;
-    f.write_all(&32u16.to_le_bytes())?;
-    f.write_all(b"data")?;
-    f.write_all(&data.to_le_bytes())?;
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let io = |e: hound::Error| match e {
+        hound::Error::IoError(e) => e,
+        e => std::io::Error::other(e.to_string()),
+    };
+    let mut w = hound::WavWriter::create(out, spec).map_err(io)?;
     for s in stereo {
-        f.write_all(&s.to_le_bytes())?;
+        w.write_sample(*s).map_err(io)?;
     }
-    f.flush()
+    w.finalize().map_err(io)
 }
 
 /// The audio engine's effects a clip or a track can have (all made offline: ducking, which
@@ -460,64 +464,18 @@ pub struct SoundJob {
     pub file: PathBuf,
     pub track: Option<u32>,
     pub chain: Chain,
-    /// A ramped clip's piece of the source (through its chain, made first), stretched along its
-    /// speed curve with its pitch kept, for the FFmpeg graph (which can't vary its tempo). The
-    /// Rust mix stretches as it plays and needs none.
-    pub ramp: Option<Clip>,
 }
 
 impl SoundJob {
     /// Where its result goes.
     pub fn out(&self) -> PathBuf {
-        match &self.ramp {
-            Some(c) => ramp_path(&self.file, self.track, &self.chain, c),
-            None => processed_path(&self.file, self.track, &self.chain),
-        }
+        processed_path(&self.file, self.track, &self.chain)
     }
 
     /// Makes it.
     pub fn make(&self) -> Result<(), MediaError> {
-        let Some(c) = &self.ramp else { return process_track(&self.file, self.track, &self.chain, &self.out()) };
-        // from the chain's result when there is one
-        let (file, track) = if self.chain.is_empty() {
-            (self.file.clone(), self.track)
-        } else {
-            let made = processed_path(&self.file, self.track, &self.chain);
-            if !made.is_file() {
-                process_track(&self.file, self.track, &self.chain, &made)?;
-            }
-            (made, None)
-        };
-        let source = decode_track(&file, track, RATE, 2)?;
-        let out = self.out();
-        let part = part_beside(&out);
-        write_wav(&part, &crate::mix::stretch_clip(&source, c, RATE), RATE)?;
-        std::fs::rename(&part, out)?;
-        Ok(())
+        process_track(&self.file, self.track, &self.chain, &self.out())
     }
-}
-
-/// Where a ramped clip's sound from one of a file's audio tracks (through `chain`) is kept:
-/// named by the file, the chain and the clip's piece and speed curve.
-pub fn ramp_path(file: &Path, track: Option<u32>, chain: &Chain, c: &Clip) -> PathBuf {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    processed_path(file, track, chain).hash(&mut h);
-    (c.in_ms, c.out_ms, c.speed.to_bits()).hash(&mut h);
-    serde_json::to_string(c.keys_of("speed")).unwrap_or_default().hash(&mut h);
-    cache().join(format!("ramp-{:016x}.wav", h.finish()))
-}
-
-/// FFmpeg's `atempo` stages for `speed` (each takes 0.5..100): halves until what's left is in
-/// range.
-fn tempo_chain(speed: f64) -> String {
-    let mut s = speed.clamp(crate::keys::SPEED_MIN as f64, crate::keys::SPEED_MAX as f64);
-    let mut out = Vec::new();
-    while s < 0.5 {
-        out.push("atempo=0.5".to_string());
-        s /= 0.5;
-    }
-    out.push(format!("atempo={s:.6}"));
-    out.join(",")
 }
 
 /// Where a sound comes from: a file, and which of its audio tracks (`None`: its first).
@@ -544,27 +502,20 @@ pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
 }
 
 /// What a clip's sound is played from: its sources, each run through its chain in place of it
-/// once that's been made (as it is until then). With `ramps`, a ramped clip's stretched sound
-/// in place of each once made (true beside it: it's the clip's whole sound, from its start).
-pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip, ramps: bool) -> Vec<(Source, bool)> {
+/// once that's been made (as it is until then).
+pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip) -> Vec<Source> {
     let files = sources(seq, c, t.kind == TrackKind::Video);
     let chain = Chain::of(t, c);
     files
         .into_iter()
         .map(|(f, s)| {
-            if ramps && c.speed_ramped() {
-                let made = ramp_path(&f, s, &chain, c);
-                if made.is_file() {
-                    return ((made, None), true);
-                }
-            }
             if !chain.is_empty() {
                 let made = processed_path(&f, s, &chain);
                 if made.is_file() {
-                    return ((made, None), false);
+                    return (made, None);
                 }
             }
-            ((f, s), false)
+            (f, s)
         })
         .collect()
 }
@@ -614,18 +565,7 @@ fn sounds_to_make_at(seq: SeqRef<'_>, depth: u8, out: &mut Vec<SoundJob>) {
             continue;
         }
         for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
-            let job = SoundJob { file, track, chain: chain.clone(), ramp: None };
-            if !job.out().is_file() && !out.iter().any(|j| j.out() == job.out()) {
-                out.push(job);
-            }
-        }
-    }
-    // ramped clips' stretched sound, after the chains they're made from
-    for (t, c) in sounding(seq).filter(|(_, c)| c.speed_ramped()) {
-        let c: &Clip = &c;
-        let chain = Chain::of(t, c);
-        for (file, track) in sources(seq, c, t.kind == TrackKind::Video) {
-            let job = SoundJob { file, track, chain: chain.clone(), ramp: Some(c.clone()) };
+            let job = SoundJob { file, track, chain: chain.clone() };
             if !job.out().is_file() && !out.iter().any(|j| j.out() == job.out()) {
                 out.push(job);
             }
@@ -641,403 +581,22 @@ pub fn prepare(seq: SeqRef<'_>) -> Result<(), MediaError> {
     Ok(())
 }
 
-/// A clip's volume over its own time `t` (seconds from its start) as an FFmpeg expression.
-fn volume_expr(c: &Clip) -> String {
-    let k = &c.volume_keys;
-    if k.is_empty() {
-        return format!("{:.4}", c.volume);
-    }
-    let mut e = format!("{:.4}", k[k.len() - 1].volume);
-    for i in (0..k.len() - 1).rev() {
-        let (a, b) = (&k[i], &k[i + 1]);
-        let (ta, tb) = (a.at_ms as f64 / 1000.0, b.at_ms as f64 / 1000.0);
-        e = format!(
-            "if(lt(t,{tb:.3}),{:.4}+({:.4})*(max(t,{ta:.3})-{ta:.3})/{:.3},{e})",
-            a.volume,
-            b.volume - a.volume,
-            (tb - ta).max(0.001)
-        );
-    }
-    e
-}
-
-/// The sound of the whole sequence as an FFmpeg filter over `inputs` (in order, from input
-/// 1), or `None` when nothing makes a sound.
-pub fn mix_of(seq: SeqRef<'_>) -> (Vec<PathBuf>, Option<String>) {
-    mix_of_at(seq, 0)
-}
-
-/// A compound's mix put inside another's: its inputs numbered from after `base`, its labels
-/// given `prefix` (so its `[aout]` is `[<prefix>aout]`).
-fn relabel(graph: &str, base: usize, prefix: &str) -> String {
-    let mut out = String::with_capacity(graph.len() + 64);
-    let mut rest = graph;
-    while let Some(i) = rest.find('[') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let Some(j) = after.find(']') else {
-            out.push_str(&rest[i..]);
-            return out;
-        };
-        let label = &after[..j];
-        match label.split_once(':') {
-            // an input: `[3:a]`, `[3:a:1]`
-            Some((n, tail)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => {
-                let n: usize = n.parse().unwrap_or(0);
-                out.push_str(&format!("[{}:{tail}]", n + base));
-            }
-            _ => out.push_str(&format!("[{prefix}{label}]")),
-        }
-        rest = &after[j + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn mix_of_at(seq: SeqRef<'_>, depth: u8) -> (Vec<PathBuf>, Option<String>) {
-    let mut inputs: Vec<PathBuf> = Vec::new();
-    let mut parts = Vec::new();
-    // compounds' own mixes, which parts read
-    let mut nested: Vec<String> = Vec::new();
-    // which parts are turned down under the others
-    let mut ducked: Vec<bool> = Vec::new();
-    for (t, c) in sounding(seq) {
-        let c: &Clip = &c;
-        // a compound clip's sound: its compound's mix, read as a file's sound would be
-        let mut feeds: Vec<(String, bool)> = Vec::new();
-        if let Some(id) = c.compound {
-            if let Some(n) = seq.nested(id).filter(|_| depth < 8)
-                && let (more, Some(graph)) = mix_of_at(n, depth + 1)
-            {
-                let prefix = format!("n{}_", nested.len());
-                nested.push(relabel(&graph, inputs.len(), &prefix));
-                inputs.extend(more);
-                feeds.push((format!("[{prefix}aout]"), false));
-            }
-        } else {
-            for ((f, track), ramped) in sound_files(seq, t, c, true) {
-                inputs.push(f);
-                let pick = track.map_or(String::new(), |n| format!(":{n}"));
-                feeds.push((format!("[{}:a{pick}]", inputs.len()), ramped));
-            }
-        }
-        for (feed, ramped) in feeds {
-            let len = c.len_ms() as f64 / 1000.0;
-            // a ramp made: the clip's sound from its start, as it plays; not made yet: at its
-            // average speed, so it fits
-            let (from, to, tempo) = if ramped {
-                (0.0, len, "anull".to_string())
-            } else if c.speed_ramped() {
-                let avg = (c.out_ms - c.in_ms) as f64 / c.len_ms().max(1) as f64;
-                (c.in_ms as f64 / 1000.0, c.out_ms as f64 / 1000.0, tempo_chain(avg))
-            } else {
-                (c.in_ms as f64 / 1000.0, c.out_ms as f64 / 1000.0, tempo_chain(c.speed as f64))
-            };
-            let mut shape = format!("volume='{}':eval=frame", volume_expr(c));
-            if c.fade_in_ms > 0 {
-                shape.push_str(&format!(",afade=t=in:st=0:d={:.3}", c.fade_in_ms as f64 / 1000.0));
-            }
-            if c.fade_out_ms > 0 {
-                let d = (c.fade_out_ms as f64 / 1000.0).min(len);
-                shape.push_str(&format!(",afade=t=out:st={:.3}:d={d:.3}", len - d));
-            }
-            // its track's fader and pan
-            let g = t.gain();
-            if (g - 1.0).abs() > 1e-6 {
-                shape.push_str(&format!(",volume={g:.6}"));
-            }
-            if t.pan != 0.0 {
-                let (l, r) = t.balance();
-                shape.push_str(&format!(",aformat=channel_layouts=stereo,pan=stereo|c0={l:.4}*c0|c1={r:.4}*c1"));
-            }
-            parts.push(format!(
-                "{feed}atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,{tempo},{shape},adelay={}|{}[s{}]",
-                c.start_ms,
-                c.start_ms,
-                parts.len()
-            ));
-            ducked.push(c.duck);
-        }
-    }
-    if parts.is_empty() {
-        return (inputs, None);
-    }
-    // the compounds' mixes first, then the parts that read them
-    let body: String = nested.iter().chain(&parts).cloned().collect::<Vec<_>>().join(";");
-    let labels = |pick: &dyn Fn(bool) -> bool| -> (String, usize) {
-        let l: Vec<String> = (0..parts.len()).filter(|k| pick(ducked[*k])).map(|k| format!("[s{k}]")).collect();
-        (l.concat(), l.len())
-    };
-    let (voices, nv) = labels(&|d| !d);
-    let (music, nm) = labels(&|d| d);
-    // the music down by the ducking curve while someone speaks: multiplied by its gain track
-    let duck =
-        (nv > 0 && nm > 0).then(|| crate::duck::curve(seq)).flatten().and_then(|c| {
-            match crate::duck::gain_track(&c, seq.duration_ms() + 1_000) {
-                Ok(path) => Some(path),
-                Err(e) => {
-                    tracing::warn!("ducking: {e}");
-                    None
-                }
-            }
-        });
-    let f = match duck {
-        Some(track) => {
-            inputs.push(track);
-            let g = inputs.len();
-            format!(
-                "{body};{voices}amix=inputs={nv}:normalize=0:dropout_transition=0[vmix];{music}amix=inputs={nm}:normalize=0:dropout_transition=0,aformat=sample_fmts=fltp:sample_rates={RATE}:channel_layouts=stereo[music];[{g}:a]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=mono,pan=stereo|c0=c0|c1=c0[gain];[music][gain]amultiply[ducked];[vmix][ducked]amix=inputs=2:normalize=0:dropout_transition=0[aout]"
-            )
-        }
-        None => {
-            let (all, n) = labels(&|_| true);
-            format!("{body};{all}amix=inputs={n}:normalize=0:dropout_transition=0[aout]")
-        }
-    };
-    // the master fader; then timestamps counted by samples from 0 (a sped part's leave the
-    // ducked branch's off, and a trim or a seek after the mix goes by them)
-    let master = if seq.master_db != 0.0 { format!("volume={:.3}dB,", seq.master_db) } else { String::new() };
-    let f = format!("{}[premaster];[premaster]{master}asetpts=N/SR/TB[aout]", f.strip_suffix("[aout]").unwrap_or(&f));
-    (inputs, Some(f))
-}
-
-/// FFmpeg reading the sequence's sound, its mix at `[aout]`; `None` if it has none.
-fn mixing(seq: SeqRef<'_>) -> Result<Option<Command>, MediaError> {
-    let (inputs, mix) = mix_of(seq);
-    let Some(mix) = mix else { return Ok(None) };
-    let mut cmd = media::command(media::ffmpeg()?);
-    cmd.args(["-v", "error", "-y"]);
-    for i in &inputs {
-        cmd.arg("-i").arg(i);
-    }
-    // the inputs are numbered from 1 in the mix (0 is the pictures, when exporting)
-    let f = (1..=inputs.len()).fold(mix, |f, n| f.replace(&format!("[{n}:a"), &format!("[{}:a", n - 1)));
-    cmd.args(["-filter_complex", &f, "-map", "[aout]"]);
-    Ok(Some(cmd))
-}
-
-/// The sequence's sound alone, mixed into `out` (a WAV, 16 kHz mono, for speech). False if it
-/// has none.
+/// The sequence's sound alone, mixed into `out`: a WAV, 16 kHz mono 16-bit, what speech
+/// recognition takes. False if it has none.
 pub fn sound_to(seq: SeqRef<'_>, out: &Path) -> Result<bool, MediaError> {
     prepare(seq)?;
-    let Some(mut cmd) = mixing(seq)? else { return Ok(false) };
-    let ok = cmd.args(["-ac", "1", "-ar", "16000"]).arg(out).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    if ok { Ok(true) } else { Err(MediaError::Failed("couldn't mix the sound".into())) }
-}
-
-/// The sequence's sound from `from_ms`, as it's mixed: FFmpeg writing interleaved stereo f32 at
-/// `rate` to its stdout (for the player). Voices not yet cleaned play as they are.
-pub fn stream(seq: SeqRef<'_>, from_ms: u64, rate: u32) -> Result<Option<Child>, MediaError> {
-    let Some(mut cmd) = mixing(seq)? else { return Ok(None) };
-    cmd.args([
-        "-ss",
-        &format!("{:.3}", from_ms as f64 / 1000.0),
-        "-f",
-        "f32le",
-        "-ac",
-        "2",
-        "-ar",
-        &rate.to_string(),
-        "-",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    Ok(Some(cmd.spawn()?))
-}
-
-/// The sequence's mix over `from_ms..to_ms`, as FFmpeg makes it: interleaved stereo f32 at
-/// [`RATE`], handed to `each` in pieces. False when nothing in it makes a sound.
-fn read_mix(
-    seq: SeqRef<'_>,
-    (from_ms, to_ms): (u64, u64),
-    mut each: impl FnMut(&[f32]) -> Result<(), MediaError>,
-) -> Result<bool, MediaError> {
-    let Some(mut cmd) = mixing(seq)? else { return Ok(false) };
-    let to_ms = to_ms.min(seq.duration_ms()).max(from_ms);
-    cmd.args([
-        "-ss",
-        &format!("{:.3}", from_ms as f64 / 1000.0),
-        "-t",
-        &format!("{:.3}", (to_ms - from_ms) as f64 / 1000.0),
-        "-f",
-        "f32le",
-        "-ac",
-        "2",
-        "-ar",
-        &RATE.to_string(),
-        "-",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    let mut child = cmd.spawn()?;
-    let mut out = child.stdout.take().ok_or_else(|| MediaError::Failed("no sound".into()))?;
-    let mut buf = vec![0u8; 1 << 16];
-    let mut left: Vec<u8> = Vec::new();
-    loop {
-        let n = out.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        left.extend_from_slice(&buf[..n]);
-        let whole = left.len() / 8 * 8;
-        let samples: Vec<f32> = left[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        each(&samples)?;
-        left.drain(..whole);
-    }
-    child.wait()?;
+    let Some(mut sound) = out::SoundOut::new(seq, (0, seq.duration_ms()), out::Format::SPEECH, None)? else {
+        return Ok(false);
+    };
+    out::write(&mut sound, out, out::Samples::Int16)?;
     Ok(true)
 }
 
-/// The sequence's loudness over `from_ms..to_ms` as it's mixed (FFmpeg mixing, the meter here);
-/// `None` when nothing in it makes a sound. Sounds whose chain isn't made yet are measured as
-/// they play until then.
-pub fn loudness(seq: SeqRef<'_>, range: (u64, u64)) -> Result<Option<Loudness>, MediaError> {
-    let mut meter = Meter::new(RATE);
-    let any = read_mix(seq, range, |s| {
-        meter.push(s);
-        Ok(())
-    })?;
-    Ok(any.then(|| meter.loudness()))
-}
-
-/// A WAV of stereo f32 written as it comes, its sizes filled in at the end.
-struct WavWriter {
-    file: std::io::BufWriter<std::fs::File>,
-    samples: u64,
-}
-
-impl WavWriter {
-    fn create(path: &Path) -> std::io::Result<WavWriter> {
-        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        file.write_all(&[0u8; 44])?;
-        Ok(WavWriter { file, samples: 0 })
-    }
-
-    fn write(&mut self, stereo: &[f32]) -> std::io::Result<()> {
-        for v in stereo {
-            self.file.write_all(&v.to_le_bytes())?;
-        }
-        self.samples += stereo.len() as u64;
-        Ok(())
-    }
-
-    fn finish(self) -> std::io::Result<()> {
-        use std::io::Seek;
-        let data = (self.samples * 4) as u32;
-        let mut f = self.file.into_inner().map_err(|e| e.into_error())?;
-        f.seek(std::io::SeekFrom::Start(0))?;
-        let mut h = Vec::with_capacity(44);
-        h.extend_from_slice(b"RIFF");
-        h.extend_from_slice(&(36 + data).to_le_bytes());
-        h.extend_from_slice(b"WAVEfmt ");
-        h.extend_from_slice(&16u32.to_le_bytes());
-        h.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
-        h.extend_from_slice(&2u16.to_le_bytes());
-        h.extend_from_slice(&RATE.to_le_bytes());
-        h.extend_from_slice(&(RATE * 8).to_le_bytes());
-        h.extend_from_slice(&8u16.to_le_bytes());
-        h.extend_from_slice(&32u16.to_le_bytes());
-        h.extend_from_slice(b"data");
-        h.extend_from_slice(&data.to_le_bytes());
-        f.write_all(&h)?;
-        f.flush()
-    }
-}
-
-/// The sequence's sound over `range` brought to `target` LUFS with its true peak under
-/// `ceiling_db`, written into a WAV in the cache (stereo f32 at [`RATE`], exactly the range):
-/// what an export with a loudness target encodes. The mix is read once into the cache, then
-/// turned up or down; when its peaks need the true-peak limiter, the result is measured and the
-/// gain made up by what the limiter took, until it lands within [`TOLERANCE_LU`] (at most five
-/// passes). `None` when it's silent. The WAV, and the loudness it ended at.
-pub fn normalized_mix(
-    seq: SeqRef<'_>,
-    range: (u64, u64),
-    target: f32,
-    ceiling_db: f32,
-) -> Result<Option<(PathBuf, Loudness)>, MediaError> {
-    std::fs::create_dir_all(cache())?;
-    let id = lightair_model::Id::new();
-    let raw = cache().join(format!("mix-{id}.f32"));
-    let wav = cache().join(format!("loud-{id}.wav"));
-    let result = (|| {
-        // the mix, once, measured as it's kept
-        let mut meter = Meter::new(RATE);
-        let mut keep = std::io::BufWriter::new(std::fs::File::create(&raw)?);
-        let any = read_mix(seq, range, |s| {
-            meter.push(s);
-            for v in s {
-                keep.write_all(&v.to_le_bytes())?;
-            }
-            Ok(())
-        })?;
-        keep.flush()?;
-        drop(keep);
-        let Some(mut n) = meter.loudness().normalize_under(target, ceiling_db).filter(|_| any) else {
-            return Ok(None);
-        };
-        let frames = (std::fs::metadata(&raw)?.len() / 8) as usize;
-        let mut ended = meter.loudness();
-        for _ in 0..5 {
-            ended = write_normalized(&raw, frames, n, &wav)?;
-            let Some(now) = ended.integrated else { break };
-            if !n.limit || (target - now).abs() <= TOLERANCE_LU {
-                break;
-            }
-            n.gain_db = (n.gain_db + target - now).clamp(-40.0, 60.0);
-        }
-        Ok(Some((wav.clone(), ended)))
-    })();
-    let _ = std::fs::remove_file(&raw);
-    if !matches!(result, Ok(Some(_))) {
-        let _ = std::fs::remove_file(&wav);
-    }
-    result
-}
-
-/// `raw` (stereo f32, `frames` long) through `n` into the WAV `out`, measured as it's written.
-fn write_normalized(raw: &Path, frames: usize, n: Normalize, out: &Path) -> Result<Loudness, MediaError> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = std::fs::File::open(raw)?;
-    let mut read = |from: usize, count: usize| -> std::io::Result<Vec<f32>> {
-        file.seek(SeekFrom::Start(from as u64 * 8))?;
-        let mut bytes = vec![0u8; count * 8];
-        let mut got = 0;
-        while got < bytes.len() {
-            let k = file.read(&mut bytes[got..])?;
-            if k == 0 {
-                break;
-            }
-            got += k;
-        }
-        bytes.truncate(got / 8 * 8);
-        Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
-    };
-    let mut wav = WavWriter::create(out)?;
-    let mut meter = Meter::new(RATE);
-    let chunk = RATE as usize * 10;
-    let (lead_max, tail) = (RATE as usize * 3 / 10, crate::loudness::limiter_tail(RATE));
-    let mut at = 0;
-    while at < frames {
-        let count = chunk.min(frames - at);
-        let piece = if n.limit {
-            // a third of a second before, to settle it; its look-ahead after (silence past the end)
-            let lead = lead_max.min(at);
-            let mut v = read(at - lead, lead + count + tail)?;
-            v.resize((lead + count + tail) * 2, 0.0);
-            crate::loudness::limit(&v, n.gain(), n.ceiling_db, RATE, lead, count)
-        } else {
-            let g = n.gain();
-            read(at, count)?.into_iter().map(|v| v * g).collect()
-        };
-        meter.push(&piece);
-        wav.write(&piece)?;
-        at += count;
-    }
-    wav.finish()?;
-    Ok(meter.loudness())
+/// The sequence's loudness over `from_ms..to_ms` as it's mixed; `None` when nothing in it makes
+/// a sound. Sounds whose chain isn't made yet are measured as they play until then.
+pub fn loudness(seq: SeqRef<'_>, (from_ms, to_ms): (u64, u64)) -> Result<Option<Loudness>, MediaError> {
+    let to_ms = to_ms.min(seq.duration_ms()).max(from_ms);
+    Ok(crate::mix::Mix::new(seq, RATE)?.map(|m| m.loudness((from_ms, to_ms))))
 }
 
 #[cfg(test)]
