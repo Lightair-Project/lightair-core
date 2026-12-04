@@ -69,7 +69,13 @@ pub(super) fn open(track: &Track, options: VideoOptions) -> Result<Box<dyn Video
     video.alpha |= track.alpha_config.is_some() || (track.codec == Codec::Hevc && hvcc_has_alpha(&track.config));
     let video = &video;
     let codec = codec_type(&track.codec).ok_or_else(|| Error::NoDecoder(track.codec.name()))?;
+    if video.alpha && track.codec == Codec::Vp9 {
+        // VP9 alpha is a second VP9 stream per packet; the software decoder combines the two
+        return Err(Error::NoDecoder(track.codec.name()));
+    }
     register_decoders(codec);
+    // WebM and Matroska VP9 carry no `vpcC`: the session waits for the first key frame
+    let lazy_vp9 = track.codec == Codec::Vp9 && track.config.is_empty();
     let annex_b = matches!(track.codec, Codec::H264 | Codec::Hevc) && track.config.is_empty();
     let cv_format = output_format(&track.codec, video, options);
     let shared = Arc::new(Shared { state: Mutex::new(State::default()), changed: Condvar::new() });
@@ -89,8 +95,10 @@ pub(super) fn open(track: &Track, options: VideoOptions) -> Result<Box<dyn Video
         need_sync: false,
         parameter_sets: ParameterSets::default(),
         lead: 0,
+        lazy: lazy_vp9.then(|| Box::new((track.clone(), video.clone()))),
+        fallback: None,
     };
-    if !annex_b {
+    if !annex_b && !lazy_vp9 {
         let format = format_description(track, video, codec)?;
         decoder.start(format)?;
     }
@@ -330,6 +338,12 @@ pub struct AppleVideoDecoder {
     /// The most a packet's presentation time has come before its decode time (negative
     /// composition offsets).
     lead: i64,
+    /// A VP9 track with no configuration record: its session is made at the first key frame,
+    /// from that frame's header (the track and picture description it needs).
+    lazy: Option<Box<(Track, VideoInfo)>>,
+    /// The software decoder, when VideoToolbox can't take the stream (found out at the first
+    /// key frame of a lazily started track): it decodes everything from there.
+    fallback: Option<Box<dyn VideoDecoder>>,
 }
 
 // The session takes frames from any thread; the decoder is used by one thread at a time.
@@ -394,6 +408,59 @@ impl AppleVideoDecoder {
             self.start(format)?;
         }
         Ok(())
+    }
+
+    /// The session of a VP9 track that had no configuration record, made from the first key
+    /// frame; packets before it are dropped. Falls back to the software decoder for a stream
+    /// VideoToolbox can't take (a frame with alpha, a header that can't be read, a profile or
+    /// size it refuses).
+    fn start_lazy(&mut self, packet: &Packet) -> Result<LazyStart> {
+        if !packet.keyframe {
+            return Ok(LazyStart::Waiting);
+        }
+        let (mut track, mut video) = *self.lazy.take().expect("checked by the caller");
+        let config = match crate::headers::vp9::vpcc_from_keyframe(&packet.data) {
+            Some(c) if !packet.alpha.as_ref().is_some_and(|a| !a.is_empty()) => c,
+            _ => {
+                tracing::debug!(
+                    "{}: no hardware decode for this VP9 stream (alpha or an unreadable header)",
+                    self.name
+                );
+                self.fallback = Some(software(&track, self.options)?);
+                return Ok(LazyStart::Fallback);
+            }
+        };
+        if let Some(vp) = crate::headers::vp9::parse_vpcc(&config) {
+            // what the container didn't say: the stream's own depth, subsampling and colour
+            video.bit_depth = vp.bit_depth;
+            video.chroma_shift = vp.chroma_shift();
+            let c = &mut video.colour;
+            if c.primaries == 2 {
+                c.primaries = vp.colour.primaries;
+            }
+            if c.transfer == 2 {
+                c.transfer = vp.colour.transfer;
+            }
+            if c.matrix == 2 {
+                c.matrix = vp.colour.matrix;
+            }
+            c.full_range |= vp.colour.full_range;
+            self.track_colour = *c;
+        }
+        track.config = Bytes::from(config);
+        self.cv_format = output_format(&track.codec, &video, self.options);
+        let started = format_description(&track, &video, kCMVideoCodecType_VP9).and_then(|f| self.start(f));
+        match started {
+            Ok(()) => Ok(LazyStart::Started),
+            Err(e) => {
+                tracing::debug!(
+                    "{}: VideoToolbox can't take this VP9 stream ({e}), using the software decoder",
+                    self.name
+                );
+                self.fallback = Some(software(&track, self.options)?);
+                Ok(LazyStart::Fallback)
+            }
+        }
     }
 
     /// The packet's bytes as VideoToolbox takes them: as stored, or Annex B converted.
@@ -518,12 +585,36 @@ fn is_yuv_video_range(cv: u32) -> bool {
         || cv == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
 }
 
+enum LazyStart {
+    /// No key frame yet.
+    Waiting,
+    Started,
+    /// The software decoder has the stream now.
+    Fallback,
+}
+
+fn software(track: &Track, options: VideoOptions) -> Result<Box<dyn VideoDecoder>> {
+    crate::decode::soft::video_decoder(track, options)
+}
+
 impl VideoDecoder for AppleVideoDecoder {
     fn name(&self) -> &str {
-        &self.name
+        self.fallback.as_ref().map_or(&self.name, |f| f.name())
     }
 
     fn send(&mut self, packet: &Packet) -> Result<()> {
+        if let Some(f) = &mut self.fallback {
+            return f.send(packet);
+        }
+        if self.lazy.is_some() {
+            match self.start_lazy(packet)? {
+                LazyStart::Waiting => return Ok(()),
+                LazyStart::Started => {}
+                LazyStart::Fallback => {
+                    return self.fallback.as_mut().expect("just made").send(packet);
+                }
+            }
+        }
         if self.shared.lock().broken {
             self.restart()?;
         }
@@ -553,6 +644,9 @@ impl VideoDecoder for AppleVideoDecoder {
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        if let Some(f) = &mut self.fallback {
+            return f.receive();
+        }
         let (pts, decoded) = {
             let mut st = self.shared.lock();
             let Some((&(pts, seq), _)) = st.decoded.first_key_value() else {
@@ -574,6 +668,9 @@ impl VideoDecoder for AppleVideoDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
+        if let Some(f) = &mut self.fallback {
+            return f.flush();
+        }
         if let Some(session) = &self.session {
             unsafe { session.wait_for_asynchronous_frames() };
         }
@@ -588,6 +685,9 @@ impl VideoDecoder for AppleVideoDecoder {
     }
 
     fn reset(&mut self) -> Result<()> {
+        if let Some(f) = &mut self.fallback {
+            return f.reset();
+        }
         if let Some(session) = &self.session {
             unsafe { session.wait_for_asynchronous_frames() };
         }
