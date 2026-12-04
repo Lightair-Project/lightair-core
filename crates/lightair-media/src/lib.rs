@@ -15,6 +15,7 @@
 
 pub mod decode;
 pub mod demux;
+pub mod headers;
 pub mod packet;
 pub mod probe;
 pub mod reader;

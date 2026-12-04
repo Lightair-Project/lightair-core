@@ -469,6 +469,3 @@ mod apple {
     }
 }
 
-/// Kept until `probe` is wired to [`probe_still`].
-#[doc(hidden)]
-pub const NOTHING_YET: () = ();
