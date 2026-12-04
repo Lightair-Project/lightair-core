@@ -700,6 +700,8 @@ fn code_row(
         }};
     }
 
+    let mut cached = usize::MAX;
+    let mut cached_state = 0u8;
     let mut ll = cur[0];
     let mut l = cur[1];
     let mut tl = prev[1];
@@ -720,12 +722,24 @@ fn code_row(
         d = (d ^ sign) - sign;
         d = ((d + half) & mask) - half;
         debug_assert!(idx < states.len());
-        // SAFETY: the context sum is below the table set's context count by construction.
-        let st = unsafe { states.get_unchecked_mut(idx) };
+        // The zero flag's state of the context in use is kept in a register: a run of samples in
+        // one context (flat areas) would otherwise wait on the store and load of that byte.
+        if idx != cached {
+            // SAFETY: the context sum is below the table set's context count by construction.
+            unsafe {
+                if cached != usize::MAX {
+                    states.get_unchecked_mut(cached)[0] = cached_state;
+                }
+                cached_state = states.get_unchecked(idx)[0];
+            }
+            cached = idx;
+        }
         if d == 0 {
-            put!(&mut st[0], true);
+            put!(&mut cached_state, true);
         } else {
-            put!(&mut st[0], false);
+            put!(&mut cached_state, false);
+            // SAFETY: as above.
+            let st = unsafe { states.get_unchecked_mut(idx) };
             let a = d.unsigned_abs();
             let e = 31 - a.leading_zeros();
             for i in 0..e {
@@ -741,6 +755,9 @@ fn code_row(
         l = s;
         tl = t;
         t = tr;
+    }
+    if cached != usize::MAX {
+        states[cached][0] = cached_state;
     }
     // SAFETY: `pos` bytes were written, within the reserved capacity.
     unsafe { rac.out.set_len(pos) };
