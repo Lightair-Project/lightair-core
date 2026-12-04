@@ -214,7 +214,6 @@ fn frames_paced_at_twice_the_rate_are_each_held_for_two() {
 // the reader keeps the last frame for a whole output step (a frame of the slower rate) where an
 // fps filter ends with the file
 #[test]
-#[ignore = "bug: paced at a slower rate than the file's, a clip ends with one extra repeat of its last frame (a second of 30 fps gives 25 frames at 24 fps and 16 at 15 fps, the last the file's 30th again; an fps filter gives 24 and 15)"]
 fn frames_paced_at_a_slower_rate_are_skipped_like_an_fps_filter_and_end_with_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let Some(clip) = vp9_clip(dir.path(), "slower.mp4", 30, 10, (30, 1)) else { return };

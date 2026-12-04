@@ -33,7 +33,6 @@ fn a_resampled_sound_is_exactly_as_long_as_it_lasts_at_the_new_rate_and_stays_in
 }
 
 #[test]
-#[ignore = "bug: sound raised to a higher rate through a whole ratio comes out one sample early (an impulse at 16 kHz sample 8000 peaks at 48 kHz sample 23999, not 24000; 8 kHz to 48 kHz the same; 44.1 to 48 kHz is 0.7 sample early)"]
 fn an_impulse_keeps_its_place_when_the_rate_goes_up() {
     for (from, to) in [(16_000u32, 48_000u32), (8_000, 48_000), (44_100, 48_000)] {
         let mut input = vec![0f32; from as usize];

@@ -81,7 +81,6 @@ fn sound_normalised_for_export_lands_within_a_tenth_of_a_lu_and_under_the_true_p
 // the limiter's make-up stops short on this hardest of sounds (clicks twenty times the hum
 // under them) when the target is only a little above where the clicks reach the ceiling
 #[test]
-#[ignore = "bug: a hum with loud clicks normalised to -14 LUFS (stereo, 48 kHz) lands at -14.31, to -16 (mono, 48 kHz) at -16.14: the limiter's make-up passes end 0.2 to 0.3 LU short of the 0.1 LU tolerance"]
 fn a_hum_with_loud_clicks_lands_within_a_tenth_of_a_lu_of_a_target_near_its_click_limit() {
     for (format, lufs) in
         [(Format { rate: 48_000, channels: 2 }, -14.0f32), (Format { rate: 48_000, channels: 1 }, -16.0)]
