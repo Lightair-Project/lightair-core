@@ -147,6 +147,16 @@ pub fn make_proxy(
     }
 }
 
+/// [`make_proxy`] by Lightair's own reader and encoder alone (no fallback).
+pub fn make_proxy_native(
+    file: &Path,
+    out: &Path,
+    duration_ms: u64,
+    mut progress: impl FnMut(f32) -> bool,
+) -> Result<(), MediaError> {
+    native_proxy(file, out, duration_ms, &mut progress).map_err(|(_, e)| e)
+}
+
 /// The native proxy; the error says whether anything had been encoded.
 fn native_proxy(
     file: &Path,
@@ -287,21 +297,18 @@ fn native_reverse(
         let mut b = frames;
         while b > 0 {
             let a = b.saturating_sub(per);
-            // the stretch's frames, read from the frame before it (a run that starts on a sync
-            // sample other than the first is taken for the stream's start by the reader's cache)
+            // the stretch's frames, read from its start (the reader keeps the file and its
+            // decoded pictures)
             let start_ns = from_ms as i64 * 1_000_000 + (a as f64 * step * 1e6).round() as i64;
             let end_ns = from_ms as i64 * 1_000_000 + (b as f64 * step * 1e6).round() as i64;
-            let lead_ns = (step * 1e6) as i64;
-            let mut frames = Frames::open(file, (start_ns - lead_ns).max(0)).map_err(|e| (written > 0, e))?;
+            let half = (step * 5e5) as i64;
+            let mut frames = Frames::open(file, start_ns).map_err(|e| (written > 0, e))?;
             let mut held = Vec::with_capacity((b - a) as usize);
             while let Some((f, ns)) = frames.next().map_err(|e| (written > 0, e))? {
-                if ns < start_ns - lead_ns / 2 {
-                    continue;
-                }
-                if held.is_empty() && ns > start_ns + lead_ns / 2 {
+                if held.is_empty() && ns > start_ns + half {
                     return Err((written > 0, MediaError::Failed("the reader skipped ahead".into())));
                 }
-                if ns >= end_ns - lead_ns / 2 || held.len() as u64 >= b - a {
+                if ns >= end_ns - half || held.len() as u64 >= b - a {
                     break;
                 }
                 let t = frames
