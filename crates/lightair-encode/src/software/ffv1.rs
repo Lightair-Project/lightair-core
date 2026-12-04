@@ -845,26 +845,42 @@ pub struct Encoder {
     bufs: Mutex<Vec<Vec<u8>>>,
 }
 
-/// A grid of at most `target` slices whose borders fall on whole chroma samples; as many slices
-/// as fit, the slices close to square.
+/// A grid of at most `target` slices whose borders fall on whole chroma samples: as many slices
+/// as fit with the slices not more than 2.5 times wider than tall or the reverse (a wafer-thin
+/// slice codes worse), the closest to square among those. A picture over CIF size gets the most
+/// slices there are, whatever their shape, when the shapes allow fewer than the four the format
+/// asks for.
 fn choose_grid(w: usize, h: usize, target: usize, hs: u32, vs: u32) -> (usize, usize) {
     let ok = |n: usize, len: usize, sh: u32| (1..n).all(|i| (i * len / n).is_multiple_of(1usize << sh));
-    let mut best = (1usize, 1usize);
-    let mut best_key = (1usize, f64::MAX);
-    for nv in 1..=target {
-        for nh in 1..=target / nv {
-            if (nh > 1 && (w / nh < 64 || !ok(nh, w, hs))) || (nv > 1 && (h / nv < 16 || !ok(nv, h, vs))) {
-                continue;
-            }
-            let aspect = ((w as f64 / nh as f64) / (h as f64 / nv as f64)).ln().abs();
-            let n = nh * nv;
-            if n > best_key.0 || (n == best_key.0 && aspect < best_key.1) {
-                best = (nh, nv);
-                best_key = (n, aspect);
+    let search = |max_aspect: f64| {
+        let mut best = (1usize, 1usize);
+        let mut best_key = (1usize, f64::MAX);
+        for nv in 1..=target {
+            for nh in 1..=target / nv {
+                if (nh > 1 && (w / nh < 64 || !ok(nh, w, hs))) || (nv > 1 && (h / nv < 16 || !ok(nv, h, vs))) {
+                    continue;
+                }
+                let aspect = ((w as f64 / nh as f64) / (h as f64 / nv as f64)).ln().abs();
+                if aspect > max_aspect && nh * nv > 1 {
+                    continue;
+                }
+                let n = nh * nv;
+                if n > best_key.0 || (n == best_key.0 && aspect < best_key.1) {
+                    best = (nh, nv);
+                    best_key = (n, aspect);
+                }
             }
         }
+        best
+    };
+    let shaped = search(2.5f64.ln());
+    if shaped.0 * shaped.1 < 4 && w * h > 101_376 {
+        let any = search(f64::MAX);
+        if any.0 * any.1 > shaped.0 * shaped.1 {
+            return any;
+        }
     }
-    best
+    shaped
 }
 
 impl Encoder {
@@ -894,8 +910,25 @@ impl Encoder {
             alpha: opts.alpha,
             rct_blue_based: rgb && (9..=15).contains(&bits) && !opts.alpha,
         };
+        let threads = if opts.threads == 0 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+        } else {
+            opts.threads
+        };
         let area = lay.width * lay.height;
-        let target = if opts.slices > 0 { opts.slices as usize } else { (area / 120_000).clamp(4, 32) };
+        let target = if opts.slices > 0 {
+            opts.slices as usize
+        } else {
+            // By picture size, then up to a whole number of slices per thread (up to twice as
+            // many, and slices of at least 60000 pixels) so no core idles in the last round.
+            let base = (area / 120_000).clamp(4, 32);
+            let even = base.div_ceil(threads) * threads;
+            if threads > 1 && even != base && even <= base * 2 && even <= (area / 60_000).max(base) {
+                even
+            } else {
+                base
+            }
+        };
         // (Over CIF size the format asks for at least four slices; a size whose chroma borders
         // can't fall on whole samples in four takes the most it can.)
         let grid = choose_grid(lay.width, lay.height, target.min(64), hs, vs);
@@ -912,11 +945,6 @@ impl Encoder {
             }
         }
         let record = config_record(&lay, &quants, grid, opts.custom_states);
-        let threads = if opts.threads == 0 {
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
-        } else {
-            opts.threads
-        };
         Ok(Encoder {
             opts,
             lay,
@@ -1018,7 +1046,8 @@ impl Encoder {
             work(&mut all);
         } else {
             std::thread::scope(|s| {
-                let handles: Vec<_> = (0..workers)
+                // this thread works too: one thread fewer to start
+                let handles: Vec<_> = (1..workers)
                     .map(|_| {
                         s.spawn(|| {
                             let mut r = Vec::new();
@@ -1027,6 +1056,7 @@ impl Encoder {
                         })
                     })
                     .collect();
+                work(&mut all);
                 for h in handles {
                     all.extend(h.join().expect("an FFV1 slice worker panicked"));
                 }
