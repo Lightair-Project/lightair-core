@@ -840,8 +840,11 @@ impl Paced {
         }
         let Some(f) = &self.shown else { return Ok(None) };
         if self.ended {
-            let step = self.time_ns(1) - self.time_ns(0);
-            let end_ns = tb.to_ns(f.pts) + tb.to_ns(f.duration).max(step);
+            // a frame at time t exists while t is before the stream's end (last pts + its length);
+            // a last frame with no length of its own is held for one output step
+            let own = tb.to_ns(f.duration);
+            let own = if own > 0 { own } else { self.time_ns(1) - self.time_ns(0) };
+            let end_ns = tb.to_ns(f.pts) + own;
             if t_ns >= end_ns {
                 return Ok(None);
             }
