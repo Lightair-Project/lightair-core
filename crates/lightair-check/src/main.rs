@@ -14,8 +14,6 @@ const USAGE: &str = "usage:
   lightair-check widget-pages <file.airpkg> --out <dir>";
 
 fn main() -> ExitCode {
-    // media read by Lightair's own reader, FFmpeg behind it for what it can't read yet
-    lightair_render::media::set_backend(std::sync::Arc::new(lightair_render::native::Chain::default()));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
         eprintln!("{USAGE}");

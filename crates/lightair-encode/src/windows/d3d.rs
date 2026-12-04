@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
     DXGI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020, DXGI_FORMAT,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_Y210, DXGI_FORMAT_Y216,
+    DXGI_FORMAT_Y410, DXGI_FORMAT_Y416, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIDevice, IDXGIResource1,
@@ -79,6 +80,12 @@ pub(crate) fn dxgi_format(input: InputFormat) -> DXGI_FORMAT {
         InputFormat::Bgra => DXGI_FORMAT_B8G8R8A8_UNORM,
         InputFormat::Nv12 => DXGI_FORMAT_NV12,
         InputFormat::P010 => DXGI_FORMAT_P010,
+        // packed 4:2:2 and 4:4:4 formats: the Media Foundation encoders take none of them
+        // (`video::configure` refuses before a texture is made), the nearest names are kept
+        InputFormat::P210 => DXGI_FORMAT_Y210,
+        InputFormat::P216 => DXGI_FORMAT_Y216,
+        InputFormat::P410 => DXGI_FORMAT_Y410,
+        InputFormat::P416 | InputFormat::Ayuv16 => DXGI_FORMAT_Y416,
     }
 }
 

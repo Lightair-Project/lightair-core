@@ -1,5 +1,6 @@
 //! Sound codecs' configuration as files and streams carry it: AAC's AudioSpecificConfig and its
-//! MPEG-4 elementary stream descriptor, and Opus's identification header.
+//! MPEG-4 elementary stream descriptor, Opus's identification header, Apple Lossless's magic
+//! cookie and FLAC's STREAMINFO.
 
 const AAC_RATES: [u32; 13] =
     [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
@@ -104,4 +105,60 @@ pub fn es_descriptor(track_id: u16, specific_config: &[u8], bitrate: u32) -> Vec
     es.extend_from_slice(&descriptor(0x04, &config));
     es.extend_from_slice(&descriptor(0x06, &[0x02]));
     descriptor(0x03, &es)
+}
+
+/// Apple Lossless's `ALACSpecificConfig` (24 bytes: the magic cookie's payload). `max_frame_bytes`
+/// and `avg_bitrate` are 0 when unknown (readers don't need them).
+pub fn alac_specific_config(
+    sample_rate: u32,
+    channels: u32,
+    bits: u32,
+    frame_length: u32,
+    max_frame_bytes: u32,
+    avg_bitrate: u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    out.extend_from_slice(&frame_length.to_be_bytes());
+    out.push(0); // compatible version
+    out.push(bits as u8);
+    out.push(40); // rice history multiplier
+    out.push(10); // rice initial history
+    out.push(14); // rice limit
+    out.push(channels.min(255) as u8);
+    out.extend_from_slice(&255u16.to_be_bytes()); // max run
+    out.extend_from_slice(&max_frame_bytes.to_be_bytes());
+    out.extend_from_slice(&avg_bitrate.to_be_bytes());
+    out.extend_from_slice(&sample_rate.to_be_bytes());
+    out
+}
+
+/// The 24-byte `ALACSpecificConfig` inside an encoder's magic cookie: the bare 24 bytes, the
+/// `alac` box's contents (with its version and flags), or the wrapped form AudioToolbox gives
+/// (`frma`, `alac`, a terminator). `None` when it isn't one of them.
+pub fn alac_config_from_cookie(cookie: &[u8]) -> Option<Vec<u8>> {
+    match cookie.len() {
+        24 => return Some(cookie.to_vec()),
+        28 => return Some(cookie[4..].to_vec()),
+        _ => {}
+    }
+    // an `alac` box of 36 bytes: size, name, version and flags, the 24 bytes
+    let at = cookie.windows(8).position(|w| w[..4] == [0, 0, 0, 36] && &w[4..] == b"alac")?;
+    cookie.get(at + 12..at + 36).map(<[u8]>::to_vec)
+}
+
+/// FLAC's STREAMINFO metadata block body (34 bytes, RFC 9639 §8.2), for blocks of `block_size`
+/// samples; `total_samples` 0 when unknown. The frame sizes and the MD5 of the sound are 0
+/// (unknown), which readers accept.
+pub fn flac_streaminfo(sample_rate: u32, channels: u32, bits: u32, block_size: u32, total_samples: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(34);
+    out.extend_from_slice(&(block_size as u16).to_be_bytes());
+    out.extend_from_slice(&(block_size as u16).to_be_bytes());
+    out.extend_from_slice(&[0; 6]); // min and max frame size: unknown
+    let packed: u64 = ((sample_rate as u64 & 0xF_FFFF) << 44)
+        | (((channels.clamp(1, 8) - 1) as u64) << 41)
+        | (((bits.clamp(4, 32) - 1) as u64) << 36)
+        | (total_samples & 0xF_FFFF_FFFF);
+    out.extend_from_slice(&packed.to_be_bytes());
+    out.extend_from_slice(&[0; 16]); // MD5: unknown
+    out
 }

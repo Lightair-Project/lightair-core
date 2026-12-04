@@ -89,6 +89,13 @@ Worth noting:
   brings `realfft` 3, `rustfft` 6 and `num-complex` 0.4 (all MIT OR Apache-2.0): files' sound at
   the asked rate, synchronous and exact in length.
 
+- `lightair-encode`'s file writers (5 December 2026): `gif` 0.13 (MIT OR Apache-2.0) writes the
+  GIF format and its LZW; `color_quant` 1.1 (MIT, already in the tree through `image`) makes the
+  GIF palettes (NeuQuant); `png` 0.17 (MIT OR Apache-2.0) writes PNG pictures and sequences;
+  `flacenc` 0.5 (Apache-2.0, `default-features = false`: no threads, no serde) encodes FLAC for
+  `.flac` files and for FLAC in MP4, Matroska and WebM. WAV and RF64 are Lightair's own writer.
+  Never gifski or libimagequant (AGPL and GPL).
+
 No dependency is GPL-, LGPL- or AGPL-only. Each app's own `cargo deny` enforces this on its
 whole tree (lightair-live docs/11 §1).
 

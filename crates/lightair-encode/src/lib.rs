@@ -14,7 +14,11 @@
 //! - [`mux`] (every platform): [`mux::Recorder`] writes encoded packets, never encoded again, to
 //!   a crash-safe fragmented MP4 or MOV (finished as an ordinary progressive file, with
 //!   chapters) or to Matroska.
-//! - [`nal`] and [`audio_config`]: NAL unit layouts and the codecs' configuration records.
+//! - [`mux`] also writes exports: fast-start MP4 and MOV, M4A, Matroska and WebM, with PCM, Apple
+//!   Lossless, FLAC, Opus, subtitle and alpha tracks, and colour tags on every picture.
+//! - [`nal`], [`audio_config`] and [`video_config`]: NAL unit layouts and the codecs'
+//!   configuration records.
+//! - [`stills`]: GIF, PNG, WAV and FLAC files; [`subtitles`]: SubRip and WebVTT files.
 //!
 //! Times are nanoseconds on the program clock throughout, as the engine keeps them.
 
@@ -23,16 +27,21 @@ pub mod encoder;
 pub mod format;
 pub mod mux;
 pub mod nal;
+pub mod stills;
+pub mod subtitles;
+pub mod video_config;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod apple;
-#[cfg(any(windows, feature = "openh264"))]
 pub mod software;
 #[cfg(windows)]
 pub mod windows;
 
 pub use encoder::{AudioEncode, VideoEncode};
-pub use format::{AudioCodec, AudioFormat, Color, H264Profile, Packet, ProRes, TrackFormat, VideoCodec, VideoFormat};
+pub use format::{
+    AlphaMode, AudioCodec, AudioFormat, Color, H264Profile, Packet, Pcm, ProRes, SubtitleCodec, SubtitleFormat,
+    TrackFormat, VideoCodec, VideoFormat,
+};
 pub use mux::{Container, Finished, Recorder, RecorderOptions, TrackSpec};
 pub use nal::NalLayout;
 

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::format::{Color, H264Profile, Packet, VideoCodec, VideoFormat};
+use crate::format::{AlphaMode, Color, H264Profile, Packet, VideoCodec, VideoFormat};
 use crate::nal::NalLayout;
 
 /// The pictures the encoder takes, and so the format the renderer's last pass writes.
@@ -14,8 +14,18 @@ pub enum InputFormat {
     Bgra,
     /// 8-bit 4:2:0 YCbCr, two planes: the hardware encoders' own format (no conversion).
     Nv12,
-    /// 10-bit 4:2:0 YCbCr, two planes: for HEVC Main 10 and HDR.
+    /// 10-bit 4:2:0 YCbCr, two planes (`x420`): for HEVC Main 10 and HDR.
     P010,
+    /// 10-bit 4:2:2 YCbCr, two planes (`x422`): ProRes 422's own precision.
+    P210,
+    /// 10-bit 4:4:4 YCbCr, two planes (`x444`): ProRes 4444 without alpha.
+    P410,
+    /// 16-bit 4:2:2 YCbCr, two planes (`p216`, video range only).
+    P216,
+    /// 16-bit 4:4:4 YCbCr, two planes (`p416`, video range only).
+    P416,
+    /// 16-bit 4:4:4:4 AYCbCr, one plane: ProRes 4444 with alpha at full precision.
+    Ayuv16,
 }
 
 /// Whether a software encoder will do.
@@ -58,6 +68,10 @@ pub struct VideoSettings {
     /// Spatial adaptive quantisation on or off; `None`: the encoder's own choice. Apple's
     /// encoders follow it (macOS 15 and later).
     pub spatial_aq: Option<bool>,
+    /// Keep an alpha channel (Apple's HEVC and ProRes 4444 only). `None`: no alpha.
+    pub alpha: Option<AlphaMode>,
+    /// How well the alpha plane is kept, 0.0 to 1.0; `None`: the encoder's own.
+    pub alpha_quality: Option<f32>,
 }
 
 impl VideoSettings {
@@ -80,6 +94,8 @@ impl VideoSettings {
             h264_profile: H264Profile::High,
             quality: None,
             spatial_aq: None,
+            alpha: None,
+            alpha_quality: None,
         }
     }
 
@@ -146,15 +162,29 @@ pub struct AudioSettings {
     pub channels: u32,
     /// AAC: 96–320; Opus: 32–256.
     pub bitrate_kbps: u32,
+    /// Apple Lossless: the source's bits; unused here (no lossless encoder on this platform).
+    pub bits_per_sample: u32,
 }
 
 impl AudioSettings {
     pub fn aac(kbps: u32) -> AudioSettings {
-        AudioSettings { codec: crate::format::AudioCodec::Aac, sample_rate: 48_000, channels: 2, bitrate_kbps: kbps }
+        AudioSettings {
+            codec: crate::format::AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: kbps,
+            bits_per_sample: 16,
+        }
     }
 
     pub fn opus(kbps: u32) -> AudioSettings {
-        AudioSettings { codec: crate::format::AudioCodec::Opus, sample_rate: 48_000, channels: 2, bitrate_kbps: kbps }
+        AudioSettings {
+            codec: crate::format::AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: kbps,
+            bits_per_sample: 16,
+        }
     }
 }
 

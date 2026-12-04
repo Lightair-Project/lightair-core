@@ -14,40 +14,52 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
-    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMSampleAttachmentKey_NotSync, kCMTimeInvalid,
-    kCMVideoCodecType_AppleProRes422, kCMVideoCodecType_AppleProRes422HQ, kCMVideoCodecType_AppleProRes422LT,
-    kCMVideoCodecType_AppleProRes422Proxy, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
+    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+    kCMSampleAttachmentKey_NotSync, kCMTimeInvalid, kCMVideoCodecType_AppleProRes422,
+    kCMVideoCodecType_AppleProRes422HQ, kCMVideoCodecType_AppleProRes422LT, kCMVideoCodecType_AppleProRes422Proxy,
+    kCMVideoCodecType_AppleProRes4444, kCMVideoCodecType_AppleProRes4444XQ, kCMVideoCodecType_H264,
+    kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha,
 };
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferPool, kCVImageBufferColorPrimaries_ITU_R_709_2,
-    kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferTransferFunction_ITU_R_709_2,
-    kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
-    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVPixelBufferHeightKey,
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    CVPixelBuffer, CVPixelBufferPool, kCVImageBufferColorPrimaries_DCI_P3, kCVImageBufferColorPrimaries_EBU_3213,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimaries_ITU_R_2020,
+    kCVImageBufferColorPrimaries_P3_D65, kCVImageBufferColorPrimaries_SMPTE_C,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+    kCVImageBufferTransferFunction_Linear, kCVImageBufferTransferFunction_SMPTE_ST_428_1,
+    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_sRGB,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020,
+    kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    kCVPixelFormatType_422YpCbCr10BiPlanarFullRange, kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+    kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange,
+    kCVPixelFormatType_4444AYpCbCr16,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty,
-    kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
-    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
-    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_ProfileLevel,
+    kVTAlphaChannelMode_PremultipliedAlpha, kVTAlphaChannelMode_StraightAlpha,
+    kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AlphaChannelMode,
+    kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries,
+    kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+    kVTCompressionPropertyKey_PreserveAlphaChannel, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime,
-    kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, kVTCompressionPropertyKey_TransferFunction,
-    kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kVTCompressionPropertyKey_YCbCrMatrix,
-    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTInvalidSessionErr, kVTProfileLevel_H264_Baseline_AutoLevel,
-    kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_H264_Main_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
-    kVTProfileLevel_HEVC_Main10_AutoLevel, kVTQPModulationLevel_Default, kVTQPModulationLevel_Disable,
+    kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, kVTCompressionPropertyKey_TargetQualityForAlpha,
+    kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame, kVTInvalidSessionErr,
+    kVTProfileLevel_H264_Baseline_AutoLevel, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_H264_Main_AutoLevel,
+    kVTProfileLevel_HEVC_Main_AutoLevel, kVTProfileLevel_HEVC_Main10_AutoLevel, kVTQPModulationLevel_Default,
+    kVTQPModulationLevel_Disable,
 };
 use parking_lot::Mutex;
 
 use crate::Error;
-use crate::format::{Color, H264Profile, Packet, ProRes, VideoCodec, VideoFormat};
+use crate::format::{AlphaMode, Color, H264Profile, Packet, ProRes, VideoCodec, VideoFormat};
 use crate::nal::NalLayout;
 
 /// The pixel buffers the session's pool holds, and so the format the renderer's last pass
@@ -58,8 +70,19 @@ pub enum InputFormat {
     Bgra,
     /// 8-bit 4:2:0 YCbCr, two planes: the hardware encoders' own format (no conversion).
     Nv12,
-    /// 10-bit 4:2:0 YCbCr, two planes: for HEVC Main 10 and HDR.
+    /// 10-bit 4:2:0 YCbCr, two planes (`x420`): for HEVC Main 10 and HDR.
     P010,
+    /// 10-bit 4:2:2 YCbCr, two planes (`x422`): ProRes 422's own precision.
+    P210,
+    /// 10-bit 4:4:4 YCbCr, two planes (`x444`): ProRes 4444 without alpha.
+    P410,
+    /// 16-bit 4:2:2 YCbCr, two planes (`p216`, video range only).
+    P216,
+    /// 16-bit 4:4:4 YCbCr, two planes (`p416`, video range only).
+    P416,
+    /// 16-bit 4:4:4:4 AYCbCr, one plane (`y416`'s alpha sibling `ayuv16`): ProRes 4444 with alpha
+    /// at full precision.
+    Ayuv16,
 }
 
 impl InputFormat {
@@ -70,6 +93,13 @@ impl InputFormat {
             (InputFormat::Nv12, true) => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             (InputFormat::P010, false) => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
             (InputFormat::P010, true) => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            (InputFormat::P210, false) => kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+            (InputFormat::P210, true) => kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+            (InputFormat::P410, false) => kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+            (InputFormat::P410, true) => kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+            (InputFormat::P216, _) => kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange,
+            (InputFormat::P416, _) => kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange,
+            (InputFormat::Ayuv16, _) => kCVPixelFormatType_4444AYpCbCr16,
         }
     }
 }
@@ -113,6 +143,11 @@ pub struct VideoSettings {
     /// Spatial adaptive quantisation on or off; `None`: the encoder's own choice. Apple's
     /// encoders follow it (macOS 15 and later).
     pub spatial_aq: Option<bool>,
+    /// Keep an alpha channel: HEVC (8-bit, macOS: `HEVCWithAlpha`) and ProRes 4444 with BGRA
+    /// or [`InputFormat::Ayuv16`] input. `None`: the picture has no alpha.
+    pub alpha: Option<AlphaMode>,
+    /// How well the alpha plane is kept, 0.0 to 1.0 (HEVC with alpha); `None`: the encoder's own.
+    pub alpha_quality: Option<f32>,
 }
 
 impl VideoSettings {
@@ -135,6 +170,8 @@ impl VideoSettings {
             h264_profile: H264Profile::High,
             quality: None,
             spatial_aq: None,
+            alpha: None,
+            alpha_quality: None,
         }
     }
 
@@ -218,10 +255,14 @@ pub struct VideoEncoder {
 unsafe impl Send for VideoEncoder {}
 unsafe impl Sync for VideoEncoder {}
 
-fn codec_type(codec: VideoCodec) -> u32 {
-    match codec {
+fn codec_type(settings: &VideoSettings) -> u32 {
+    match settings.codec {
         VideoCodec::H264 => kCMVideoCodecType_H264,
+        VideoCodec::Hevc { .. } if settings.alpha.is_some() => kCMVideoCodecType_HEVCWithAlpha,
         VideoCodec::Hevc { .. } => kCMVideoCodecType_HEVC,
+        VideoCodec::ProRes(ProRes::P4444) => kCMVideoCodecType_AppleProRes4444,
+        VideoCodec::ProRes(ProRes::P4444Xq) => kCMVideoCodecType_AppleProRes4444XQ,
+        VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Ffv1 => 0,
         VideoCodec::ProRes(ProRes::Proxy) => kCMVideoCodecType_AppleProRes422Proxy,
         VideoCodec::ProRes(ProRes::Lt) => kCMVideoCodecType_AppleProRes422LT,
         VideoCodec::ProRes(ProRes::Standard) => kCMVideoCodecType_AppleProRes422,
@@ -424,6 +465,17 @@ fn make_session(
     shared: &Arc<Shared>,
     kbps: u32,
 ) -> Result<CFRetained<VTCompressionSession>, Error> {
+    if matches!(settings.codec, VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Ffv1) {
+        return Err(Error::Unsupported(format!("VideoToolbox doesn't encode {}", settings.codec.name())));
+    }
+    if settings.alpha.is_some()
+        && !matches!(
+            settings.codec,
+            VideoCodec::Hevc { main10: false } | VideoCodec::ProRes(ProRes::P4444 | ProRes::P4444Xq)
+        )
+    {
+        return Err(Error::Unsupported("alpha is kept by HEVC (8-bit) and ProRes 4444 only".into()));
+    }
     let empty: CFRetained<CFDictionary<CFString, CFType>> = CFDictionary::from_slices(&[], &[]);
     let format = CFNumber::new_i32(settings.input.pixel_format(settings.color.full_range) as i32);
     let width = CFNumber::new_i32(settings.width as i32);
@@ -447,7 +499,7 @@ fn make_session(
             None,
             settings.width as i32,
             settings.height as i32,
-            codec_type(settings.codec),
+            codec_type(settings),
             specification.as_deref().map(|d| d.as_opaque()),
             Some(attributes.as_opaque()),
             None,
@@ -479,8 +531,21 @@ fn make_session(
             }),
             VideoCodec::Hevc { main10: false } => Some(kVTProfileLevel_HEVC_Main_AutoLevel),
             VideoCodec::Hevc { main10: true } => Some(kVTProfileLevel_HEVC_Main10_AutoLevel),
-            VideoCodec::ProRes(_) => None,
+            _ => None,
         };
+        if let Some(mode) = settings.alpha {
+            set(s, kVTCompressionPropertyKey_PreserveAlphaChannel, yes);
+            // older systems take only premultiplied: the encoder's own choice then
+            let mode = match mode {
+                AlphaMode::Premultiplied => kVTAlphaChannelMode_PremultipliedAlpha,
+                AlphaMode::Straight => kVTAlphaChannelMode_StraightAlpha,
+            };
+            let _ = set(s, kVTCompressionPropertyKey_AlphaChannelMode, mode);
+            if let Some(q) = settings.alpha_quality {
+                let q = CFNumber::new_f64(f64::from(q.clamp(0.0, 1.0)));
+                let _ = set(s, kVTCompressionPropertyKey_TargetQualityForAlpha, &q);
+            }
+        }
         if let Some(profile) = profile {
             let status = set(s, kVTCompressionPropertyKey_ProfileLevel, profile);
             if status != 0 {
@@ -540,20 +605,29 @@ fn encoder_specification(_hardware: Hardware) -> Option<CFRetained<CFDictionary<
     None
 }
 
-/// CoreVideo's names for the colour code points the encoder tags its stream with.
+/// CoreVideo's names for the colour code points the encoder tags its stream with (ISO/IEC
+/// 23091-2 values; anything CoreVideo has no name for is read as BT.709).
 fn color_keys(c: &Color) -> (&'static CFString, &'static CFString, &'static CFString) {
     unsafe {
         let primaries = match c.primaries {
+            5 => kCVImageBufferColorPrimaries_EBU_3213,
+            6 | 7 => kCVImageBufferColorPrimaries_SMPTE_C,
             9 => kCVImageBufferColorPrimaries_ITU_R_2020,
+            11 => kCVImageBufferColorPrimaries_DCI_P3,
+            12 => kCVImageBufferColorPrimaries_P3_D65,
             _ => kCVImageBufferColorPrimaries_ITU_R_709_2,
         };
         let transfer = match c.transfer {
+            8 => kCVImageBufferTransferFunction_Linear,
+            13 => kCVImageBufferTransferFunction_sRGB,
             16 => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            17 => kCVImageBufferTransferFunction_SMPTE_ST_428_1,
             18 => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
             _ => kCVImageBufferTransferFunction_ITU_R_709_2,
         };
         let matrix = match c.matrix {
-            9 => kCVImageBufferYCbCrMatrix_ITU_R_2020,
+            5 | 6 => kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+            9 | 10 => kCVImageBufferYCbCrMatrix_ITU_R_2020,
             _ => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
         };
         (primaries, transfer, matrix)
@@ -663,15 +737,39 @@ unsafe fn video_format(settings: &VideoSettings, d: &CMFormatDescription) -> Opt
     let sets = match settings.codec {
         VideoCodec::H264 => unsafe { parameter_sets(d, CMVideoFormatDescriptionGetH264ParameterSetAtIndex) },
         VideoCodec::Hevc { .. } => unsafe { parameter_sets(d, CMVideoFormatDescriptionGetHEVCParameterSetAtIndex) },
-        VideoCodec::ProRes(_) => Vec::new(),
+        _ => Vec::new(),
     };
     match VideoFormat::new(settings.codec, settings.width, settings.height, fps, sets, settings.color) {
+        Ok(mut f) if settings.alpha.is_some() => {
+            // HEVC with alpha: the encoder's own `hvcC` holds the parameter sets of both layers,
+            // and an alpha layer's own configuration record comes along when it gives one
+            if matches!(settings.codec, VideoCodec::Hevc { .. })
+                && let Some(hvcc) = unsafe { sample_description_atom(d, "hvcC") }
+            {
+                f.config = hvcc;
+            }
+            let lhvc = unsafe { sample_description_atom(d, "lhvC") }.unwrap_or_default();
+            let mut f = f.with_alpha(lhvc);
+            f.alpha_straight = settings.alpha == Some(AlphaMode::Straight);
+            Some(f)
+        }
         Ok(f) => Some(f),
         Err(e) => {
             tracing::warn!(error = %e, "the encoder's parameter sets didn't parse");
             None
         }
     }
+}
+
+/// The contents of the sample description extension atom `name` (`hvcC`, `lhvC`, ...) in a
+/// format description.
+unsafe fn sample_description_atom(d: &CMFormatDescription, name: &str) -> Option<Vec<u8>> {
+    let atoms = unsafe { d.extension(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) }?;
+    let dict = atoms.downcast_ref::<CFDictionary>()?;
+    let key = CFString::from_str(name);
+    let value = unsafe { dict.value(CFRetained::as_ptr(&key).as_ptr().cast()) } as *const CFData;
+    let data = unsafe { value.as_ref() }?;
+    Some(data.to_vec())
 }
 
 type ParameterSetAtIndex = unsafe extern "C-unwind" fn(

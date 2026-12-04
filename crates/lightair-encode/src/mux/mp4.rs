@@ -4,20 +4,29 @@
 //! an `mdat` per fragment. A reader of fragmented files plays it up to the last whole
 //! fragment. Finishing appends the chapter samples and a complete `moov` (sample tables
 //! pointing into the fragments' `mdat`s), then renames the first `moov` and every `moof` to
-//! `free`: what remains is an ordinary MP4 or MOV.
+//! `free`: what remains is an ordinary MP4 or MOV. With `fast_start` the file is then copied
+//! once more as `ftyp`, `moov`, one `mdat` (the chunk offsets moved to match).
+//!
+//! Sound tracks carry their priming in an edit list (and `iTunSMPB`, in MP4 and M4A); PCM is
+//! stored as one sample per frame, as QuickTime's and ISO's PCM entries have it; subtitles are
+//! `tx3g` text samples with empty ones in the gaps.
 
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use super::bytes::{Put, bx, fbx, packed_language, ticks, unity_matrix};
-use super::{Marker, RecorderOptions, Sample, TrackSpec, Writer};
+use super::{Container, Marker, RecorderOptions, Sample, TrackSpec, Writer};
 use crate::Error;
 use crate::audio_config;
-use crate::format::{AudioCodec, AudioFormat, Color, TrackFormat, VideoCodec, VideoFormat};
+use crate::format::{AudioCodec, AudioFormat, Color, Pcm, TrackFormat, VideoCodec, VideoFormat};
 
 const MOVIE_TIMESCALE: u32 = 1000;
 const VIDEO_TIMESCALE: u32 = 90_000;
+/// Subtitle tracks count milliseconds.
+const SUBTITLE_TIMESCALE: u32 = 1000;
+/// Maps a chunk's offset in the file as written to its place in the file as finished.
+type Remap<'a> = &'a dyn Fn(u64) -> u64;
 /// Sample flags: a sync sample, and one that depends on others.
 const SYNC: u32 = 0x0200_0000;
 const NON_SYNC: u32 = 0x0101_0000;
@@ -28,6 +37,8 @@ struct Pending {
     d: i64,
     c: i32,
     sync: bool,
+    /// How long the sample lasts when nothing follows it, or (PCM) always.
+    natural: i64,
 }
 
 struct Entry {
@@ -46,6 +57,15 @@ struct Track {
     /// Sound: frames the decoder skips at the start.
     priming: i64,
     is_video: bool,
+    is_subtitle: bool,
+    /// PCM: bytes of one frame (all channels); 0 for the other tracks.
+    pcm_block: u32,
+    /// PCM in QuickTime's big-endian sample entries: the width to turn each sample around.
+    pcm_swap: Option<usize>,
+    /// Sound: the frames the encoder was given, when fewer than the packets hold.
+    valid_frames: Option<i64>,
+    /// Subtitles: where the last cue ended.
+    cue_end: Option<i64>,
     /// The first packet's (presentation, decode) times.
     first: Option<(i64, i64)>,
     last_d: Option<i64>,
@@ -67,12 +87,32 @@ struct Track {
 }
 
 impl Track {
-    fn new(spec: &TrackSpec, id: u32) -> Track {
+    /// Ticks of the media the track shows: all of it after the priming, or the sound's own
+    /// length when the encoder's input ended inside the last packet.
+    fn shown_ticks(&self, media: i64) -> i64 {
+        let after_priming = (media - self.priming).max(0);
+        match self.valid_frames {
+            Some(v) => v.clamp(0, after_priming),
+            None => after_priming,
+        }
+    }
+
+    fn new(spec: &TrackSpec, id: u32, mov: bool) -> Track {
         let (timescale, nominal, priming, is_video) = match &spec.format {
             TrackFormat::Video(v) => (VIDEO_TIMESCALE, ticks(v.frame_ns(), VIDEO_TIMESCALE).max(1), 0, true),
             TrackFormat::Audio(a) => {
                 (a.sample_rate.max(1), a.frames_per_packet() as i64, a.priming_frames as i64, false)
             }
+            TrackFormat::Subtitle(_) => (SUBTITLE_TIMESCALE, 2000, 0, false),
+        };
+        let (pcm_block, pcm_swap) = match &spec.format {
+            TrackFormat::Audio(a) => match a.codec {
+                // QuickTime's `sowt` is little-endian; its 24- and 32-bit entries are big-endian
+                AudioCodec::Pcm(Pcm::S16) => (a.pcm_frame_bytes(), None),
+                AudioCodec::Pcm(p) => (a.pcm_frame_bytes(), mov.then_some(p.bytes() as usize)),
+                _ => (0, None),
+            },
+            _ => (0, None),
         };
         Track {
             spec: spec.clone(),
@@ -81,6 +121,11 @@ impl Track {
             nominal,
             priming,
             is_video,
+            is_subtitle: matches!(spec.format, TrackFormat::Subtitle(_)),
+            pcm_block,
+            pcm_swap,
+            valid_frames: None,
+            cue_end: None,
             first: None,
             last_d: None,
             pending: None,
@@ -99,9 +144,14 @@ impl Track {
         }
     }
 
-    /// The pending sample, now `duration` long, into the fragment and the index.
-    fn commit(&mut self, duration: i64) {
+    /// The pending sample into the fragment and the index: it lasts until `next_d` (the next
+    /// sample's decode time), or its natural length when nothing follows (PCM: always).
+    fn commit(&mut self, next_d: Option<i64>) {
         let Some(p) = self.pending.take() else { return };
+        let duration = match next_d {
+            Some(n) if self.pcm_block == 0 => n - p.d,
+            _ => p.natural,
+        };
         let duration = duration.clamp(1, u32::MAX as i64) as u32;
         let size = p.data.len() as u32;
         self.frag_base.get_or_insert(p.d);
@@ -128,8 +178,12 @@ impl Track {
 
 pub(crate) struct Mp4Writer {
     file: File,
+    path: PathBuf,
     pos: u64,
     mov: bool,
+    kind: Container,
+    /// The fragments' media (start in the file, length), in file order.
+    segments: Vec<(u64, u64)>,
     options: RecorderOptions,
     tracks: Vec<Track>,
     init_moov_at: u64,
@@ -142,13 +196,22 @@ pub(crate) struct Mp4Writer {
 }
 
 impl Mp4Writer {
-    pub fn create(path: &Path, mov: bool, specs: &[TrackSpec], options: &RecorderOptions) -> Result<Mp4Writer, Error> {
-        let tracks: Vec<Track> = specs.iter().enumerate().map(|(i, s)| Track::new(s, i as u32 + 1)).collect();
+    pub fn create(
+        path: &Path,
+        kind: Container,
+        specs: &[TrackSpec],
+        options: &RecorderOptions,
+    ) -> Result<Mp4Writer, Error> {
+        let mov = kind == Container::Mov;
+        let tracks: Vec<Track> = specs.iter().enumerate().map(|(i, s)| Track::new(s, i as u32 + 1, mov)).collect();
         let primary = tracks.iter().position(|t| t.is_video).unwrap_or(0);
         let mut w = Mp4Writer {
             file: File::create(path)?,
+            path: path.to_path_buf(),
             pos: 0,
             mov,
+            kind,
+            segments: Vec::new(),
             options: options.clone(),
             tracks,
             init_moov_at: 0,
@@ -160,7 +223,7 @@ impl Mp4Writer {
         let mut head = Vec::new();
         w.ftyp(&mut head);
         let moov_at = head.len() as u64;
-        w.moov(&mut head, true, None);
+        w.moov(&mut head, true, None, &|o| o);
         w.put(&head)?;
         w.init_moov_at = moov_at;
         if w.options.sync_fragments {
@@ -181,6 +244,12 @@ impl Mp4Writer {
                 o.bytes(b"qt  ");
                 o.u32(0x2005_0300);
                 o.bytes(b"qt  ");
+            } else if self.kind == Container::M4a {
+                o.bytes(b"M4A ");
+                o.u32(0);
+                for brand in [b"M4A ", b"mp42", b"isom", b"iso6"] {
+                    o.bytes(brand);
+                }
             } else {
                 o.bytes(b"isom");
                 o.u32(0x200);
@@ -194,6 +263,13 @@ impl Mp4Writer {
                     .any(|t| matches!(&t.spec.format, TrackFormat::Video(v) if v.codec == VideoCodec::H264));
                 if h264 {
                     o.bytes(b"avc1");
+                }
+                if self
+                    .tracks
+                    .iter()
+                    .any(|t| matches!(&t.spec.format, TrackFormat::Video(v) if v.codec == VideoCodec::Av1))
+                {
+                    o.bytes(b"av01");
                 }
             }
         });
@@ -246,9 +322,13 @@ impl Mp4Writer {
         for &(at, i) in &fields {
             moof[at..at + 4].copy_from_slice(&(offset as i32).to_be_bytes());
             let t = &mut self.tracks[i];
-            t.chunks.push((moof_at + offset, t.frag.len() as u32));
+            // a chunk's size in the unit its sample table counts: samples, or frames for PCM
+            let units =
+                t.frag.iter().map(|e| e.size).sum::<u32>().checked_div(t.pcm_block).unwrap_or(t.frag.len() as u32);
+            t.chunks.push((moof_at + offset, units));
             offset += t.frag_data.len() as u64;
         }
+        self.segments.push((moof_at + moof.len() as u64 + mdat_header, total));
         let mut header = Vec::with_capacity(16);
         if mdat_header == 16 {
             header.u32(1);
@@ -277,14 +357,14 @@ impl Mp4Writer {
     /// The `moov`: while recording (`fragmented`), the tracks without samples and `mvex`;
     /// finished, the full sample tables and the chapter track `chapters` (its id, duration in
     /// ms, and its samples' offset, sizes and durations).
-    fn moov(&self, out: &mut Vec<u8>, fragmented: bool, chapters: Option<&Chapters>) {
+    fn moov(&self, out: &mut Vec<u8>, fragmented: bool, chapters: Option<&Chapters>, remap: Remap<'_>) {
         let durations: Vec<(i64, i64, i64)> = self
             .tracks
             .iter()
             .map(|t| {
                 let media = (t.end_d - t.first_d.unwrap_or(0)).max(0);
                 let empty = ticks_to_ms(t.first_d.unwrap_or(0).max(0), t.timescale);
-                let shown = ticks_to_ms((media - t.priming).max(0), t.timescale);
+                let shown = ticks_to_ms(t.shown_ticks(media), t.timescale);
                 (media, empty, shown)
             })
             .collect();
@@ -299,10 +379,10 @@ impl Mp4Writer {
             for (i, t) in self.tracks.iter().enumerate() {
                 let (media, empty, shown) = if fragmented { (0, 0, 0) } else { durations[i] };
                 let chapter_ref = chapters.filter(|_| i == self.primary).map(|c| c.id);
-                self.trak(o, t, fragmented, media, empty, shown, chapter_ref);
+                self.trak(o, t, fragmented, media, empty, shown, chapter_ref, remap);
             }
             if let Some(c) = chapters {
-                self.chapter_trak(o, c);
+                self.chapter_trak(o, c, remap);
             }
             if fragmented {
                 bx(o, b"mvex", |o| {
@@ -317,17 +397,23 @@ impl Mp4Writer {
                     }
                 });
             }
-            if let Some(title) = &self.options.title {
+            let smpb = if fragmented || self.mov { None } else { self.gapless_info(&durations) };
+            if self.options.title.is_some() || smpb.is_some() {
                 bx(o, b"udta", |o| {
-                    if self.mov {
-                        // QuickTime's international text: length, language, text
-                        bx(o, b"\xA9nam", |o| {
-                            o.u16(title.len() as u16);
-                            o.u16(0x55C4);
-                            o.bytes(title.as_bytes());
-                        });
-                    } else {
-                        bx(o, b"name", |o| o.bytes(title.as_bytes()));
+                    if let Some(title) = &self.options.title {
+                        if self.mov {
+                            // QuickTime's international text: length, language, text
+                            bx(o, b"\xA9nam", |o| {
+                                o.u16(title.len() as u16);
+                                o.u16(0x55C4);
+                                o.bytes(title.as_bytes());
+                            });
+                        } else {
+                            bx(o, b"name", |o| o.bytes(title.as_bytes()));
+                        }
+                    }
+                    if !self.mov && (smpb.is_some() || self.options.title.is_some()) && !fragmented {
+                        self.meta(o, smpb.as_deref());
                     }
                 });
             }
@@ -344,11 +430,14 @@ impl Mp4Writer {
         empty_ms: i64,
         shown_ms: i64,
         chapter_ref: Option<u32>,
+        remap: Remap<'_>,
     ) {
         bx(out, b"trak", |o| {
             let (w, h, volume, group) = match &t.spec.format {
                 TrackFormat::Video(v) => (v.width, v.height, 0, 0),
                 TrackFormat::Audio(_) => (0, 0, 0x0100, 1),
+                // the cues sit on the picture
+                TrackFormat::Subtitle(_) => self.picture_size().map_or((0, 0, 0, 0), |(w, h)| (w, h, 0, 0)),
             };
             tkhd(o, t.id, 0x7, empty_ms + shown_ms, group, volume, w, h);
             // edits: the time before the track's first sample, then the media from its
@@ -388,12 +477,19 @@ impl Mp4Writer {
             }
             bx(o, b"mdia", |o| {
                 mdhd(o, t.timescale, media, &t.spec.language);
-                let (kind, name): (&[u8; 4], &str) =
-                    if t.is_video { (b"vide", "VideoHandler") } else { (b"soun", "SoundHandler") };
+                let (kind, name): (&[u8; 4], &str) = if t.is_video {
+                    (b"vide", "VideoHandler")
+                } else if t.is_subtitle {
+                    (b"sbtl", "SubtitleHandler")
+                } else {
+                    (b"soun", "SoundHandler")
+                };
                 self.hdlr(o, b"mhlr", kind, name);
                 bx(o, b"minf", |o| {
                     if t.is_video {
                         fbx(o, b"vmhd", 0, 1, |o| o.zeros(8));
+                    } else if t.is_subtitle {
+                        self.text_header(o);
                     } else {
                         fbx(o, b"smhd", 0, 0, |o| o.zeros(4));
                     }
@@ -407,12 +503,15 @@ impl Mp4Writer {
                             match &t.spec.format {
                                 TrackFormat::Video(v) => self.video_entry(o, v),
                                 TrackFormat::Audio(a) => self.audio_entry(o, a, t.id),
+                                TrackFormat::Subtitle(_) => {
+                                    tx3g_entry(o, self.picture_size().map_or(18, |(_, h)| (h / 20).clamp(14, 72)) as u8)
+                                }
                             }
                         });
                         if fragmented {
                             empty_tables(o);
                         } else {
-                            tables(o, t);
+                            tables(o, t, remap);
                         }
                     });
                 });
@@ -420,7 +519,86 @@ impl Mp4Writer {
         });
     }
 
-    fn chapter_trak(&self, out: &mut Vec<u8>, c: &Chapters) {
+    /// The first video track's size.
+    fn picture_size(&self) -> Option<(u32, u32)> {
+        self.tracks.iter().find_map(|t| match &t.spec.format {
+            TrackFormat::Video(v) => Some((v.width, v.height)),
+            _ => None,
+        })
+    }
+
+    /// A text track's media header: ISO's null header, QuickTime's generic one with text.
+    fn text_header(&self, o: &mut Vec<u8>) {
+        if self.mov {
+            bx(o, b"gmhd", |o| {
+                fbx(o, b"gmin", 0, 0, |o| {
+                    o.u16(0x40);
+                    o.u16(0x8000);
+                    o.u16(0x8000);
+                    o.u16(0x8000);
+                    o.i16(0);
+                    o.u16(0);
+                });
+                bx(o, b"text", |o| {
+                    for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+                        o.u32(v);
+                    }
+                });
+            });
+        } else {
+            fbx(o, b"nmhd", 0, 0, |_| {});
+        }
+    }
+
+    /// `iTunSMPB`'s text for the first AAC track: the priming, the padding after the sound and
+    /// the sound's length, so players trim to the sample (`durations` as `moov` computed them).
+    fn gapless_info(&self, durations: &[(i64, i64, i64)]) -> Option<String> {
+        let (i, t) = self.tracks.iter().enumerate().find(|(_, t)| {
+            t.priming > 0 && matches!(&t.spec.format, TrackFormat::Audio(a) if a.codec == AudioCodec::Aac)
+        })?;
+        let media = durations[i].0;
+        let valid = t.shown_ticks(media);
+        let padding = (media - t.priming - valid).max(0);
+        Some(format!(
+            " 00000000 {:08X} {:08X} {:016X} 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000",
+            t.priming, padding, valid
+        ))
+    }
+
+    /// `meta` with the iTunes-style list: the title and the gapless information.
+    fn meta(&self, o: &mut Vec<u8>, smpb: Option<&str>) {
+        fbx(o, b"meta", 0, 0, |o| {
+            fbx(o, b"hdlr", 0, 0, |o| {
+                o.u32(0);
+                o.bytes(b"mdir");
+                o.bytes(b"appl");
+                o.zeros(8);
+                o.u8(0);
+            });
+            bx(o, b"ilst", |o| {
+                if let Some(title) = &self.options.title {
+                    bx(o, b"\xA9nam", |o| {
+                        fbx(o, b"data", 0, 1, |o| {
+                            o.u32(0);
+                            o.bytes(title.as_bytes());
+                        });
+                    });
+                }
+                if let Some(text) = smpb {
+                    bx(o, b"----", |o| {
+                        fbx(o, b"mean", 0, 0, |o| o.bytes(b"com.apple.iTunes"));
+                        fbx(o, b"name", 0, 0, |o| o.bytes(b"iTunSMPB"));
+                        fbx(o, b"data", 0, 1, |o| {
+                            o.u32(0);
+                            o.bytes(text.as_bytes());
+                        });
+                    });
+                }
+            });
+        });
+    }
+
+    fn chapter_trak(&self, out: &mut Vec<u8>, c: &Chapters, remap: Remap<'_>) {
         bx(out, b"trak", |o| {
             // in the movie, not enabled: players show it as chapters, not as text
             tkhd(o, c.id, 0x2, c.total_ms, 0, 0, 0, 0);
@@ -428,26 +606,15 @@ impl Mp4Writer {
                 mdhd(o, MOVIE_TIMESCALE, c.total_ms, "und");
                 self.hdlr(o, b"mhlr", b"text", "ChapterHandler");
                 bx(o, b"minf", |o| {
+                    self.text_header(o);
                     if self.mov {
-                        bx(o, b"gmhd", |o| {
-                            fbx(o, b"gmin", 0, 0, |o| {
-                                o.u16(0x40);
-                                o.u16(0x8000);
-                                o.u16(0x8000);
-                                o.u16(0x8000);
-                                o.i16(0);
-                                o.u16(0);
-                            });
-                        });
                         self.hdlr(o, b"dhlr", b"alis", "DataHandler");
-                    } else {
-                        fbx(o, b"nmhd", 0, 0, |_| {});
                     }
                     self.dinf(o);
                     bx(o, b"stbl", |o| {
                         fbx(o, b"stsd", 0, 0, |o| {
                             o.u32(1);
-                            tx3g_entry(o);
+                            tx3g_entry(o, 18);
                         });
                         fbx(o, b"stts", 0, 0, |o| {
                             o.u32(c.durations.len() as u32);
@@ -471,7 +638,7 @@ impl Mp4Writer {
                         });
                         fbx(o, b"co64", 0, 0, |o| {
                             o.u32(1);
-                            o.u64(c.offset);
+                            o.u64(remap(c.offset));
                         });
                     });
                 });
@@ -513,6 +680,10 @@ impl Mp4Writer {
             VideoCodec::H264 => *b"avc1",
             VideoCodec::Hevc { .. } => *b"hvc1",
             VideoCodec::ProRes(p) => p.fourcc(),
+            VideoCodec::Av1 => *b"av01",
+            VideoCodec::Vp9 => *b"vp09",
+            // the container check keeps these out
+            VideoCodec::Vp8 | VideoCodec::Ffv1 => *b"avc1",
         };
         bx(out, &fourcc, |o| {
             o.zeros(6);
@@ -537,12 +708,30 @@ impl Mp4Writer {
             o.u8(n as u8);
             o.bytes(&name[..n]);
             o.zeros(31 - n);
-            o.u16(0x18);
+            // depth: 24 bits, 32 with alpha (ProRes 4444's alpha)
+            o.u16(if v.alpha && matches!(v.codec, VideoCodec::ProRes(_) | VideoCodec::Hevc { .. }) {
+                0x20
+            } else {
+                0x18
+            });
             o.i16(-1);
             match v.codec {
                 VideoCodec::H264 => bx(o, b"avcC", |o| o.bytes(&v.config)),
-                VideoCodec::Hevc { .. } => bx(o, b"hvcC", |o| o.bytes(&v.config)),
-                VideoCodec::ProRes(_) => {}
+                VideoCodec::Hevc { .. } => {
+                    bx(o, b"hvcC", |o| o.bytes(&v.config));
+                    // the alpha layer's own configuration, when the encoder has one
+                    if v.alpha && !v.alpha_config.is_empty() {
+                        bx(o, b"lhvC", |o| o.bytes(&v.alpha_config));
+                    }
+                    // straight alpha: the colour isn't multiplied by it (premultiplied is the
+                    // default when this box is absent)
+                    if v.alpha && v.alpha_straight {
+                        bx(o, b"almo", |o| o.u32(0x0000_0100));
+                    }
+                }
+                VideoCodec::Av1 => bx(o, b"av1C", |o| o.bytes(&v.config)),
+                VideoCodec::Vp9 => bx(o, b"vpcC", |o| o.bytes(&v.config)),
+                _ => {}
             }
             colr(o, &v.color, self.mov);
             bx(o, b"pasp", |o| {
@@ -559,23 +748,40 @@ impl Mp4Writer {
             });
         };
         let rate = (a.sample_rate.min(65_535)) << 16;
+        let bytes = a.bits_per_sample.div_ceil(8);
+        // ISO's version-0 entry: after the data reference index, 8 reserved bytes, channels,
+        // sample size, 4 reserved bytes, the rate
+        let iso = |o: &mut Vec<u8>, bits: u32| {
+            o.zeros(6);
+            o.u16(1);
+            o.zeros(8);
+            o.u16(a.channels as u16);
+            o.u16(bits as u16);
+            o.u16(0);
+            o.u16(0);
+            o.u32(rate);
+        };
+        // QuickTime's version-1 entry: the same, then four numbers about packets
+        let qt1 = |o: &mut Vec<u8>, bits: u32, compression: i16, per_packet: u32, bpp: u32, bpf: u32, bps: u32| {
+            o.zeros(6);
+            o.u16(1);
+            o.u16(1);
+            o.u16(0);
+            o.u32(0);
+            o.u16(a.channels as u16);
+            o.u16(bits as u16);
+            o.i16(compression);
+            o.u16(0);
+            o.u32(rate);
+            o.u32(per_packet);
+            o.u32(bpp);
+            o.u32(bpf);
+            o.u32(bps);
+        };
         match (a.codec, self.mov) {
             (AudioCodec::Aac, true) => bx(out, b"mp4a", |o| {
-                // QuickTime's sound description, version 1, with the descriptor in `wave`
-                o.zeros(6);
-                o.u16(1);
-                o.u16(1);
-                o.u16(0);
-                o.u32(0);
-                o.u16(a.channels as u16);
-                o.u16(16);
-                o.i16(-2);
-                o.u16(0);
-                o.u32(rate);
-                o.u32(a.frames_per_packet());
-                o.u32(0);
-                o.u32(0);
-                o.u32(2);
+                // the descriptor sits in `wave`
+                qt1(o, 16, -2, a.frames_per_packet(), 0, 0, 2);
                 bx(o, b"wave", |o| {
                     bx(o, b"frma", |o| o.bytes(b"mp4a"));
                     bx(o, b"mp4a", |o| o.u32(0));
@@ -584,24 +790,57 @@ impl Mp4Writer {
                     o.u32(0);
                 });
             }),
-            (codec, _) => {
-                let fourcc = if codec == AudioCodec::Aac { b"mp4a" } else { b"Opus" };
+            (AudioCodec::Aac, false) => bx(out, b"mp4a", |o| {
+                iso(o, 16);
+                esds(o);
+            }),
+            (AudioCodec::Opus, _) => bx(out, b"Opus", |o| {
+                iso(o, 16);
+                bx(o, b"dOps", |o| o.bytes(&audio_config::opus_dops(&a.config)));
+            }),
+            (AudioCodec::Alac, mov) => bx(out, b"alac", |o| {
+                if mov {
+                    qt1(o, a.bits_per_sample, -2, a.frames_per_packet(), 0, 0, bytes);
+                } else {
+                    iso(o, a.bits_per_sample);
+                }
+                // the magic cookie
+                fbx(o, b"alac", 0, 0, |o| o.bytes(&a.config));
+            }),
+            (AudioCodec::Flac, _) => bx(out, b"fLaC", |o| {
+                iso(o, a.bits_per_sample);
+                fbx(o, b"dfLa", 0, 0, |o| {
+                    // one metadata block, the last: STREAMINFO
+                    o.u8(0x80);
+                    o.u24(a.config.len() as u32);
+                    o.bytes(&a.config);
+                });
+            }),
+            (AudioCodec::Pcm(p), true) => {
+                let fourcc: &[u8; 4] = match p {
+                    Pcm::S16 => b"sowt",
+                    Pcm::S24 => b"in24",
+                    Pcm::S32 => b"in32",
+                    Pcm::F32 => b"fl32",
+                };
                 bx(out, fourcc, |o| {
-                    o.zeros(6);
-                    o.u16(1);
-                    o.zeros(8);
-                    o.u16(a.channels as u16);
-                    o.u16(16);
-                    o.u16(0);
-                    o.u16(0);
-                    o.u32(rate);
-                    if codec == AudioCodec::Aac {
-                        esds(o);
+                    if p == Pcm::S16 {
+                        iso(o, 16);
                     } else {
-                        bx(o, b"dOps", |o| o.bytes(&audio_config::opus_dops(&a.config)));
+                        qt1(o, p.bits(), 0, 1, p.bytes(), p.bytes() * a.channels, p.bytes());
                     }
                 });
             }
+            (AudioCodec::Pcm(p), false) => bx(out, if p.is_float() { b"fpcm" } else { b"ipcm" }, |o| {
+                iso(o, p.bits());
+                // ISO/IEC 23003-5: little-endian samples of this size
+                fbx(o, b"pcmC", 0, 0, |o| {
+                    o.u8(1);
+                    o.u8(p.bits() as u8);
+                });
+            }),
+            // the container check keeps Vorbis out
+            (AudioCodec::Vorbis, _) => {}
         }
     }
 
@@ -721,21 +960,24 @@ fn mdhd(out: &mut Vec<u8>, timescale: u32, duration: i64, language: &str) {
     });
 }
 
-/// Colour: `nclx` (ISO, with the range) in MP4, `nclc` in MOV.
+/// Colour: `nclx` (ISO, with the range) in MP4; QuickTime's `nclc` has no range, so a MOV
+/// gets `nclx` only for full range.
 fn colr(out: &mut Vec<u8>, c: &Color, mov: bool) {
+    let nclc = mov && !c.full_range;
     bx(out, b"colr", |o| {
-        o.bytes(if mov { b"nclc" } else { b"nclx" });
+        o.bytes(if nclc { b"nclc" } else { b"nclx" });
         o.u16(c.primaries);
         o.u16(c.transfer);
         o.u16(c.matrix);
-        if !mov {
+        if !nclc {
             o.u8(if c.full_range { 0x80 } else { 0 });
         }
     });
 }
 
-/// A 3GPP timed text sample entry, as chapter tracks use.
-fn tx3g_entry(out: &mut Vec<u8>) {
+/// A 3GPP timed text sample entry, as chapter and subtitle tracks use (white text,
+/// `font_size` points, at the bottom).
+fn tx3g_entry(out: &mut Vec<u8>, font_size: u8) {
     bx(out, b"tx3g", |o| {
         o.zeros(6);
         o.u16(1);
@@ -749,7 +991,7 @@ fn tx3g_entry(out: &mut Vec<u8>) {
         o.u16(0);
         o.u16(1);
         o.u8(0);
-        o.u8(18);
+        o.u8(font_size);
         o.bytes(&[0xFF; 4]);
         bx(o, b"ftab", |o| {
             o.u16(1);
@@ -771,7 +1013,10 @@ fn empty_tables(out: &mut Vec<u8>) {
     fbx(out, b"stco", 0, 0, |o| o.u32(0));
 }
 
-fn tables(out: &mut Vec<u8>, t: &Track) {
+fn tables(out: &mut Vec<u8>, t: &Track, remap: Remap<'_>) {
+    if t.pcm_block > 0 {
+        return pcm_tables(out, t, remap);
+    }
     fbx(out, b"stts", 0, 0, |o| {
         o.u32(t.stts.len() as u32);
         for &(n, d) in &t.stts {
@@ -796,6 +1041,18 @@ fn tables(out: &mut Vec<u8>, t: &Track) {
             }
         });
     }
+    stsc(out, t);
+    fbx(out, b"stsz", 0, 0, |o| {
+        o.u32(0);
+        o.u32(t.sizes.len() as u32);
+        for &s in &t.sizes {
+            o.u32(s);
+        }
+    });
+    co64(out, t, remap);
+}
+
+fn stsc(out: &mut Vec<u8>, t: &Track) {
     fbx(out, b"stsc", 0, 0, |o| {
         let mut runs: Vec<(u32, u32)> = Vec::new();
         for (i, &(_, n)) in t.chunks.iter().enumerate() {
@@ -810,19 +1067,60 @@ fn tables(out: &mut Vec<u8>, t: &Track) {
             o.u32(1);
         }
     });
-    fbx(out, b"stsz", 0, 0, |o| {
-        o.u32(0);
-        o.u32(t.sizes.len() as u32);
-        for &s in &t.sizes {
-            o.u32(s);
-        }
-    });
+}
+
+fn co64(out: &mut Vec<u8>, t: &Track, remap: Remap<'_>) {
     fbx(out, b"co64", 0, 0, |o| {
         o.u32(t.chunks.len() as u32);
         for &(at, _) in &t.chunks {
-            o.u64(at);
+            o.u64(remap(at));
         }
     });
+}
+
+/// PCM: every frame a sample of `block` bytes lasting one tick; chunks count frames.
+fn pcm_tables(out: &mut Vec<u8>, t: &Track, remap: Remap<'_>) {
+    let frames: u64 = t.sizes.iter().map(|&s| s as u64).sum::<u64>() / t.pcm_block.max(1) as u64;
+    fbx(out, b"stts", 0, 0, |o| {
+        o.u32(1);
+        o.u32(frames as u32);
+        o.u32(1);
+    });
+    stsc(out, t);
+    fbx(out, b"stsz", 0, 0, |o| {
+        o.u32(t.pcm_block);
+        o.u32(frames as u32);
+    });
+    co64(out, t, remap);
+}
+
+impl Mp4Writer {
+    /// Adds a sample to its track: its decode time follows from the times given (PCM: from
+    /// the samples before it), and the track's previous sample ends where this begins.
+    fn push(&mut self, i: usize, data: Vec<u8>, pts: i64, dts: i64, sync: bool, natural: i64) {
+        let t = &mut self.tracks[i];
+        let (fp, fd) = *t.first.get_or_insert((pts, dts));
+        // decode times from the first packet's presentation time on, so every track lines up
+        // on the file's clock; composition offsets make up the difference
+        let mut d = dts - fd + fp;
+        if t.pcm_block > 0
+            && let (Some(last), Some(p)) = (t.last_d, t.pending.as_ref())
+        {
+            d = last + p.natural;
+        }
+        if let Some(last) = t.last_d {
+            d = d.max(last + 1);
+        }
+        t.commit(Some(d));
+        t.last_d = Some(d);
+        t.pending = Some(Pending {
+            data,
+            d,
+            c: (pts - d).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            sync,
+            natural: natural.max(1),
+        });
+    }
 }
 
 impl Writer for Mp4Writer {
@@ -839,25 +1137,31 @@ impl Writer for Mp4Writer {
         let cut = i == self.primary
             && self.frag_start_ns.is_some()
             && ((s.keyframe && age >= interval) || age >= interval * 10);
+        if self.tracks[i].is_subtitle {
+            // text samples: an empty one fills the time between cues
+            let t = &mut self.tracks[i];
+            let duration = ticks(s.duration_ns, t.timescale).max(1);
+            if let Some(end) = t.cue_end.filter(|&e| pts > e) {
+                self.push(i, vec![0, 0], end, end, true, pts - end);
+            }
+            let t = &mut self.tracks[i];
+            t.cue_end = Some(t.cue_end.unwrap_or(0).max(pts + duration));
+            let text = &s.data[..s.data.len().min(u16::MAX as usize)];
+            let mut data = Vec::with_capacity(text.len() + 2);
+            data.u16(text.len() as u16);
+            data.bytes(text);
+            self.push(i, data, pts, pts, true, duration);
+            return Ok(());
+        }
         let t = &mut self.tracks[i];
-        let (fp, fd) = *t.first.get_or_insert((pts, dts));
-        // decode times from the first packet's presentation time on, so every track lines up
-        // on the file's clock; composition offsets make up the difference
-        let mut d = dts - fd + fp;
-        if let Some(last) = t.last_d {
-            d = d.max(last + 1);
+        let mut data = s.data;
+        if let Some(width) = t.pcm_swap {
+            for sample in data.chunks_exact_mut(width) {
+                sample.reverse();
+            }
         }
-        let duration = t.pending.as_ref().map(|p| d - p.d);
-        if let Some(duration) = duration {
-            t.commit(duration);
-        }
-        t.last_d = Some(d);
-        t.pending = Some(Pending {
-            data: s.data,
-            d,
-            c: (pts - d).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            sync: s.keyframe,
-        });
+        let natural = if t.pcm_block > 0 { (data.len() / t.pcm_block as usize) as i64 } else { t.nominal };
+        self.push(i, data, pts, dts, s.keyframe, natural);
         if cut {
             self.flush_fragment()?;
             self.frag_start_ns = Some(s.pts_ns);
@@ -867,10 +1171,15 @@ impl Writer for Mp4Writer {
         Ok(())
     }
 
+    fn set_valid_frames(&mut self, track: usize, frames: i64) {
+        if let Some(t) = self.tracks.get_mut(track) {
+            t.valid_frames = Some(frames);
+        }
+    }
+
     fn finish(&mut self, markers: &[Marker], duration_ns: i64) -> Result<u64, Error> {
         for t in &mut self.tracks {
-            let nominal = t.nominal;
-            t.commit(nominal);
+            t.commit(None);
         }
         self.flush_fragment()?;
         let mut chapters = self.chapter_samples(markers, duration_ns);
@@ -883,7 +1192,7 @@ impl Writer for Mp4Writer {
             self.put(data)?;
         }
         let mut moov = Vec::new();
-        self.moov(&mut moov, false, chapters.as_ref().map(|(_, c)| c));
+        self.moov(&mut moov, false, chapters.as_ref().map(|(_, c)| c), &|o| o);
         self.put(&moov)?;
         self.file.sync_data()?;
         // the recording-time headers become free space: the new index is the file's
@@ -894,6 +1203,80 @@ impl Writer for Mp4Writer {
         }
         self.file.seek(SeekFrom::Start(self.pos))?;
         self.file.sync_all()?;
+        if self.options.fast_start {
+            return self.fast_start(chapters.as_ref());
+        }
         Ok(self.pos)
+    }
+}
+
+impl Mp4Writer {
+    /// The finished file again as `ftyp`, `moov`, one `mdat`: the media copied across in its
+    /// order and every chunk offset moved with it. Written beside the file and renamed over it,
+    /// so a failure leaves the first file whole.
+    fn fast_start(&mut self, chapters: Option<&(Vec<u8>, Chapters)>) -> Result<u64, Error> {
+        let mut segments = std::mem::take(&mut self.segments);
+        if let Some((data, c)) = chapters {
+            segments.push((c.offset, data.len() as u64));
+        }
+        let chapters = chapters.map(|(_, c)| c);
+        let total: u64 = segments.iter().map(|s| s.1).sum();
+        let mdat_header: u64 = if total + 8 > u32::MAX as u64 { 16 } else { 8 };
+        let mut head = Vec::new();
+        self.ftyp(&mut head);
+        // the index's size doesn't depend on the offsets it holds (they are always 64-bit)
+        let mut probe = Vec::new();
+        self.moov(&mut probe, false, chapters, &|o| o);
+        let base = head.len() as u64 + probe.len() as u64 + mdat_header;
+        let mut starts = Vec::with_capacity(segments.len());
+        let mut acc = 0u64;
+        for s in &segments {
+            starts.push(acc);
+            acc += s.1;
+        }
+        let remap = |off: u64| -> u64 {
+            let k = segments.partition_point(|s| s.0 <= off).saturating_sub(1);
+            base + starts[k] + off.saturating_sub(segments[k].0)
+        };
+        let mut moov = Vec::with_capacity(probe.len());
+        self.moov(&mut moov, false, chapters, &remap);
+        debug_assert_eq!(moov.len(), probe.len());
+
+        let tmp = self.path.with_extension("faststart.tmp");
+        let result = (|| -> Result<u64, Error> {
+            let mut src = File::open(&self.path)?;
+            let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+            out.write_all(&head)?;
+            out.write_all(&moov)?;
+            if mdat_header == 16 {
+                out.write_all(&1u32.to_be_bytes())?;
+                out.write_all(b"mdat")?;
+                out.write_all(&(total + 16).to_be_bytes())?;
+            } else {
+                out.write_all(&((total + 8) as u32).to_be_bytes())?;
+                out.write_all(b"mdat")?;
+            }
+            for &(at, len) in &segments {
+                src.seek(SeekFrom::Start(at))?;
+                std::io::copy(&mut (&mut src).take(len), &mut out)?;
+            }
+            let file = out.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            drop(src);
+            Ok(file.metadata()?.len())
+        })();
+        match result {
+            Ok(len) => {
+                // the old handle must be closed before the new file takes its name
+                self.file = File::open(&tmp)?;
+                std::fs::rename(&tmp, &self.path)?;
+                self.pos = len;
+                Ok(len)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 }

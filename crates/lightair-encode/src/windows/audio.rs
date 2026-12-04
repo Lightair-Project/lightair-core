@@ -41,6 +41,8 @@ impl AudioEncoder {
         match settings.codec {
             AudioCodec::Aac => AacEncoder::new(settings).map(AudioEncoder::Aac),
             AudioCodec::Opus => OpusEncoder::new(settings).map(AudioEncoder::Opus),
+            // lossless sound is made by `stills::flac` (FLAC) or taken as PCM; no ALAC encoder here
+            other => Err(Error::Unsupported(format!("Media Foundation doesn't encode {} here", other.name()))),
         }
     }
 

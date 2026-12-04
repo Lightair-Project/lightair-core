@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext4, I
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonQuality, eAVEncCommonRateControlMode_Quality,
+    CODECAPI_AVEncCommonMultipassMode, CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate,
     IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
@@ -46,10 +46,13 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020, MFVideoTransFunc_709,
-    MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
-    eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020, MFVideoPrimaries_DCI_P3,
+    MFVideoPrimaries_EBU3213, MFVideoPrimaries_SMPTE_C, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_10,
+    MFVideoTransFunc_709, MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransFunc_sRGB,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
 };
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -117,7 +120,8 @@ fn subtype(codec: VideoCodec) -> Option<GUID> {
     match codec {
         VideoCodec::H264 => Some(MFVideoFormat_H264),
         VideoCodec::Hevc { .. } => Some(MFVideoFormat_HEVC),
-        VideoCodec::ProRes(_) => None,
+        // not made by the Media Foundation hardware encoders here
+        VideoCodec::ProRes(_) | VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Ffv1 => None,
     }
 }
 
@@ -371,7 +375,14 @@ impl VideoEncoder {
     /// immediate context (`encode_copy`), so once the video processor has converted it the slot
     /// is free again (anything written into it next is ordered after that read on the GPU), and
     /// the encoder's lookahead holds only the converter's textures.
-    fn encode_slot_as(&self, index: u32, fence_value: u64, pts_ns: i64, keyframe: bool, ours: bool) -> Result<(), Error> {
+    fn encode_slot_as(
+        &self,
+        index: u32,
+        fence_value: u64,
+        pts_ns: i64,
+        keyframe: bool,
+        ours: bool,
+    ) -> Result<(), Error> {
         let Some(slot) = self.shared.pool.slots.get(index as usize) else {
             return Err(Error::Invalid("no such input slot"));
         };
@@ -837,13 +848,27 @@ fn describe_picture(t: &IMFMediaType, settings: &VideoSettings) -> Result<(), Er
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)).map_err(platform(what))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(platform(what))?;
         let c = &settings.color;
-        let primaries = if c.primaries == 9 { MFVideoPrimaries_BT2020 } else { MFVideoPrimaries_BT709 };
+        // ISO/IEC 23091-2 code points to Media Foundation's names (BT.709 for the rest)
+        let primaries = match c.primaries {
+            5 => MFVideoPrimaries_EBU3213,
+            6 => MFVideoPrimaries_SMPTE170M,
+            7 => MFVideoPrimaries_SMPTE_C,
+            9 => MFVideoPrimaries_BT2020,
+            11 | 12 => MFVideoPrimaries_DCI_P3,
+            _ => MFVideoPrimaries_BT709,
+        };
         let transfer = match c.transfer {
+            8 => MFVideoTransFunc_10,
+            13 => MFVideoTransFunc_sRGB,
             16 => MFVideoTransFunc_2084,
             18 => MFVideoTransFunc_HLG,
             _ => MFVideoTransFunc_709,
         };
-        let matrix = if c.matrix == 9 { MFVideoTransferMatrix_BT2020_10 } else { MFVideoTransferMatrix_BT709 };
+        let matrix = match c.matrix {
+            5 | 6 => MFVideoTransferMatrix_BT601,
+            9 | 10 => MFVideoTransferMatrix_BT2020_10,
+            _ => MFVideoTransferMatrix_BT709,
+        };
         let range = if c.full_range { MFNominalRange_0_255 } else { MFNominalRange_16_235 };
         // colour tags are advice: an encoder that doesn't take one still encodes
         let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries.0 as u32);
@@ -859,6 +884,10 @@ fn input_subtype(input: InputFormat) -> GUID {
         InputFormat::Bgra => MFVideoFormat_ARGB32,
         InputFormat::Nv12 => MFVideoFormat_NV12,
         InputFormat::P010 => MFVideoFormat_P010,
+        // refused before this is asked (see `configure`)
+        InputFormat::P210 | InputFormat::P410 | InputFormat::P216 | InputFormat::P416 | InputFormat::Ayuv16 => {
+            MFVideoFormat_P010
+        }
     }
 }
 
@@ -873,8 +902,19 @@ fn configure(
     options: &Options,
     kbps: u32,
 ) -> Result<(Mft, Option<Converter>), Error> {
-    let transform: IMFTransform =
-        unsafe { activate.ActivateObject() }.map_err(platform(STARTS))?;
+    if matches!(
+        settings.input,
+        InputFormat::P210 | InputFormat::P410 | InputFormat::P216 | InputFormat::P416 | InputFormat::Ayuv16
+    ) {
+        return Err(Error::Unsupported(format!(
+            "{} doesn't take {:?} pictures (the hardware encoders here take BGRA, NV12 and P010)",
+            info.name, settings.input
+        )));
+    }
+    if settings.alpha.is_some() {
+        return Err(Error::Unsupported("the hardware encoders here don't keep alpha".into()));
+    }
+    let transform: IMFTransform = unsafe { activate.ActivateObject() }.map_err(platform(STARTS))?;
     let attributes =
         unsafe { transform.GetAttributes() }.map_err(platform("the hardware encoder has no attributes"))?;
     unsafe {
@@ -939,6 +979,16 @@ fn configure(
         tracing::debug!(encoder = %info.name, on, taken, "spatial adaptive quantisation");
     }
 
+    // quality over speed for a file (an encoder that has no such knob ignores these): the
+    // encoder's quality-versus-speed trade towards quality, and its multi-pass mode (what the
+    // drivers offer as look-ahead) when the encode isn't live
+    if !live {
+        let q = settings.quality.map_or(80, |q| (q.clamp(0.0, 1.0) * 100.0).round() as u32).max(70);
+        let taken = set_u32(&codec, &CODECAPI_AVEncCommonQualityVsSpeed, if settings.realtime { 60 } else { q });
+        let multipass = !settings.realtime && set_u32(&codec, &CODECAPI_AVEncCommonMultipassMode, 2);
+        tracing::debug!(encoder = %info.name, taken, multipass, "quality settings");
+    }
+
     // the output type first: an encoder offers its input types for the output it makes
     let subtype = subtype(settings.codec).ok_or(Error::Unsupported("no such encoder".into()))?;
     let output = media_type(&MFMediaType_Video, &subtype)?;
@@ -951,7 +1001,7 @@ fn configure(
         },
         VideoCodec::Hevc { main10: false } => eAVEncH265VProfile_Main_420_8.0 as u32,
         VideoCodec::Hevc { main10: true } => eAVEncH265VProfile_Main_420_10.0 as u32,
-        VideoCodec::ProRes(_) => 0,
+        _ => 0,
     };
     unsafe {
         output

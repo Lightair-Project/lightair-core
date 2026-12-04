@@ -1,4 +1,6 @@
-//! Matroska, written cluster by cluster in a segment of unknown size.
+//! Matroska and WebM, written cluster by cluster in a segment of unknown size. WebM mode
+//! writes the `webm` DocType and leaves out what the WebM profile doesn't have (chapters, the
+//! segment UUID, the title, lacing flags).
 //!
 //! While recording the file is: the EBML header, the segment (size unknown), space kept for
 //! the seek head, `Info` (with a duration of 0), `Tracks`, then one cluster per keyframe
@@ -13,7 +15,7 @@ use std::path::Path;
 
 use super::{Marker, RecorderOptions, Sample, TrackSpec, Writer, uid};
 use crate::Error;
-use crate::format::{AudioCodec, TrackFormat, VideoCodec};
+use crate::format::{AudioCodec, Pcm, SubtitleCodec, TrackFormat, VideoCodec};
 
 // element ids
 const EBML: u32 = 0x1A45_DFA3;
@@ -123,6 +125,7 @@ pub(crate) struct MkvWriter {
     file: File,
     pos: u64,
     options: RecorderOptions,
+    webm: bool,
     /// Where the segment's size, its data, the seek head's space and the duration are.
     segment_size_at: u64,
     segment_data_at: u64,
@@ -143,14 +146,19 @@ pub(crate) struct MkvWriter {
 }
 
 impl MkvWriter {
-    pub fn create(path: &Path, tracks: &[TrackSpec], options: &RecorderOptions) -> Result<MkvWriter, Error> {
+    pub fn create(
+        path: &Path,
+        webm: bool,
+        tracks: &[TrackSpec],
+        options: &RecorderOptions,
+    ) -> Result<MkvWriter, Error> {
         let mut head = Vec::new();
         master(&mut head, EBML, |o| {
             uint(o, 0x4286, 1); // EBMLVersion
             uint(o, 0x42F7, 1); // EBMLReadVersion
             uint(o, 0x42F2, 4); // EBMLMaxIDLength
             uint(o, 0x42F3, 8); // EBMLMaxSizeLength
-            string(o, 0x4282, "matroska"); // DocType
+            string(o, 0x4282, if webm { "webm" } else { "matroska" }); // DocType
             uint(o, 0x4287, 4); // DocTypeVersion
             uint(o, 0x4285, 2); // DocTypeReadVersion
         });
@@ -167,12 +175,14 @@ impl MkvWriter {
             uint(&mut info, 0x2AD7B1, TIMESTAMP_SCALE);
             string(&mut info, 0x4D80, &options.writing_app); // MuxingApp
             string(&mut info, 0x5741, &options.writing_app); // WritingApp
-            if let Some(title) = &options.title {
-                string(&mut info, 0x7BA9, title);
+            if !webm {
+                if let Some(title) = &options.title {
+                    string(&mut info, 0x7BA9, title);
+                }
+                let mut segment_uid = uid().to_be_bytes().to_vec();
+                segment_uid.extend_from_slice(&uid().wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+                element(&mut info, 0x73A4, &segment_uid); // SegmentUUID
             }
-            let mut segment_uid = uid().to_be_bytes().to_vec();
-            segment_uid.extend_from_slice(&uid().wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
-            element(&mut info, 0x73A4, &segment_uid); // SegmentUUID
             let before = info.len();
             float(&mut info, 0x4489, 0.0); // Duration, filled in when finished
             let duration_in_info = before + 3; // id (2) + size (1)
@@ -185,7 +195,7 @@ impl MkvWriter {
         let tracks_at = head.len() as u64;
         master(&mut head, TRACKS, |o| {
             for (i, t) in tracks.iter().enumerate() {
-                master(o, 0xAE, |o| track_entry(o, i, t));
+                master(o, 0xAE, |o| track_entry(o, i, t, webm));
             }
         });
         let mut file = File::create(path)?;
@@ -198,6 +208,7 @@ impl MkvWriter {
             file,
             pos: head.len() as u64,
             options: options.clone(),
+            webm,
             segment_size_at,
             segment_data_at,
             seek_head_at,
@@ -255,11 +266,39 @@ impl MkvWriter {
         let mut head = Vec::with_capacity(4);
         put_size(&mut head, s.track as u64 + 1);
         head.extend_from_slice(&rel.to_be_bytes());
-        head.push(if s.keyframe { 0x80 } else { 0 });
-        put_id(&mut self.cluster, 0xA3);
-        put_size(&mut self.cluster, (head.len() + s.data.len()) as u64);
-        self.cluster.extend_from_slice(&head);
-        self.cluster.extend_from_slice(&s.data);
+        if s.duration_ns <= 0 && s.alpha.is_none() {
+            head.push(if s.keyframe { 0x80 } else { 0 });
+            put_id(&mut self.cluster, 0xA3);
+            put_size(&mut self.cluster, (head.len() + s.data.len()) as u64);
+            self.cluster.extend_from_slice(&head);
+            self.cluster.extend_from_slice(&s.data);
+            return Ok(());
+        }
+        // a block group: the block, how long it shows, the alpha plane, and (for a picture that
+        // needs others) a reference to one before it
+        head.push(0);
+        head.extend_from_slice(&s.data);
+        let mut group = Vec::with_capacity(head.len() + 32);
+        element(&mut group, 0xA1, &head);
+        if s.duration_ns > 0 {
+            uint(&mut group, 0x9B, (s.duration_ns / 1_000_000).max(1) as u64);
+        }
+        if !s.keyframe {
+            // a reference to the picture before (the time is as good as any: readers take
+            // the block's presence)
+            let mut v = Vec::new();
+            v.extend_from_slice(&(-1i8).to_be_bytes());
+            element(&mut group, 0xFB, &v);
+        }
+        if let Some(alpha) = &s.alpha {
+            master(&mut group, 0x75A1, |o| {
+                master(o, 0xA6, |o| {
+                    uint(o, 0xEE, 1); // BlockAddID
+                    element(o, 0xA5, alpha); // BlockAdditional
+                });
+            });
+        }
+        element(&mut self.cluster, 0xA0, &group);
         Ok(())
     }
 
@@ -294,10 +333,12 @@ impl MkvWriter {
     }
 }
 
-fn track_entry(o: &mut Vec<u8>, i: usize, t: &TrackSpec) {
+fn track_entry(o: &mut Vec<u8>, i: usize, t: &TrackSpec, webm: bool) {
     uint(o, 0xD7, i as u64 + 1); // TrackNumber
     uint(o, 0x73C5, uid()); // TrackUID
-    uint(o, 0x9C, 0); // FlagLacing
+    if !webm {
+        uint(o, 0x9C, 0); // FlagLacing
+    }
     string(o, 0x22B59C, &t.language); // Language
     if let Some(name) = &t.name {
         string(o, 0x536E, name);
@@ -309,13 +350,22 @@ fn track_entry(o: &mut Vec<u8>, i: usize, t: &TrackSpec) {
                 VideoCodec::H264 => ("V_MPEG4/ISO/AVC", v.config.clone()),
                 VideoCodec::Hevc { .. } => ("V_MPEGH/ISO/HEVC", v.config.clone()),
                 VideoCodec::ProRes(p) => ("V_PRORES", p.fourcc().to_vec()),
+                VideoCodec::Av1 => ("V_AV1", v.config.clone()),
+                VideoCodec::Vp9 => ("V_VP9", Vec::new()),
+                VideoCodec::Vp8 => ("V_VP8", Vec::new()),
+                VideoCodec::Ffv1 => ("V_FFV1", v.config.clone()),
             };
             string(o, 0x86, codec);
-            element(o, 0x63A2, &private);
+            if !private.is_empty() {
+                element(o, 0x63A2, &private);
+            }
             uint(o, 0x23E383, v.frame_ns().max(1) as u64); // DefaultDuration
             master(o, 0xE0, |o| {
                 uint(o, 0xB0, v.width as u64);
                 uint(o, 0xBA, v.height as u64);
+                if v.alpha && matches!(v.codec, VideoCodec::Vp9 | VideoCodec::Vp8) {
+                    uint(o, 0x53C0, 1); // AlphaMode: the alpha plane rides in BlockAdditions
+                }
                 master(o, 0x55B0, |o| {
                     uint(o, 0x55B1, v.color.matrix as u64);
                     uint(o, 0x55B9, if v.color.full_range { 2 } else { 1 });
@@ -326,24 +376,53 @@ fn track_entry(o: &mut Vec<u8>, i: usize, t: &TrackSpec) {
         }
         TrackFormat::Audio(a) => {
             uint(o, 0x83, 2);
-            string(
-                o,
-                0x86,
-                match a.codec {
-                    AudioCodec::Aac => "A_AAC",
-                    AudioCodec::Opus => "A_OPUS",
-                },
-            );
-            element(o, 0x63A2, &a.config);
+            let (codec, private): (&str, Vec<u8>) = match a.codec {
+                AudioCodec::Aac => ("A_AAC", a.config.clone()),
+                AudioCodec::Opus => ("A_OPUS", a.config.clone()),
+                AudioCodec::Vorbis => ("A_VORBIS", a.config.clone()),
+                // "fLaC", then STREAMINFO as the last metadata block
+                AudioCodec::Flac => {
+                    let mut p = b"fLaC".to_vec();
+                    p.push(0x80);
+                    p.extend_from_slice(&(a.config.len() as u32).to_be_bytes()[1..]);
+                    p.extend_from_slice(&a.config);
+                    ("A_FLAC", p)
+                }
+                // the 24-byte `ALACSpecificConfig` (the magic cookie without its box header)
+                AudioCodec::Alac => ("A_ALAC", a.config.clone()),
+                AudioCodec::Pcm(Pcm::F32) => ("A_PCM/FLOAT/IEEE", Vec::new()),
+                AudioCodec::Pcm(_) => ("A_PCM/INT/LIT", Vec::new()),
+            };
+            string(o, 0x86, codec);
+            if !private.is_empty() {
+                element(o, 0x63A2, &private);
+            }
             // the encoder's priming: subtracted from every block's time
-            uint(o, 0x56AA, a.priming_ns().max(0) as u64);
+            if matches!(a.codec, AudioCodec::Aac | AudioCodec::Opus) {
+                uint(o, 0x56AA, a.priming_ns().max(0) as u64);
+            }
             if a.codec == AudioCodec::Opus {
                 uint(o, 0x56BB, 80_000_000); // SeekPreRoll
             }
             master(o, 0xE1, |o| {
                 float(o, 0xB5, a.sample_rate as f64);
                 uint(o, 0x9F, a.channels as u64);
+                if matches!(a.codec, AudioCodec::Pcm(_) | AudioCodec::Flac | AudioCodec::Alac) {
+                    uint(o, 0x6264, a.bits_per_sample as u64); // BitDepth
+                }
             });
+        }
+        TrackFormat::Subtitle(s) => {
+            uint(o, 0x83, 0x11);
+            match s.codec {
+                SubtitleCodec::Text => string(o, 0x86, "S_TEXT/UTF8"),
+                // the WebM profile's name, which Matroska readers know too (the newer
+                // `S_TEXT/WEBVTT` isn't read by ffmpeg-based players)
+                SubtitleCodec::WebVtt => {
+                    string(o, 0x86, "D_WEBVTT/SUBTITLES");
+                    element(o, 0x63A2, b"WEBVTT\n\n");
+                }
+            }
         }
     }
 }
@@ -378,6 +457,8 @@ impl Writer for MkvWriter {
             });
         }
         let chapters_at = self.pos + tail.len() as u64;
+        // WebM has no chapters
+        let markers = if self.webm { &[][..] } else { markers };
         if !markers.is_empty() {
             master(&mut tail, CHAPTERS, |o| {
                 master(o, 0x45B9, |o| {

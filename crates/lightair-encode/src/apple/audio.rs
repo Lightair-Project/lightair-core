@@ -1,7 +1,7 @@
-//! AAC-LC and Opus through AudioToolbox's `AudioConverter`.
+//! AAC-LC, Opus and Apple Lossless through AudioToolbox's `AudioConverter`.
 //!
 //! Interleaved 32-bit float PCM goes in as it comes (any number of frames); whole packets
-//! (1024 frames for AAC, 960 for Opus) come out. A packet's time is the program time of the
+//! (1024 frames for AAC, 960 for Opus, 4096 for Apple Lossless) come out. A packet's time is the program time of the
 //! input frame it starts at, counted from the first frame ever given, as the engine's sound
 //! packets carry it; the encoder's priming (the format's `priming_frames`) is the file's to
 //! trim.
@@ -11,12 +11,14 @@ use std::ptr::{self, NonNull};
 
 use objc2_audio_toolbox::{
     AudioConverterDispose, AudioConverterFillComplexBuffer, AudioConverterGetProperty, AudioConverterNew,
-    AudioConverterPrimeInfo, AudioConverterRef, AudioConverterSetProperty, kAudioConverterEncodeBitRate,
-    kAudioConverterPrimeInfo, kAudioConverterPropertyMaximumOutputPacketSize,
+    AudioConverterPrimeInfo, AudioConverterRef, AudioConverterSetProperty, kAudioConverterCompressionMagicCookie,
+    kAudioConverterEncodeBitRate, kAudioConverterPrimeInfo, kAudioConverterPropertyMaximumOutputPacketSize,
 };
 use objc2_core_audio_types::{
-    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioStreamPacketDescription, kAudioFormatFlagIsFloat,
-    kAudioFormatFlagIsPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC, kAudioFormatOpus,
+    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioStreamPacketDescription,
+    kAppleLosslessFormatFlag_16BitSourceData, kAppleLosslessFormatFlag_20BitSourceData,
+    kAppleLosslessFormatFlag_24BitSourceData, kAppleLosslessFormatFlag_32BitSourceData, kAudioFormatAppleLossless,
+    kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC, kAudioFormatOpus,
 };
 
 use crate::Error;
@@ -29,24 +31,44 @@ pub struct AudioSettings {
     pub sample_rate: u32,
     /// 1 or 2.
     pub channels: u32,
-    /// AAC: 96–320; Opus: 32–256.
+    /// AAC: 96–320 (the encoder takes the nearest rate it offers for the channels and rate);
+    /// Opus: 32–256; Apple Lossless: unused.
     pub bitrate_kbps: u32,
+    /// Apple Lossless: the source's bits (16, 20, 24 or 32); unused by the other codecs.
+    pub bits_per_sample: u32,
 }
 
 impl AudioSettings {
     pub fn aac(kbps: u32) -> AudioSettings {
-        AudioSettings { codec: AudioCodec::Aac, sample_rate: 48_000, channels: 2, bitrate_kbps: kbps }
+        AudioSettings {
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: kbps,
+            bits_per_sample: 16,
+        }
     }
 
     pub fn opus(kbps: u32) -> AudioSettings {
-        AudioSettings { codec: AudioCodec::Opus, sample_rate: 48_000, channels: 2, bitrate_kbps: kbps }
+        AudioSettings {
+            codec: AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: kbps,
+            bits_per_sample: 16,
+        }
+    }
+
+    /// Apple Lossless of `bits` (16, 20, 24 or 32) at `sample_rate`.
+    pub fn alac(sample_rate: u32, channels: u32, bits: u32) -> AudioSettings {
+        AudioSettings { codec: AudioCodec::Alac, sample_rate, channels, bitrate_kbps: 0, bits_per_sample: bits }
     }
 }
 
 /// One encoded packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedAudio {
-    /// Raw AAC (no ADTS header) or an Opus packet.
+    /// Raw AAC (no ADTS header), an Opus packet or an Apple Lossless frame.
     pub data: Vec<u8>,
     /// The program time of the packet's first input frame.
     pub pts_ns: i64,
@@ -103,7 +125,7 @@ pub struct AudioEncoder {
     format: AudioFormat,
     /// Interleaved frames waiting for a whole packet.
     pending: Vec<f32>,
-    /// The program time of the first frame ever given, and packets made since.
+    /// The program time of the first frame ever given, and frames made since.
     start: Option<i64>,
     made: i64,
     out: Vec<u8>,
@@ -120,6 +142,15 @@ impl AudioEncoder {
         if settings.codec == AudioCodec::Opus && settings.sample_rate != 48_000 {
             return Err(Error::Unsupported("Opus is encoded at 48 kHz only".into()));
         }
+        if !matches!(settings.codec, AudioCodec::Aac | AudioCodec::Opus | AudioCodec::Alac) {
+            return Err(Error::Unsupported(format!("AudioToolbox doesn't encode {} here", settings.codec.name())));
+        }
+        let (lossless_flag, bits) = match settings.bits_per_sample {
+            0..=16 => (kAppleLosslessFormatFlag_16BitSourceData, 16),
+            17..=20 => (kAppleLosslessFormatFlag_20BitSourceData, 20),
+            21..=24 => (kAppleLosslessFormatFlag_24BitSourceData, 24),
+            _ => (kAppleLosslessFormatFlag_32BitSourceData, 32),
+        };
         let input = AudioStreamBasicDescription {
             mSampleRate: settings.sample_rate as f64,
             mFormatID: kAudioFormatLinearPCM,
@@ -135,10 +166,15 @@ impl AudioEncoder {
             mSampleRate: settings.sample_rate as f64,
             mFormatID: match settings.codec {
                 AudioCodec::Aac => kAudioFormatMPEG4AAC,
-                AudioCodec::Opus => kAudioFormatOpus,
+                AudioCodec::Alac => kAudioFormatAppleLossless,
+                _ => kAudioFormatOpus,
             },
-            // AAC-LC's object type
-            mFormatFlags: if settings.codec == AudioCodec::Aac { 2 } else { 0 },
+            // AAC-LC's object type; Apple Lossless's source bit depth
+            mFormatFlags: match settings.codec {
+                AudioCodec::Aac => 2,
+                AudioCodec::Alac => lossless_flag,
+                _ => 0,
+            },
             mBytesPerPacket: 0,
             mFramesPerPacket: settings.codec.frames_per_packet(),
             mBytesPerFrame: 0,
@@ -166,12 +202,26 @@ impl AudioEncoder {
             max_packet: 0,
             ended: false,
         };
-        let bps: u32 = settings.bitrate_kbps * 1000;
-        let status = unsafe {
-            AudioConverterSetProperty(converter, kAudioConverterEncodeBitRate, 4, NonNull::from(&bps).cast())
-        };
-        if status != 0 {
-            tracing::warn!(status, kbps = settings.bitrate_kbps, "the sound encoder kept its own bitrate");
+        if settings.codec != AudioCodec::Alac {
+            // the rate asked for, else the nearest lower one the encoder offers (AAC takes
+            // 320 kbps for stereo; a rate it refuses falls to the next)
+            let ladder = [320u32, 288, 256, 224, 192, 160, 128, 112, 96, 80, 64, 48, 32];
+            let asked = settings.bitrate_kbps;
+            let mut chosen = None;
+            for kbps in std::iter::once(asked).chain(ladder.into_iter().filter(|&k| k < asked)) {
+                let bps: u32 = kbps * 1000;
+                let status = unsafe {
+                    AudioConverterSetProperty(converter, kAudioConverterEncodeBitRate, 4, NonNull::from(&bps).cast())
+                };
+                if status == 0 {
+                    chosen = Some(kbps);
+                    break;
+                }
+            }
+            match chosen {
+                Some(kbps) => encoder.format.bitrate_kbps = kbps,
+                None => tracing::warn!(kbps = asked, "the sound encoder kept its own bitrate"),
+            }
         }
         let mut max_packet: u32 = 0;
         let mut size = 4u32;
@@ -196,13 +246,30 @@ impl AudioEncoder {
             )
         };
         let priming = match (status, prime.leadingFrames, settings.codec) {
+            // lossless: nothing is added
+            (_, _, AudioCodec::Alac) => 0,
             (0, n, _) if n > 0 => n,
             // the usual encoder delays when the converter doesn't say
             (_, _, AudioCodec::Aac) => 2112,
-            (_, _, AudioCodec::Opus) => 312,
+            _ => 312,
         };
-        encoder.format =
-            AudioFormat::new(settings.codec, settings.sample_rate, channels, settings.bitrate_kbps, priming);
+        let bitrate = encoder.format.bitrate_kbps;
+        encoder.format = if settings.codec == AudioCodec::Alac {
+            let mut cookie = vec![0u8; 256];
+            let mut size = cookie.len() as u32;
+            let status = unsafe {
+                AudioConverterGetProperty(
+                    converter,
+                    kAudioConverterCompressionMagicCookie,
+                    NonNull::from(&mut size),
+                    NonNull::new(cookie.as_mut_ptr()).expect("a vec").cast(),
+                )
+            };
+            cookie.truncate(if status == 0 { size as usize } else { 0 });
+            AudioFormat::alac(settings.sample_rate, channels, bits, 4096, &cookie)
+        } else {
+            AudioFormat::new(settings.codec, settings.sample_rate, channels, bitrate, priming)
+        };
         Ok(encoder)
     }
 
@@ -304,11 +371,17 @@ impl AudioEncoder {
             if bytes.is_empty() {
                 continue;
             }
+            // Apple Lossless says how many frames each packet holds; the one it ends the stream
+            // with holds none and is no sound
+            let frames = if self.format.codec == AudioCodec::Alac { d.mVariableFramesInPacket } else { fpp };
+            if frames == 0 {
+                continue;
+            }
             // packet k starts at input frame k × frames-per-packet (its sound is delayed by
             // the priming, which files trim)
-            let pts_ns = start + self.made * fpp as i64 * 1_000_000_000 / rate;
-            self.made += 1;
-            out.push(EncodedAudio { data: bytes.to_vec(), pts_ns, frames: fpp });
+            let pts_ns = start + self.made * 1_000_000_000 / rate;
+            self.made += frames as i64;
+            out.push(EncodedAudio { data: bytes.to_vec(), pts_ns, frames });
         }
         Ok(())
     }
