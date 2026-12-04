@@ -1,0 +1,33 @@
+# The contributor licence agreement (docs/CLA.md): a pull request's authors sign it once, by a
+# comment, for Lightair Core and Lightair both. Signatures are kept in this repository's
+# cla-signatures branch, which the desktop's own check reads and writes too.
+name: CLA
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened, closed, synchronize]
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && (github.event.comment.body == 'recheck' || github.event.comment.body == 'I have read the Lightair CLA and I hereby sign it'))
+    steps:
+      - uses: contributor-assistant/github-action@v2.6.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-document: https://github.com/Lightair-Project/lightair-core/blob/main/docs/CLA.md
+          path-to-signatures: signatures/cla.json
+          branch: cla-signatures
+          allowlist: MoonGoblinDev,dependabot[bot],github-actions[bot]
+          custom-pr-sign-comment: I have read the Lightair CLA and I hereby sign it
+          custom-notsigned-prcomment: Thanks for your pull request. Lightair is dual-licensed, so before it can be merged, please read the [Lightair Contributor Licence Agreement](https://github.com/Lightair-Project/lightair-core/blob/main/docs/CLA.md) and sign it by posting the comment below. You sign once, for Lightair Core and Lightair both.
+          signed-commit-message: "CLA signed by $contributorName in $owner/$repo#$pullRequestNo"

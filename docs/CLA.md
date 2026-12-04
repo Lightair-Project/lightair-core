@@ -1,8 +1,5 @@
 # Lightair Contributor Licence Agreement
 
-> **Draft, not in force.** This is a plain-language draft for a lawyer to review before it's
-> used. Until it's final, outside contributions aren't merged (`CONTRIBUTING.md`).
-
 This agreement is between you (the contributor) and Bregas S. Wicaksono (MoonGoblin), the
 copyright holder of Lightair Core and of Lightair, the desktop app ("the Maintainer"). It covers
 every contribution you submit to either (Lightair-Project/lightair-core and
@@ -44,7 +41,14 @@ everyone under the GPL as part of the Project it went into.
 
 ## 6. Agreeing
 
-You agree by signing (the method will be set when the agreement is final, for example a
-CLA-signing service or a signed-off commit that names this agreement and its version).
+You agree by signing with CLA Assistant: on your first pull request to either Project, its check
+asks you to sign with your GitHub account, once, for every later contribution to both. Your
+signature records your GitHub account, the time and this agreement's version. If you contribute
+for your employer, sign only once they've agreed (section 4).
 
-Version: draft 2, 1 December 2026 (draft 1, 20 November 2026, covered Lightair Core only).
+## 7. Questions
+
+Ask hello@lightair.app.
+
+Version 1.0, 4 December 2026 (draft 2, 1 December 2026; draft 1, 20 November 2026, covered
+Lightair Core only).
