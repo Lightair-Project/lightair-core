@@ -5,7 +5,7 @@
 //! samples from the first sample shown: an encoder's priming (MP3's LAME/Xing delay) comes out as
 //! negative timestamps, and the track's `duration` leaves out the priming and the padding.
 //! Seeking lands on the packet containing the time, backed up as far as the codec needs to
-//! rebuild its state (MP3's bit reservoir).
+//! rebuild its state (MP3's bit reservoir and filter memory), at the packet's exact time.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
@@ -175,14 +175,25 @@ impl Demuxer for AudioFileDemuxer {
     }
 
     /// Every packet of an audio file is a sync sample, so both modes land on the packet that
-    /// holds `ts` (for MP3, a few packets before it, to rebuild the bit reservoir).
+    /// holds `ts` (for MP3, a few packets before it, to rebuild the bit reservoir and the
+    /// synthesis filter). The packets that follow are labelled exactly; the ones before `ts`
+    /// are the decoder's warm-up, for the caller to drop after decoding.
     fn seek(&mut self, _track: usize, ts: i64, _mode: SeekMode) -> Result<i64> {
-        let min = -i64::from(self.tracks[0].audio.as_ref().map_or(0, |a| a.priming));
+        let audio = self.tracks[0].audio.as_ref();
+        let min = -i64::from(audio.map_or(0, |a| a.priming));
         let ts = ts.max(min);
         self.at_end = false;
+        // MP3's synthesis filter carries over from the frame before, on top of the bit reservoir
+        // the reader backs up for: one more frame, so the first samples at `ts` are exact.
+        let warm = if self.tracks[0].codec == Codec::Mp3 { audio.map_or(0, |a| i64::from(a.frame_samples)) } else { 0 };
+        // Accurate: the reader walks the frame headers from the start, so the packet's time is
+        // exact for any file (the coarse mode guesses it from the byte offset, which is off for
+        // variable bit rates and files with a tag frame, and labels the samples a frame or more
+        // early).
+        let target = (ts - warm).max(min);
         match self
             .reader
-            .seek(SymSeekMode::Coarse, SeekTo::Timestamp { ts: Timestamp::new(ts), track_id: self.sym_track })
+            .seek(SymSeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(target), track_id: self.sym_track })
         {
             Ok(done) => Ok(done.actual_ts.get()),
             Err(SymError::SeekError(symphonia::core::errors::SeekErrorKind::OutOfRange)) => {

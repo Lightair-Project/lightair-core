@@ -932,12 +932,12 @@ impl Media {
         resample(&mixed, channels, r, rate)
     }
 
-    /// A long track from a file whose index seeks to the exact sample (MP4, MOV, WAV, AIFF, CAF)
+    /// A long track from a file whose index seeks to the exact sample (MP4, MOV, WAV, AIFF, CAF, MP3)
     /// decoded in parts at once, one per core: each part is a range, which lands on the samples a
     /// whole decode gives. `None` when it isn't worth it or a part couldn't be read so.
     fn audio_in_parts(&self, track: usize, rate: u32, channels: u16) -> Option<Vec<f32>> {
         use crate::sniff::Format;
-        if !matches!(self.info.format, Format::Mp4 | Format::Mov | Format::Wav | Format::Aiff | Format::Caf) {
+        if !matches!(self.info.format, Format::Mp4 | Format::Mov | Format::Wav | Format::Aiff | Format::Caf | Format::Mp3) {
             return None;
         }
         let t = self.info.tracks.get(track)?;
