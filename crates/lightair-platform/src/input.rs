@@ -130,6 +130,9 @@ pub struct Recorder {
     running: Arc<AtomicBool>,
     samples: Arc<Mutex<Vec<Sample>>>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// Wakes this recorder's own listening thread (never another recorder's: several record
+    /// at once, a Studio take beside a pointer overlay and the widgets' input feed).
+    waker: Arc<imp::Waker>,
     pub listening: bool,
 }
 
@@ -169,10 +172,11 @@ impl Recorder {
             );
         }
         let listening = can_listen();
-        if listening && let Some(t) = imp::listen(started, running.clone(), samples.clone()) {
+        let waker = Arc::new(imp::Waker::default());
+        if listening && let Some(t) = imp::listen(started, running.clone(), samples.clone(), waker.clone()) {
             threads.push(t);
         }
-        Recorder { running, samples, threads, listening }
+        Recorder { running, samples, threads, waker, listening }
     }
 
     /// The samples since the last call, in time order.
@@ -189,9 +193,10 @@ impl Recorder {
     }
 
     fn halt(&mut self) {
-        // (before waking: a thread not yet waiting sees it, `imp::listen`)
+        // (before waking: a thread not yet waiting sees it, `imp::listen`; one the wake misses
+        // sees it within `imp::POLL`, so this join always ends)
         self.running.store(false, Ordering::SeqCst);
-        imp::wake();
+        self.waker.wake();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -208,7 +213,7 @@ impl Drop for Recorder {
 mod imp {
     use super::{Event, Sample, Shape, modifiers};
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -250,8 +255,9 @@ mod imp {
         -> CFRunLoopSourceRef;
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: *const c_void);
-        fn CFRunLoopRun();
+        fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
         fn CFRunLoopStop(rl: CFRunLoopRef);
+        static kCFRunLoopDefaultMode: *const c_void;
         static kCFRunLoopCommonModes: *const c_void;
     }
 
@@ -378,7 +384,27 @@ mod imp {
         samples: Arc<Mutex<Vec<Sample>>>,
     }
 
-    static LOOP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    /// How often a listening thread looks at whether it should stop, should a wake miss it.
+    const POLL: f64 = 0.5;
+
+    /// A recorder's listening thread's run loop, while it runs (null before and after): kept
+    /// behind a lock so a wake never reaches a loop that's gone.
+    pub struct Waker(Mutex<usize>);
+
+    impl Default for Waker {
+        fn default() -> Self {
+            Waker(Mutex::new(0))
+        }
+    }
+
+    impl Waker {
+        pub fn wake(&self) {
+            let rl = self.0.lock().unwrap();
+            if *rl != 0 {
+                unsafe { CFRunLoopStop(*rl as CFRunLoopRef) };
+            }
+        }
+    }
 
     // event types
     const L_DOWN: u32 = 1;
@@ -445,6 +471,7 @@ mod imp {
         started: Instant,
         running: Arc<AtomicBool>,
         samples: Arc<Mutex<Vec<Sample>>>,
+        waker: Arc<Waker>,
     ) -> Option<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name("lightair-input".into())
@@ -463,11 +490,12 @@ mod imp {
                 let rl = CFRunLoopGetCurrent();
                 CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                 CGEventTapEnable(port, true);
-                LOOP.store(rl, Ordering::SeqCst);
-                if running.load(Ordering::Relaxed) {
-                    CFRunLoopRun();
+                *waker.0.lock().unwrap() = rl as usize;
+                // until stopped: woken at once by `Waker::wake`, else seen within POLL
+                while running.load(Ordering::SeqCst) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, POLL, 0);
                 }
-                LOOP.store(std::ptr::null_mut(), Ordering::SeqCst);
+                *waker.0.lock().unwrap() = 0;
                 CGEventTapEnable(port, false);
                 CFRelease(source);
                 CFRelease(port);
@@ -475,19 +503,12 @@ mod imp {
             })
             .ok()
     }
-
-    pub fn wake() {
-        let rl = LOOP.load(Ordering::SeqCst);
-        if !rl.is_null() {
-            unsafe { CFRunLoopStop(rl) };
-        }
-    }
 }
 
 #[cfg(windows)]
 mod imp {
     use super::{Event, Sample, Shape, modifiers};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -504,10 +525,10 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CURSORINFO, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorInfo,
         GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
-        IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDC_WAIT, LoadCursorW, MSG, PostThreadMessageW,
-        RI_KEY_BREAK, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-        RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
-        RegisterClassW, SetWindowLongPtrW, WM_INPUT, WM_QUIT, WNDCLASSW,
+        IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDC_WAIT, KillTimer, LoadCursorW, MSG,
+        PostThreadMessageW, RI_KEY_BREAK, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+        RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
+        RI_MOUSE_WHEEL, RegisterClassW, SetTimer, SetWindowLongPtrW, WM_INPUT, WM_QUIT, WNDCLASSW,
     };
 
     pub fn pointer() -> (f32, f32) {
@@ -584,7 +605,21 @@ mod imp {
         samples: Arc<Mutex<Vec<Sample>>>,
     }
 
-    static THREAD: AtomicU32 = AtomicU32::new(0);
+    /// How often a listening thread looks at whether it should stop, should a wake miss it (ms).
+    const POLL_MS: u32 = 500;
+
+    /// A recorder's listening thread, while it runs (0 before and after).
+    #[derive(Default)]
+    pub struct Waker(Mutex<u32>);
+
+    impl Waker {
+        pub fn wake(&self) {
+            let t = self.0.lock().unwrap();
+            if *t != 0 {
+                unsafe { PostThreadMessageW(*t, WM_QUIT, 0, 0) };
+            }
+        }
+    }
 
     fn mods() -> u16 {
         let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
@@ -668,6 +703,7 @@ mod imp {
         started: Instant,
         running: Arc<AtomicBool>,
         samples: Arc<Mutex<Vec<Sample>>>,
+        waker: Arc<Waker>,
     ) -> Option<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name("lightair-input".into())
@@ -705,26 +741,22 @@ mod imp {
                     RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
                 ];
                 RegisterRawInputDevices(devices.as_ptr(), 2, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
-                THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+                *waker.0.lock().unwrap() = GetCurrentThreadId();
+                // a tick on this thread's queue: a stop the wake missed is seen within POLL_MS
+                let timer = SetTimer(std::ptr::null_mut(), 0, POLL_MS, None);
                 let mut msg: MSG = std::mem::zeroed();
                 // stopped before the thread could be woken (`wake` found no thread yet, and
                 // `running` is cleared before it looks): nothing will post WM_QUIT
                 while running.load(Ordering::SeqCst) && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     DispatchMessageW(&msg);
                 }
-                THREAD.store(0, Ordering::SeqCst);
+                KillTimer(std::ptr::null_mut(), timer);
+                *waker.0.lock().unwrap() = 0;
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(hwnd);
                 drop(Box::from_raw(sink));
             })
             .ok()
-    }
-
-    pub fn wake() {
-        let t = THREAD.load(Ordering::SeqCst);
-        if t != 0 {
-            unsafe { PostThreadMessageW(t, WM_QUIT, 0, 0) };
-        }
     }
 }
 
@@ -758,10 +790,19 @@ mod imp {
     pub fn request_listen() -> bool {
         true
     }
-    pub fn listen(_: Instant, _: Arc<AtomicBool>, _: Arc<Mutex<Vec<Sample>>>) -> Option<std::thread::JoinHandle<()>> {
+    #[derive(Default)]
+    pub struct Waker;
+    impl Waker {
+        pub fn wake(&self) {}
+    }
+    pub fn listen(
+        _: Instant,
+        _: Arc<AtomicBool>,
+        _: Arc<Mutex<Vec<Sample>>>,
+        _: Arc<Waker>,
+    ) -> Option<std::thread::JoinHandle<()>> {
         None
     }
-    pub fn wake() {}
 }
 
 #[cfg(test)]
