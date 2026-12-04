@@ -155,6 +155,13 @@ impl Demuxer for AudioFileDemuxer {
             let p = match self.reader.next_packet() {
                 Ok(Some(p)) => p,
                 Ok(None) | Err(SymError::ResetRequired) => return Ok(None),
+                // a file cut short (a WAV whose data chunk says more than is there): its whole
+                // packets were given, the rest is not there
+                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    tracing::warn!("the audio file ends before its data should");
+                    self.at_end = true;
+                    return Ok(None);
+                }
                 Err(e) => return Err(map_err(e, self.format)),
             };
             if p.track_id != self.sym_track {
