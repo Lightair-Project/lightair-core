@@ -30,6 +30,7 @@ exceptions = [
   { name = "lightair-packages",    allow = ["GPL-3.0-or-later"] },
   { name = "lightair-capture",     allow = ["GPL-3.0-or-later"] },
   { name = "lightair-check",       allow = ["GPL-3.0-or-later"] },
+  { name = "lightair-isolate",     allow = ["GPL-3.0-or-later"] },
   { name = "lightair-pack",        allow = ["GPL-3.0-or-later"] },
   { name = "lightair-voice",       allow = ["GPL-3.0-or-later"] },
   { name = "lightair-script",      allow = ["GPL-3.0-or-later"] },
