@@ -11,7 +11,7 @@
 //!   4:2:2 (H.264/HEVC's default, chroma location type 0), centred vertically; top-left (type 2)
 //!   when the stream says so.
 //! - **Transfer**: SDR is shown as it is (its R'G'B' are the canvas's); a picture whose primaries
-//!   aren't BT.709's (BT.2020, BT.601's 525 and 625 line, Display P3) is converted in linear light,
+//!   aren't BT.709's (BT.2020, Display P3; not SD's, shown as BT.709 as players do) is converted in linear light,
 //!   taking the canvas's sRGB curve as the SDR decoding. **HDR** (PQ, HLG) is tone-mapped onto the
 //!   SDR canvas: PQ's nits, or HLG through the BT.2100 reference OOTF at 1000 nits (system gamma
 //!   1.2), are divided by BT.2408's 203-nit SDR white, then **extended Reinhard on luminance**
@@ -124,12 +124,12 @@ fn ycbcr_matrix(matrix: u8) -> [[f32; 3]; 3] {
 }
 
 /// The chromaticities (x, y) of red, green, blue and white for an H.273 primaries code; `None`
-/// for BT.709 itself and for what isn't known.
+/// for BT.709 itself, for what isn't known, and for standard definition's 525- and 625-line
+/// primaries (codes 5, 6, 7): close to BT.709's, and shown as BT.709 by players and cameras
+/// alike, so converting them would only make SD video look unlike it does everywhere else.
 fn primaries(code: u8) -> Option<[(f64, f64); 4]> {
     const D65: (f64, f64) = (0.3127, 0.3290);
     Some(match code {
-        5 => [(0.64, 0.33), (0.29, 0.60), (0.15, 0.06), D65],
-        6 | 7 => [(0.630, 0.340), (0.310, 0.595), (0.155, 0.070), D65],
         9 => [(0.708, 0.292), (0.170, 0.797), (0.131, 0.046), D65],
         11 | 12 => [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060), D65],
         _ => return None,
@@ -685,6 +685,14 @@ pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &CpuImage) -> O
             (
                 Kind::Planar { depth, sub: (1 << sx.min(1), 1 << sy.min(1)), alpha: false },
                 vec![one(0, f, (w, h))?, one(1, f, c)?, one(2, f, c)?],
+            )
+        }
+        PixelFormat::YuvaPlanar { depth, chroma_shift: (sx, sy) } => {
+            let f = if depth > 8 { F::R16Uint } else { F::R8Uint };
+            let c = (half(w, sx), half(h, sy));
+            (
+                Kind::Planar { depth, sub: (1 << sx.min(1), 1 << sy.min(1)), alpha: true },
+                vec![one(0, f, (w, h))?, one(1, f, c)?, one(2, f, c)?, one(3, f, (w, h))?],
             )
         }
         PixelFormat::Yuva444 { depth } => {

@@ -38,6 +38,9 @@ pub enum PixelFormat {
     Yuv { depth: u8, chroma_shift: (u8, u8) },
     /// Planar Y, Cb, Cr, A at `depth` bits, 4:4:4 (ProRes 4444 with alpha in software).
     Yuva444 { depth: u8 },
+    /// Planar Y, Cb, Cr, A at `depth` bits (as [`PixelFormat::Yuv`]), chroma shifted by
+    /// `chroma_shift`, alpha at full size and full range, straight (VP9 with alpha).
+    YuvaPlanar { depth: u8, chroma_shift: (u8, u8) },
 }
 
 /// One plane of a CPU picture.
