@@ -1,6 +1,7 @@
 //! Still pictures: PNG, JPEG, GIF, WebP, BMP and TIFF through the `image` and `gif` crates,
 //! HEIC and AVIF through the platform's image decoder (ImageIO on Apple platforms; on Windows
-//! HEIC through Lightair's own HEIF reader and the GPU's HEVC decoding).
+//! HEIC through Lightair's own HEIF reader and the GPU's HEVC decoding, AVIF through the same
+//! reader and rav1d).
 //!
 //! Pictures come out as 8-bit RGBA with **premultiplied alpha**, the same as
 //! [`PixelFormat::Rgba8`], in a [`CpuImage`], with the file's orientation (JPEG/TIFF/WebP EXIF)
@@ -351,24 +352,31 @@ fn platform_size(path: &Path, _format: Format) -> Result<(u32, u32)> {
 
 // Windows: HEIC through Lightair's own reading of the HEIF boxes and the GPU's HEVC decoding
 // (`decode::windows::heif`); no Microsoft extension is needed on a GPU that decodes HEVC. AVIF
-// has no reader here yet (its items are AV1: `decode::soft::av1` would decode them once the
-// boxes are read), so it's "can't read" and the caller falls back.
+// through the same boxes (alpha plane, grids, rotation and mirroring included) and its AV1 items
+// decoded by rav1d (`decode::dxva::heif::decode_avif`); without the `av1` feature it's "can't
+// read" and the caller falls back.
 #[cfg(windows)]
 fn platform_decode(path: &Path, format: Format) -> Result<StillImage> {
-    if format != Format::Heic {
-        return Err(Error::Unsupported(format));
-    }
-    let image = crate::decode::windows::heif::decode_heic(&std::fs::read(path)?)?;
-    // opaque RGBA8, so straight and premultiplied alike
+    let file = std::fs::read(path)?;
+    let image = match format {
+        // opaque RGBA8, so straight and premultiplied alike
+        Format::Heic => crate::decode::windows::heif::decode_heic(&file)?,
+        // premultiplied, as the alpha plane asks
+        #[cfg(feature = "av1")]
+        Format::Avif => crate::decode::dxva::heif::decode_avif(&file)?,
+        _ => return Err(Error::Unsupported(format)),
+    };
     Ok(StillImage { width: image.width, height: image.height, image })
 }
 
 #[cfg(windows)]
 fn platform_size(path: &Path, format: Format) -> Result<(u32, u32)> {
-    if format != Format::Heic {
-        return Err(Error::Unsupported(format));
+    match format {
+        Format::Heic => crate::decode::windows::heif::heic_size(&std::fs::read(path)?),
+        #[cfg(feature = "av1")]
+        Format::Avif => crate::decode::dxva::heif::avif_size(&std::fs::read(path)?),
+        _ => Err(Error::Unsupported(format)),
     }
-    crate::decode::windows::heif::heic_size(&std::fs::read(path)?)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
