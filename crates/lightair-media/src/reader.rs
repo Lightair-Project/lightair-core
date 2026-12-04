@@ -218,14 +218,13 @@ impl Media {
 
 /// What a picture costs the cache: its bytes, and whether it holds a decoder's buffer.
 fn cost(frame: &VideoFrame) -> (usize, bool) {
-    let (w, h) = (frame.image.width as usize, frame.image.height as usize);
     match &frame.image.pixels {
         Pixels::Cpu(c) => (c.planes.iter().map(|p| p.data.len()).sum(), false),
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         // (about: NV12 is 1.5 bytes a pixel, P010 3, 4:4:4 with alpha 8)
-        Pixels::PixelBuffer(_) => (w * h * 2, true),
+        Pixels::PixelBuffer(_) => (frame.image.width as usize * frame.image.height as usize * 2, true),
         #[cfg(windows)]
-        Pixels::D3d11(_) => (w * h * 3, true),
+        Pixels::D3d11(_) => (frame.image.width as usize * frame.image.height as usize * 3, true),
     }
 }
 
