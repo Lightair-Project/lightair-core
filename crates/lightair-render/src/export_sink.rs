@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use lightair_encode::encoder::{EncodedVideo, Hardware, InputFormat, VideoOutput, VideoSettings};
 use lightair_encode::{
-    AlphaMode, AudioFormat, Color, Container as Box_, Packet, Pcm, ProRes, Recorder, RecorderOptions, SubtitleFormat,
+    AlphaMode, AudioFormat, Color, Container as Box_, Packet, Pcm, Recorder, RecorderOptions, SubtitleFormat,
     TrackFormat, TrackSpec, VideoCodec as VCodec, VideoFormat,
 };
 
@@ -1172,11 +1172,11 @@ impl Writer {
                         VideoCodec::Hevc => (VCodec::Hevc { main10: false }, InputFormat::Nv12, None),
                         _ => {
                             let p = match s.profile.min(4) {
-                                0 => ProRes::Proxy,
-                                1 => ProRes::Lt,
-                                2 => ProRes::Standard,
-                                3 => ProRes::Hq,
-                                _ => ProRes::P4444,
+                                0 => lightair_encode::ProRes::Proxy,
+                                1 => lightair_encode::ProRes::Lt,
+                                2 => lightair_encode::ProRes::Standard,
+                                3 => lightair_encode::ProRes::Hq,
+                                _ => lightair_encode::ProRes::P4444,
                             };
                             let input = if p.is_444() { InputFormat::Ayuv16 } else { InputFormat::P210 };
                             (VCodec::ProRes(p), input, (alpha && p.is_444()).then_some(AlphaMode::Straight))
