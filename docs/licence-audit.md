@@ -67,6 +67,20 @@ Worth noting:
 - `option-ext` (MPL-2.0): file-level copyleft, compatible with proprietary apps and the App Store;
   list it, with a pointer to its source.
 - `webpki-root-certs` (CDLA-Permissive-2.0): permissive; list it.
+- `symphonia` 0.6 and its format and codec crates `symphonia-core`, `-common`, `-metadata`,
+  `-bundle-mp3`, `-bundle-flac`, `-codec-aac`, `-codec-alac`, `-codec-pcm`, `-codec-vorbis`,
+  `-format-riff`, `-format-caf` (MPL-2.0, added 5 December 2026 for `lightair-media`): file-level
+  copyleft, like `option-ext`; list them, with a pointer to their source. Used for WAV, AIFF, CAF,
+  MP3, FLAC and ADTS files and the MP3, FLAC, Vorbis and ALAC decoders (and AAC-LC only as the
+  last resort behind the platform's decoder). Only the features needed are on
+  (`default-features = false`).
+- `unsafe-libopus` 0.2 (BSD-3-Clause): the Opus decoder in `lightair-media` (the encoder crate
+  already used it).
+- `gif` 0.13 (MIT OR Apache-2.0): animated GIF frames with their disposal methods. `image` 0.25
+  (MIT OR Apache-2.0, features png, jpeg, gif, webp, bmp, tiff) reads the other stills in
+  `lightair-media` (it was already in `lightair-engine` and `lightair-check`).
+- `objc2-image-io` 0.3 (Zlib OR Apache-2.0 OR MIT), Apple platforms only: ImageIO, for HEIC and
+  AVIF stills.
 
 No dependency is GPL-, LGPL- or AGPL-only. Each app's own `cargo deny` enforces this on its
 whole tree (lightair-live docs/11 §1).

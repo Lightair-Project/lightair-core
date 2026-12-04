@@ -8,7 +8,7 @@
 
 use bytes::Bytes;
 
-use crate::packet::{Colour, Packet, Track};
+use crate::packet::{Codec, Colour, Packet, Track};
 use crate::{Error, Result};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -168,10 +168,15 @@ pub fn video_decoder(track: &Track, options: VideoOptions) -> Result<Box<dyn Vid
 
 /// The best audio decoder for a track on this platform, giving samples at the track's own rate
 /// and channel count.
+///
+/// Software first, except AAC: the platform's decoder takes it (patents, HE-AAC), and the
+/// software AAC-LC decoder is the last resort if the platform failed.
 pub fn audio_decoder(track: &Track) -> Result<Box<dyn AudioDecoder>> {
-    match soft::audio_decoder(track) {
-        Ok(d) => return Ok(d),
-        Err(e) => tracing::debug!("no software decoder for track {}: {e}", track.index),
+    if track.codec != Codec::Aac {
+        match soft::audio_decoder(track) {
+            Ok(d) => return Ok(d),
+            Err(e) => tracing::debug!("no software decoder for track {}: {e}", track.index),
+        }
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     match apple::audio_decoder(track) {
@@ -182,6 +187,12 @@ pub fn audio_decoder(track: &Track) -> Result<Box<dyn AudioDecoder>> {
     match windows::audio_decoder(track) {
         Ok(d) => return Ok(d),
         Err(e) => tracing::debug!("Media Foundation can't decode track {}: {e}", track.index),
+    }
+    if track.codec == Codec::Aac {
+        match soft::audio_decoder_last_resort(track) {
+            Ok(d) => return Ok(d),
+            Err(e) => tracing::debug!("no software AAC decoder for track {}: {e}", track.index),
+        }
     }
     Err(Error::NoDecoder(track.codec.name()))
 }
