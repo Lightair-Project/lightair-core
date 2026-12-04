@@ -628,8 +628,9 @@ impl Video {
                         continue;
                     }
                     let mut cache = lock(&CACHE);
-                    // the first frame of a run from the file's start is the stream's first
-                    let first = latest.is_none() && w.sync.is_some_and(|s| w.target <= s);
+                    // the first frame of a run from the file's start is the stream's first (a run
+                    // that starts exactly on a later sync sample isn't: earlier times aren't its)
+                    let first = latest.is_none() && w.target <= 0 && w.sync.is_some_and(|s| w.target <= s);
                     cache.insert(Key { pts: f.pts, ..base }, f.clone(), first);
                     if let Some(l) = latest {
                         cache.link(base, l, Some(f.pts));
@@ -803,7 +804,10 @@ impl Paced {
 
     /// The time of frame `n` in nanoseconds.
     pub fn time_ns(&self, n: u64) -> i64 {
-        self.start_ns + (n as i128 * 1_000_000_000 * self.rate.den as i128 / self.rate.num as i128) as i64
+        // rounded to the nearest nanosecond: truncating made frame n land a hair before the source
+        // frame at the same time (33 333 333 ns against 1/30 s), so it was held a frame too long
+        let num = self.rate.num as i128;
+        self.start_ns + ((n as i128 * 1_000_000_000 * self.rate.den as i128 + num / 2) / num) as i64
     }
 
     /// The time of the next frame handed out.
@@ -819,7 +823,8 @@ impl Paced {
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
         let tb = self.video.timebase();
         let t_ns = self.next_ns();
-        let ts = Timebase::NANOS.rescale_floor(t_ns, tb);
+        // to the nearest tick: a frame's own time in nanoseconds never falls short of its tick
+        let ts = Timebase::NANOS.rescale(t_ns, tb);
         if self.shown.is_none() {
             self.shown = self.video.frame_at(ts)?;
         }

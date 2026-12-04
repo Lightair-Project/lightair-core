@@ -179,7 +179,9 @@ impl Backend for NativeBackend {
             return still_rgba(path, size);
         }
         let mut v = m.video(VideoOptions::default()).map_err(|e| err(path, e))?;
-        let ts = lightair_media::Timebase::MILLIS.rescale_floor(t_ms as i64, v.timebase());
+        // the frame shown during millisecond `t_ms`: the Editor times frames in whole ms, cut short
+        // (a frame at 33.3 ms is asked for at 33), so a frame starting within it counts
+        let ts = (lightair_media::Timebase::MILLIS.rescale_floor(t_ms as i64 + 1, v.timebase()) - 1).max(0);
         let f = v.frame_at(ts).map_err(|e| err(path, e))?.ok_or_else(|| MediaError::Unreadable(path.to_path_buf()))?;
         rgba_of(&f, v.track(), size).ok_or_else(|| MediaError::Failed("the frame couldn't be converted".into()))
     }
