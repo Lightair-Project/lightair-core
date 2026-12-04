@@ -12,6 +12,7 @@ mod mkv;
 mod mp4;
 mod ogg;
 mod probe;
+mod reader;
 mod recordings;
 mod sniff;
 mod stills;

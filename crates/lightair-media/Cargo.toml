@@ -79,3 +79,7 @@ windows = { version = "0.62", features = [
 # the writers the tests build their files with (recordings, FLAC, PNG) and scratch directories
 lightair-encode = { path = "../lightair-encode" }
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# pictures for VideoToolbox's encoder to make the tests' H.264 clips from (B-frames, an edit list)
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }

@@ -39,6 +39,8 @@ hound = "3.5"
 
 [dev-dependencies]
 tempfile = "3"
+# the writers the tests build their media with (VP9 clips in MP4, PNG, recordings)
+lightair-encode = { path = "../lightair-encode" }
 
 # The Editor's player on macOS: frames drawn into IOSurfaces the window shows as they are. On
 # macOS and iOS: decoded frames taken as IOSurface-backed textures (texture.rs).
