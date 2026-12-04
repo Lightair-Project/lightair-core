@@ -11,7 +11,9 @@ publish.workspace = true
 # desktop and the Editor. An app that reads media its own way (Lightair Live) turns it off and
 # keeps lightair-media's model, demuxers, reader and the platform's decoders.
 default = ["native"]
-native = ["lightair-media/default"]
+native = ["lightair-media/default", "stills"]
+# still pictures read through lightair-media (part of `native`)
+stills = ["lightair-media/stills"]
 # Exports, proxies and reversed clips made by Lightair's own encoders (lightair-encode), FFmpeg's
 # behind them for what they can't make yet. Off by default: the phone apps export through their
 # platform's writer.

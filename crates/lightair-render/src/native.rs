@@ -57,6 +57,7 @@ fn spec_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Spec {
 /// A decoded frame as the compositor draws it, at `size`.
 fn picture_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Option<Picture> {
     let spec = spec_of(frame, track, size);
+    #[allow(unreachable_patterns)] // only CPU pictures where there's no platform decoder
     match &frame.image.pixels {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         Pixels::PixelBuffer(b) => {
@@ -101,7 +102,15 @@ fn rgba_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Option<Vec<u8
     }
 }
 
+/// A still picture as straight RGBA at `size` (the decoder gives it premultiplied). Without
+/// lightair-media's stills (an app built without `native`), pictures aren't read here.
+#[cfg(not(feature = "stills"))]
+fn still_rgba(path: &Path, _size: (u32, u32)) -> Result<Vec<u8>, MediaError> {
+    Err(MediaError::Unreadable(path.to_path_buf()))
+}
+
 /// A still picture as straight RGBA at `size` (the decoder gives it premultiplied).
+#[cfg(feature = "stills")]
 fn still_rgba(path: &Path, size: (u32, u32)) -> Result<Vec<u8>, MediaError> {
     let still = lightair_media::still::read_still(path).map_err(|e| err(path, e))?;
     let mut image = still.image.clone();
