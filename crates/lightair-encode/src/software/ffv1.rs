@@ -2,10 +2,18 @@
 //! (Matroska, `V_FFV1`).
 //!
 //! Every picture is a keyframe made of independent slices (a grid of up to 32 by default, coded
-//! on all cores), each with its own range coder, context states and 32-bit CRC; the stream's
+//! on all cores), each with its own entropy coder, context states and 32-bit CRC; the stream's
 //! configuration record ([`Encoder::config_record`]) is Matroska's CodecPrivate and carries its
-//! own CRC. Samples are predicted by the median predictor and coded with the range coder (the
-//! alternative state transition table by default), with 5-input quantised contexts.
+//! own CRC. Samples are predicted by the median predictor and coded in 5-input quantised
+//! contexts.
+//!
+//! Two entropy coders: the range coder (any depth) and Golomb-Rice codes with run mode (8-bit
+//! only; the quickest). The range coder can start every slice from initial states learned from a
+//! sample picture and carried in the configuration record, which is where most of the size
+//! comes from: [`Encoder::with_sample`] (or [`Encoder::with_samples`], better with the stream's
+//! first two pictures) tries the combinations of coder, context model, state table and learning
+//! on the sample and builds the encoder with the smallest; [`Encoder::new`] makes the plain
+//! range coder.
 //!
 //! Colour: YCbCr 4:2:0, 4:2:2 and 4:4:4 (or grey) at 8 to 16 bits with an optional alpha plane,
 //! given as separate planes ([`Input::Planar`]); or RGB through the reversible colour transform
@@ -13,7 +21,8 @@
 //! [`Input::Bgra8`]) or 16-bit RGBA ([`Input::Rgba16`], samples in the low bits).
 //!
 //! ```ignore
-//! let enc = Encoder::new(Options::rgba(1920, 1080, 8))?;
+//! let opts = Options::rgba(1920, 1080, 8);
+//! let enc = Encoder::with_sample(opts, &Input::Rgba8 { data: &first, stride: 1920 * 4 })?;
 //! let format = enc.format((30, 1), Color::BT709);      // for the Matroska track
 //! let mut packet = Vec::new();
 //! enc.encode(&Input::Rgba8 { data: &rgba, stride: 1920 * 4 }, &mut packet)?;
@@ -80,6 +89,9 @@ pub struct Options {
     /// [`Encoder::with_sample`] also learns the range coder's initial states from the picture
     /// (they go in the configuration record) when that makes pictures smaller.
     pub train_states: bool,
+    /// How many pictures the stream will have, when known (0: a hundred): the learned states are
+    /// worth their bytes in the record only over that many pictures.
+    pub frames: u32,
 }
 
 impl Options {
@@ -97,6 +109,7 @@ impl Options {
             coder: Coder::Auto,
             contexts: Contexts::Auto,
             train_states: true,
+            frames: 0,
         }
     }
 
@@ -114,6 +127,7 @@ impl Options {
             coder: Coder::Auto,
             contexts: Contexts::Auto,
             train_states: true,
+            frames: 0,
         }
     }
 }
@@ -423,27 +437,41 @@ impl Quant {
             tabs[j][128] = -tabs[j][127];
             scale *= 2 * levels as i64 - 1;
         }
+        assert!(scale <= 32768, "a decoder refuses more than 32768 context combinations");
         Quant { tabs, runs, context_count: ((scale + 1) / 2) as usize }
     }
 
-    /// The tables for `bits`-bit samples. Only a difference's low 8 bits reach the tables, so
-    /// deeper pictures get thresholds spread over the part of that range their differences use.
-    fn for_depth(bits: u8) -> Vec<Quant> {
-        match bits {
-            0..=8 => vec![
-                Quant::new([&[1, 2, 5, 12, 35], &[1, 2, 5, 12, 35], &[1, 2, 5, 12, 35], &[], &[]]),
-                Quant::new([&[1, 2, 5, 12, 35], &[1, 2, 5, 12, 35], &[1, 4], &[1, 4], &[1, 4]]),
-            ],
-            9..=10 => vec![
-                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[5, 13, 27, 56], &[], &[]]),
-                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[11, 50], &[11, 50], &[11, 50]]),
-            ],
-            _ => vec![
-                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[5, 13, 27, 56], &[], &[]]),
-                Quant::new([&[5, 13, 27, 56], &[5, 13, 27, 56], &[11, 50], &[11, 50], &[11, 50]]),
-            ],
+    /// The table sets of a context model for `bits`-bit samples. Only a difference's low 8 bits
+    /// reach the tables, so deeper pictures get thresholds spread over the part of that range
+    /// their differences use.
+    fn for_model(bits: u8, model: Model) -> Vec<Quant> {
+        let (fine, coarse): (&[u32], &[u32]) =
+            if bits <= 8 { (&[1, 2, 5, 12, 35], &[1, 4]) } else { (&[2, 6, 12, 24, 48, 96], &[6, 24]) };
+        let plain = || Quant::new([fine, fine, fine, &[], &[]]);
+        let chroma = || Quant::new([fine, fine, coarse, coarse, coarse]);
+        let luma = || {
+            if bits <= 8 {
+                Quant::new([fine, fine, &[1, 3, 8], &[1, 3, 8], &[1, 4]])
+            } else {
+                Quant::new([fine, fine, &[4, 14, 40], coarse, coarse])
+            }
+        };
+        match model {
+            Model::Plain => vec![plain()],
+            Model::Single => vec![chroma()],
+            Model::Pair => vec![luma(), chroma()],
         }
     }
+}
+
+/// How the contexts are cut up: one 3-input set (few contexts, quick to learn: Golomb-Rice
+/// codes); one 5-input set for every plane; or a finer set for luma and alpha and a coarser one
+/// for chroma.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Model {
+    Plain,
+    Single,
+    Pair,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -526,13 +554,13 @@ fn config_record(
             }
         }
     }
+    let mut st2 = [[128u8; 32]; 32];
     for i in 0..quants.len() {
         match init {
             Some(init) => {
                 put_bool(&mut rac, &mut st, true); // states_coded
                 // each state is coded as its difference from the same state of the context before,
-                // with a symbol coder of its own per state index
-                let mut st2 = [[128u8; 32]; 32];
+                // with a symbol coder of its own per state index (kept across the sets)
                 for j in 0..init[i].len() {
                     for k in 0..32 {
                         let pred = if j > 0 { init[i][j - 1][k] } else { 128 };
@@ -1231,6 +1259,36 @@ fn encode_slice(
 // ---------------------------------------------------------------------------------------------
 // Encoder
 
+/// Initial range coder states from tallies: for every context and state index the likelihood of
+/// a 1, pulled toward the average over all contexts by `weight` observations (so a context seen
+/// little stays near it); contexts seen fewer than `min_seen` times follow the one before, which
+/// is cheapest to store.
+fn states_from(tally: &[Vec<[[u64; 2]; 32]>], weight: f64, min_seen: f64) -> Vec<Vec<[u8; 32]>> {
+    tally
+        .iter()
+        .map(|sum| {
+            let mut prior = [0.5f64; 32];
+            for k in 0..32 {
+                let (n0, n1) = sum.iter().fold((0u64, 0u64), |a, c| (a.0 + c[k][0], a.1 + c[k][1]));
+                prior[k] = (n1 as f64 + 1.0) / ((n0 + n1) as f64 + 2.0);
+            }
+            let mut set: Vec<[u8; 32]> = Vec::with_capacity(sum.len());
+            for (j, c) in sum.iter().enumerate() {
+                let mut st = if j > 0 { set[j - 1] } else { [128u8; 32] };
+                for k in 0..32 {
+                    let (n0, n1) = (c[k][0] as f64, c[k][1] as f64);
+                    if n0 + n1 >= min_seen {
+                        let p = (n1 + weight * prior[k]) / (n0 + n1 + weight);
+                        st[k] = (p * 256.0).round().clamp(1.0, 255.0) as u8;
+                    }
+                }
+                set.push(st);
+            }
+            set
+        })
+        .collect()
+}
+
 pub struct Encoder {
     opts: Options,
     lay: Layout,
@@ -1240,9 +1298,10 @@ pub struct Encoder {
     grid: (usize, usize),
     record: Vec<u8>,
     golomb: bool,
-    large: bool,
     /// Initial range coder states per quantisation table set (carried by the record).
     init: Option<Vec<Vec<[u8; 32]>>>,
+    /// (weight, least count) the states were learned with.
+    learned: Option<(f64, f64)>,
     threads: usize,
     pool: Mutex<Vec<Scratch>>,
     bufs: Mutex<Vec<Vec<u8>>>,
@@ -1300,6 +1359,14 @@ impl Encoder {
     /// picture, usually the first) smallest: every combination is encoded once, in memory.
     /// Anything fixed by `opts` stays as it is.
     pub fn with_sample(opts: Options, sample: &Input) -> Result<Encoder, Error> {
+        Encoder::with_samples(opts, sample, None)
+    }
+
+    /// As [`Encoder::with_sample`], with a second picture (the stream's next one) to judge by:
+    /// the variants learn from `first` and are measured on `second`, which is how they will
+    /// meet the stream. With one picture they learn from half of its slices and are judged by the
+    /// other half, which holds back variants that merely remember it.
+    pub fn with_samples(opts: Options, first: &Input, second: Option<&Input>) -> Result<Encoder, Error> {
         let golombs: &[bool] = match opts.coder {
             Coder::Range => &[false],
             Coder::Golomb if opts.bit_depth == 8 => &[true],
@@ -1312,50 +1379,95 @@ impl Encoder {
             Contexts::Large => &[true],
             Contexts::Auto => &[false, true],
         };
-        let mut best: Option<(usize, Encoder)> = None;
-        let mut packet = Vec::new();
+        // The states are learned from the slices of one parity and every variant is judged by
+        // the slices of the other, so a variant that only remembers this picture doesn't win.
+        // (One slice: the whole picture, learned from and judged by.)
+        let sliced = second.is_none() && Encoder::build(opts.clone(), false, true)?.rects.len() >= 2;
+        let (learn_from, judge_by) = if sliced { (Some(0), Some(1)) } else { (None, None) };
+        let weight_of_judged = if sliced { 2 } else { 1 };
+        let judged = second.unwrap_or(first);
+        let frames = if opts.frames == 0 { 100 } else { opts.frames as usize };
+        // what a variant costs per picture: the judged bytes and its share of the larger record
+        let cost = |enc: &Encoder, record_extra: usize| -> Result<usize, Error> {
+            Ok(enc.trial_size(judged, judge_by)? * weight_of_judged + record_extra / frames)
+        };
+        let tables: &[bool] = if opts.custom_states { &[true, false] } else { &[false] };
+        // (cost, golomb, large, custom, how the states are learned)
+        type Variant = (usize, bool, bool, bool, Option<(f64, f64)>);
+        let mut best: Option<Variant> = None;
         for &golomb in golombs {
-            // the range coder's two tables (the option says which when it is not left to the picture)
-            let tables: &[bool] =
-                if !golomb && opts.custom_states { &[true, false] } else { &[opts.custom_states && !golomb] };
-            for &custom in tables {
-                for &large in larges {
+            for &large in larges {
+                let mut consider = |v: Variant| {
+                    if best.as_ref().is_none_or(|b| v.0 < b.0) {
+                        best = Some(v);
+                    }
+                };
+                let make = |custom: bool| -> Result<Encoder, Error> {
                     let mut o = opts.clone();
-                    o.custom_states = custom;
-                    let enc = Encoder::build(o, golomb, large)?;
-                    enc.encode(sample, &mut packet)?;
-                    if best.as_ref().is_none_or(|(n, _)| packet.len() < *n) {
-                        best = Some((packet.len(), enc));
+                    o.custom_states = custom && !golomb;
+                    Encoder::build(o, golomb, large)
+                };
+                if golomb {
+                    consider((cost(&make(false)?, 0)?, true, large, false, None));
+                    continue;
+                }
+                for &custom in tables {
+                    let plain = make(custom)?;
+                    consider((cost(&plain, 0)?, false, large, custom, None));
+                }
+                if opts.train_states {
+                    let custom = tables[0];
+                    let plain_record = make(custom)?.record.len();
+                    let tally = make(custom)?.tally(first, learn_from)?;
+                    // how much to trust the picture's counts against the average, and how rare a
+                    // context may be and still be written into the record
+                    for (weight, min_seen) in [(0.7, 1.0), (2.0, 1.0), (6.0, 1.0), (3.0, 5.0)] {
+                        let enc = make(custom)?.with_states(states_from(&tally, weight, min_seen), (weight, min_seen));
+                        let extra = enc.record.len().saturating_sub(plain_record);
+                        consider((cost(&enc, extra)?, false, large, custom, Some((weight, min_seen))));
                     }
                 }
             }
         }
-        let (size, enc) = best.expect("at least one variant");
-        if enc.golomb || !opts.train_states {
-            return Ok(enc);
-        }
-        // initial states from the picture, kept when they save more than the record costs over a
-        // hundred pictures
-        let trained = enc.train(sample)?;
-        let record_before = enc.record.len();
-        let candidate = Encoder::build(enc.opts.clone(), false, enc.large)?.with_states(trained);
-        candidate.encode(sample, &mut packet)?;
-        let extra = candidate.record.len().saturating_sub(record_before);
-        Ok(if packet.len() + extra / 100 < size { candidate } else { enc })
+        let (_, golomb, large, custom, learn) = best.expect("at least one variant");
+        let mut o = opts;
+        o.custom_states = custom && !golomb;
+        let enc = Encoder::build(o, golomb, large)?;
+        Ok(match learn {
+            Some((weight, min_seen)) => {
+                // learned again from the whole picture
+                let mut tally = enc.tally(first, None)?;
+                if let Some(second) = second {
+                    let more = enc.tally(second, None)?;
+                    for (set, extra) in tally.iter_mut().zip(more) {
+                        for (c, e) in set.iter_mut().zip(extra) {
+                            for k in 0..32 {
+                                c[k][0] += e[k][0];
+                                c[k][1] += e[k][1];
+                            }
+                        }
+                    }
+                }
+                let states = states_from(&tally, weight, min_seen);
+                enc.with_states(states, (weight, min_seen))
+            }
+            None => enc,
+        })
     }
 
-    /// Initial range coder states learned from `sample`: for every context and state index the
-    /// likelihood of a 1 over the whole picture, pulled toward the average over all contexts
-    /// while a context has been seen little; contexts never seen follow the one before (cheapest
-    /// to store). Stored in the configuration record, they save every slice its learning.
+    /// How often every binary decision of the range coder came out 0 and 1 in `sample`, per
+    /// context of each quantisation table set (planes sharing a set add up).
     #[allow(clippy::needless_range_loop)]
-    fn train(&self, sample: &Input) -> Result<Vec<Vec<[u8; 32]>>, Error> {
+    fn tally(&self, sample: &Input, parity: Option<usize>) -> Result<Vec<Vec<[[u64; 2]; 32]>>, Error> {
         self.check(sample)?;
         let shared = Shared { lay: self.lay, quants: &self.quants, tr: &self.tr, golomb: false, init: None };
         let contexts = self.quants.iter().map(|q| q.context_count).max().unwrap_or(1);
         let mut counts: [Counts; 3] = std::array::from_fn(|_| vec![[[0u32; 2]; 32]; contexts]);
         let mut sc = Scratch::new(self.lay.width / self.grid.0 + 2, contexts, false);
         for (i, rect) in self.rects.iter().enumerate() {
+            if parity.is_some_and(|p| i % 2 != p) {
+                continue;
+            }
             encode_slice(&shared, sample, rect, i == 0, &mut sc, Vec::new(), Some(&mut counts));
         }
         let mut sets = Vec::new();
@@ -1374,35 +1486,40 @@ impl Encoder {
                     }
                 }
             }
-            let mut prior = [0.5f64; 32];
-            for k in 0..32 {
-                let (n0, n1) = sum.iter().fold((0u64, 0u64), |a, c| (a.0 + c[k][0], a.1 + c[k][1]));
-                prior[k] = (n1 as f64 + 1.0) / ((n0 + n1) as f64 + 2.0);
-            }
-            let mut set: Vec<[u8; 32]> = Vec::with_capacity(n);
-            for j in 0..n {
-                let mut st = if j > 0 { set[j - 1] } else { [128u8; 32] };
-                for k in 0..32 {
-                    let (n0, n1) = (sum[j][k][0] as f64, sum[j][k][1] as f64);
-                    if n0 + n1 > 0.0 {
-                        let weight = 2.0;
-                        let p = (n1 + weight * prior[k]) / (n0 + n1 + weight);
-                        st[k] = (p * 256.0).round().clamp(1.0, 255.0) as u8;
-                    }
-                }
-                set.push(st);
-            }
-            sets.push(set);
+            sets.push(sum);
         }
         Ok(sets)
     }
 
     /// The same encoder with `init` as the range coder's initial states.
-    fn with_states(mut self, init: Vec<Vec<[u8; 32]>>) -> Encoder {
+    fn with_states(mut self, init: Vec<Vec<[u8; 32]>>, how: (f64, f64)) -> Encoder {
         let coder_type = if self.opts.custom_states { 2 } else { 1 };
         self.record = config_record(&self.lay, &self.quants, self.grid, coder_type, Some(&init));
         self.init = Some(init);
+        self.learned = Some(how);
         self
+    }
+
+    /// A line saying how the stream is coded: coder, context sets, state table, learned states.
+    pub fn summary(&self) -> String {
+        let coder = if self.golomb {
+            "Golomb-Rice"
+        } else if self.opts.custom_states {
+            "range coder, alternative states"
+        } else {
+            "range coder, default states"
+        };
+        let contexts: Vec<String> = self.quants.iter().map(|q| q.context_count.to_string()).collect();
+        let learned = match self.learned {
+            Some((w, m)) => format!(", learned initial states (weight {w}, from {m} seen)"),
+            None => String::new(),
+        };
+        format!(
+            "{coder}, {} slices, contexts {}{learned}, record {} bytes",
+            self.rects.len(),
+            contexts.join("+"),
+            self.record.len()
+        )
     }
 
     /// Whether the stream is coded with Golomb-Rice codes.
@@ -1458,10 +1575,14 @@ impl Encoder {
         // (Over CIF size the format asks for at least four slices; a size whose chroma borders
         // can't fall on whole samples in four takes the most it can.)
         let grid = choose_grid(lay.width, lay.height, target.min(64), hs, vs);
-        let mut quants = Quant::for_depth(opts.bit_depth);
-        if !large {
-            quants.truncate(1);
-        }
+        let model = if golomb {
+            Model::Plain
+        } else if large {
+            Model::Pair
+        } else {
+            Model::Single
+        };
+        let quants = Quant::for_model(opts.bit_depth, model);
         let tr = Transitions::new(if opts.custom_states && !golomb { &ALT_ONE_STATE } else { &DEFAULT_ONE_STATE });
         let mut rects = Vec::new();
         for gy in 0..grid.1 {
@@ -1490,8 +1611,8 @@ impl Encoder {
             grid,
             record,
             golomb,
-            large,
             init: None,
+            learned: None,
             threads,
             pool: Mutex::new(Vec::new()),
             bufs: Mutex::new(Vec::new()),
@@ -1557,6 +1678,21 @@ impl Encoder {
 
     /// Encodes one picture (a keyframe) into `out`, replacing its contents.
     pub fn encode(&self, input: &Input, out: &mut Vec<u8>) -> Result<(), Error> {
+        let all = self.run(input, None)?;
+        out.clear();
+        let mut bufs = self.bufs.lock().unwrap();
+        for (_, b) in all {
+            if b.len() > 0xFF_FFFF + 8 {
+                return Err(Error::Unsupported("an FFV1 slice is over 16 MB: use more slices".into()));
+            }
+            out.extend_from_slice(&b);
+            bufs.push(b);
+        }
+        Ok(())
+    }
+
+    /// The bytes of the slices whose index has the given parity (all of them for `None`), in order.
+    fn run(&self, input: &Input, parity: Option<usize>) -> Result<Vec<(usize, Vec<u8>)>, Error> {
         self.check(input)?;
         let n = self.rects.len();
         let shared = Shared {
@@ -1580,6 +1716,9 @@ impl Encoder {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= n {
                     break;
+                }
+                if parity.is_some_and(|p| i % 2 != p) {
+                    continue;
                 }
                 let buf = self.bufs.lock().unwrap().pop().unwrap_or_default();
                 let bytes = encode_slice(&shared, input, &self.rects[i], i == 0, &mut sc, buf, None);
@@ -1609,15 +1748,18 @@ impl Encoder {
             });
         }
         all.sort_by_key(|(i, _)| *i);
-        out.clear();
+        Ok(all)
+    }
+
+    /// Bytes the slices of the given parity make of `input` (trial encodes).
+    fn trial_size(&self, input: &Input, parity: Option<usize>) -> Result<usize, Error> {
+        let all = self.run(input, parity)?;
         let mut bufs = self.bufs.lock().unwrap();
+        let mut total = 0;
         for (_, b) in all {
-            if b.len() > 0xFF_FFFF + 8 {
-                return Err(Error::Unsupported("an FFV1 slice is over 16 MB: use more slices".into()));
-            }
-            out.extend_from_slice(&b);
+            total += b.len();
             bufs.push(b);
         }
-        Ok(())
+        Ok(total)
     }
 }
