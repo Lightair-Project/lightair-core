@@ -1059,7 +1059,8 @@ impl Compositor {
         let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
         let aspect = f.screen_size.0 as f32 / f.screen_size.1.max(1) as f32;
         let bx = self.screen_box(aspect);
-        let radius = bx.2.min(bx.3) * self.look.radius;
+        // rounded only with space around it (full-bleed, the frame's own corners are the screen's)
+        let radius = if self.look.padding > 0.0 { bx.2.min(bx.3) * self.look.radius } else { 0.0 };
         let (colours, angle) = BACKDROPS[(self.look.backdrop.max(0) as usize).min(BACKDROPS.len() - 1)];
         let a = angle.to_radians();
         let base = |rect: [f32; 4]| {
@@ -1078,7 +1079,10 @@ impl Compositor {
         back[28..32].copy_from_slice(&rgb(colours[2]));
         back[32..36].copy_from_slice(&[a.cos(), a.sin(), oh * 0.035, self.look.shadow]);
         back[36..40].copy_from_slice(&[bx.0, bx.1, bx.2, bx.3]);
-        draws.push((back, Tex::Blank, None, None));
+        // no backdrop: nothing behind the screen (the frame as cleared)
+        if self.look.backdrop >= 0 {
+            draws.push((back, Tex::Blank, None, None));
+        }
         let (vx, vy, vw, vh) = f.view.rect();
         let mut screen = base([bx.0, bx.1, bx.2, bx.3]);
         screen[8..12].copy_from_slice(&[vx, vy, vw, vh]);
@@ -1893,7 +1897,9 @@ mod tests {
 
     #[test]
     fn frames_are_composited_the_same_every_time() {
-        let Ok(mut c) = Compositor::new((640, 360), Look::default()) else {
+        // framed: a backdrop and space around the screen
+        let look = Look { backdrop: 0, padding: 0.07, ..Look::default() };
+        let Ok(mut c) = Compositor::new((640, 360), look) else {
             eprintln!("no GPU here; skipping");
             return;
         };

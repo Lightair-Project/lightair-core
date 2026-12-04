@@ -71,21 +71,24 @@ impl Default for Pointer {
     }
 }
 
-/// The frame around the screen.
+/// The frame around the screen. By default there's none: no backdrop, no space around the
+/// screen, so a take looks as it was recorded until a backdrop and padding are chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Look {
-    /// A backdrop gradient (`lightair_engine::backdrop::PRESETS`).
+    /// A backdrop gradient (`compose::BACKDROPS`), or none (-1): nothing drawn behind the
+    /// screen (what's under the screen's layer shows, else black).
     pub backdrop: i64,
     /// Space around the screen, as a fraction of the result's height.
     pub padding: f32,
-    /// Corner radius, as a fraction of the screen's short side.
+    /// Corner radius, as a fraction of the screen's short side (with padding only).
     pub radius: f32,
+    /// The shadow under the screen (with a backdrop only).
     pub shadow: f32,
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { backdrop: 0, padding: 0.07, radius: 0.015, shadow: 0.5 }
+        Look { backdrop: -1, padding: 0.0, radius: 0.015, shadow: 0.5 }
     }
 }
 
