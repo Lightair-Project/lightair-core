@@ -1216,28 +1216,29 @@ impl SequenceRenderer {
         let settings = &settings.migrated();
         let cues =
             if settings.subtitles.is_off() { Vec::new() } else { crate::subtitles::cues(&self.seq, (start, end)) };
-        let asked = std::env::var("LIGHTAIR_EXPORT").unwrap_or_default();
-        let mut result = Err(MediaError::Failed("no export ran".into()));
-        let mut native_ran = false;
+        // Lightair's own export first; `None`: FFmpeg's makes it
         #[cfg(feature = "export")]
-        if asked != "ffmpeg" {
-            match crate::export_sink::export(self, out, settings, (start, end), &mut progress) {
-                Ok(()) => {
-                    result = Ok(());
-                    native_ran = true;
-                }
-                Err(f) if !f.started && asked != "native" => {
-                    tracing::warn!(error = %f.error, "Lightair's export can't make this; FFmpeg's makes it");
-                }
-                Err(f) => {
-                    result = Err(f.error);
-                    native_ran = true;
+        let native = {
+            let asked = std::env::var("LIGHTAIR_EXPORT").unwrap_or_default();
+            if asked == "ffmpeg" {
+                None
+            } else {
+                match crate::export_sink::export(self, out, settings, (start, end), &mut progress) {
+                    Ok(()) => Some(Ok(())),
+                    Err(f) if !f.started && asked != "native" => {
+                        tracing::warn!(error = %f.error, "Lightair's export can't make this; FFmpeg's makes it");
+                        None
+                    }
+                    Err(f) => Some(Err(f.error)),
                 }
             }
-        }
-        if !native_ran {
-            result = self.export_ffmpeg(out, settings, (start, end), &cues, &mut progress);
-        }
+        };
+        #[cfg(not(feature = "export"))]
+        let native: Option<Result<(), MediaError>> = None;
+        let result = match native {
+            Some(r) => r,
+            None => self.export_ffmpeg(out, settings, (start, end), &cues, &mut progress),
+        };
         let target = settings.target(out);
         let beside = settings.subtitles.file.filter(|_| !cues.is_empty()).map(|f| (target.with_extension(f.ext()), f));
         let written = if settings.container == crate::exporter::Container::Png {
