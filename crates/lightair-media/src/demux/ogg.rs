@@ -494,13 +494,13 @@ impl OggDemuxer {
             }
         };
         if granule >= 0 && st.next.is_some() {
-            let expect = start + total;
+            let expect = start.saturating_add(total);
             if granule > expect {
                 // pages lost: believe the granule
                 start = granule - total;
             } else if granule < expect && page.eos {
                 // the last packet is cut short (the end trimmed)
-                let mut cut = expect - granule;
+                let mut cut = expect.saturating_sub(granule);
                 for d in durs.iter_mut().rev() {
                     let take = cut.min(*d);
                     *d -= take;
@@ -520,7 +520,7 @@ impl OggDemuxer {
         let mut at = start;
         for (p, d) in packets.into_iter().zip(durs) {
             if selected && !p.is_empty() {
-                let pts = at - pre;
+                let pts = at.saturating_sub(pre);
                 self.out.push_back(Packet {
                     track,
                     pts,
@@ -531,7 +531,7 @@ impl OggDemuxer {
                     alpha: None,
                 });
             }
-            at += d;
+            at = at.saturating_add(d);
         }
         self.streams[si].next = Some(at);
     }
@@ -559,7 +559,7 @@ impl OggDemuxer {
             }
             let Some((_, g)) = last.iter().find(|(ser, _)| *ser == s.serial) else { continue };
             let base = s.base.unwrap_or(0);
-            let samples = (g - base - s.pre_skip).max(0);
+            let samples = g.saturating_sub(base).saturating_sub(s.pre_skip).max(0);
             let t = &mut self.tracks[s.track];
             t.duration = Some(samples);
             best = best.max(Timebase::per_second(s.rate).to_ns(samples));
@@ -694,7 +694,7 @@ impl Demuxer for OggDemuxer {
         // decoding starts a little early: Opus needs 80 ms of pre-roll
         let roll = if kind == Kind::Opus { rate * 80 / 1000 } else { 0 };
         let base = st.base.unwrap_or(0);
-        let target = ts + pre - roll;
+        let target = ts.saturating_add(pre).saturating_sub(roll);
         let len = self.w.len();
 
         // the last page of the stream whose granule is below the target
@@ -762,7 +762,7 @@ impl Demuxer for OggDemuxer {
                 SeekMode::SyncBefore => {
                     // start at the last packet that begins at or before the target (less the
                     // pre-roll): the page the search chose holds it
-                    let from = ts - roll;
+                    let from = ts.saturating_sub(roll);
                     while self.out.len() >= 2 && self.out[1].track == track && self.out[1].pts <= from {
                         self.out.pop_front();
                     }

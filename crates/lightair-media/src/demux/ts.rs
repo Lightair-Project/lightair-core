@@ -1491,7 +1491,7 @@ impl Demuxer for TsDemuxer {
         let video = t.kind == TrackKind::Video;
         let pid = t.id as u16;
         let first_abs = self.streams.iter().filter_map(|s| s.first_ts).min().unwrap_or(0);
-        let target = ts + self.origin;
+        let target = ts.saturating_add(self.origin);
         let len = self.w.len().ok_or_else(|| invalid("a transport stream of unknown length can't be searched"))?;
         let dur = self.duration_ticks.unwrap_or(0).max(1);
         let span = len.saturating_sub(self.first_pos).max(1);
@@ -1502,7 +1502,7 @@ impl Demuxer for TsDemuxer {
         let mut lo = (self.first_pos, first_abs);
         let mut hi: Option<(u64, i64)> = None;
         // aim a little early, then narrow the bracket by interpolation
-        let aim = target - 90_000;
+        let aim = target.saturating_sub(90_000);
         let mut p = self.first_pos + rate(aim - first_abs).min(span.saturating_sub(1));
         for _ in 0..24 {
             let found = self.probe_ts(p, pid, first_abs, 2 << 20);

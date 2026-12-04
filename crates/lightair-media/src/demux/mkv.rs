@@ -373,7 +373,7 @@ impl Stage {
     fn release(&mut self, min: i64, dur: i64, out: &mut VecDeque<Packet>) {
         let d = self.depth as i64;
         for (j, mut p) in std::mem::take(&mut self.pending).into_iter().enumerate() {
-            p.dts = min - (d - j as i64) * dur;
+            p.dts = min.saturating_sub((d - j as i64).saturating_mul(dur));
             out.push_back(p);
         }
     }
@@ -1081,8 +1081,8 @@ impl MkvDemuxer {
                 }
                 let mut par = Rational::new(1, 1);
                 if dunit == 0 && dw > 0 && dh > 0 && w > 0 && h > 0 {
-                    let num = dw * h as u64;
-                    let den = dh * w as u64;
+                    let num = dw.saturating_mul(h as u64);
+                    let den = dh.saturating_mul(w as u64);
                     par = headers::reduce(num, den);
                 } else if let Some(p) = params.as_ref().and_then(|p| p.sample_aspect) {
                     par = p;
@@ -1139,7 +1139,7 @@ impl MkvDemuxer {
                         priming = params
                             .as_ref()
                             .map(|p| p.pre_skip)
-                            .unwrap_or_else(|| (delay_ns * 48000 / 1_000_000_000) as u32);
+                            .unwrap_or_else(|| (delay_ns as u128 * 48000 / 1_000_000_000).min(u32::MAX as u128) as u32);
                     }
                     Codec::Aac => frame_samples = 1024,
                     Codec::Mp3 => {
@@ -1220,7 +1220,7 @@ impl MkvDemuxer {
         self.w.seek(first);
         self.in_cluster = false;
         let mut times: Vec<i64> = vec![];
-        while times.len() < 48 {
+        while times.len() < 48 && self.w.pos() < first.saturating_add(32 << 20) {
             match self.next_block(Scan::Track(number)) {
                 Ok(Some(b)) => times.push(b.time),
                 _ => break,
@@ -1462,7 +1462,7 @@ impl MkvDemuxer {
         self.w.seek(end);
         Ok(Some(Blk {
             track,
-            time: self.cluster_time + rel,
+            time: self.cluster_time.saturating_add(rel),
             keyframe: flags & 0x80 != 0,
             lacing: (flags >> 1) & 3,
             data,
@@ -1516,7 +1516,7 @@ impl MkvDemuxer {
                     };
                     blk = Some(Blk {
                         track,
-                        time: self.cluster_time + rel,
+                        time: self.cluster_time.saturating_add(rel),
                         keyframe: true,
                         lacing: (flags >> 1) & 3,
                         data,
@@ -1746,7 +1746,7 @@ impl MkvDemuxer {
             let mut max = None::<i64>;
             while let Ok(Some(b)) = self.next_block(Scan::Any) {
                 let dur = b.duration.map(|d| d as i64).unwrap_or(0);
-                max = Some(max.unwrap_or(0).max(b.time + dur));
+                max = Some(max.unwrap_or(0).max(b.time.saturating_add(dur)));
             }
             best = max;
         }
@@ -1826,7 +1826,7 @@ impl MkvDemuxer {
                 _ => self.frame_ticks(ti, &data),
             };
             let t = &mut self.tracks[ti];
-            let pts_raw = b.time + offset;
+            let pts_raw = b.time.saturating_add(offset);
             if dur == 0 && t.video {
                 dur = t.est_dur;
             }
@@ -1839,8 +1839,8 @@ impl MkvDemuxer {
                 }
             }
             t.last_pts = Some(pts_raw);
-            offset += dur;
-            let pts = pts_raw - t.delay;
+            offset = offset.saturating_add(dur);
+            let pts = pts_raw.saturating_sub(t.delay);
             let keyframe = if t.video { b.keyframe && n == 0 } else { true };
             let p = Packet {
                 track: ti,
@@ -1919,6 +1919,9 @@ fn split_lacing(d: &Bytes, lacing: u8) -> Option<Vec<Bytes>> {
         return Some(vec![d.clone()]);
     }
     let n = *d.first()? as usize + 1;
+    if n == 1 {
+        return Some(vec![d.slice(1..)]);
+    }
     let mut p = 1usize;
     let mut sizes: Vec<usize> = Vec::with_capacity(n);
     match lacing {
@@ -1945,7 +1948,7 @@ fn split_lacing(d: &Bytes, lacing: u8) -> Option<Vec<Bytes>> {
                 let (raw, len, _) = vint(d.get(p..)?)?;
                 p += len;
                 let bias = (1i64 << (7 * len - 1)) - 1;
-                cur += raw as i64 - bias;
+                cur = cur.checked_add(raw as i64 - bias)?;
                 sizes.push(usize::try_from(cur).ok()?);
             }
         }
@@ -2077,7 +2080,7 @@ fn map_codec(
             let sbr = s.ends_with("/SBR");
             let core = rate.round() as u32;
             let asc = if sbr {
-                let out = out_rate.map(|r| r.round() as u32).filter(|r| *r > core).unwrap_or(core * 2);
+                let out = out_rate.map(|r| r.round() as u32).filter(|r| *r > core).unwrap_or(core.saturating_mul(2));
                 crate::demux::conf::build_asc(object, core, channels.min(15) as u8, Some(out))
             } else {
                 crate::demux::conf::build_asc(object, core, channels.min(15) as u8, None)
@@ -2220,7 +2223,7 @@ impl Demuxer for MkvDemuxer {
                         }
                     }
                     self.set_resume(b.resume);
-                    return Ok(b.time - delay);
+                    return Ok(b.time.saturating_sub(delay));
                 }
                 None if attempt == 0 && !self.index_built => {
                     attempt += 1;

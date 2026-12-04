@@ -308,7 +308,8 @@ pub struct Packet {
     /// A sync sample: decoding can start here.
     pub keyframe: bool,
     /// The sample as the container stores it: length-prefixed NAL units for H.264/HEVC in MP4
-    /// and Matroska (4-byte lengths unless the config says otherwise), Annex B in MPEG-TS.
+    /// and Matroska (4-byte lengths unless the config says otherwise), and in MPEG-TS too (that
+    /// demuxer converts from Annex B and builds the `avcC`/`hvcC` record in `Track::config`).
     pub data: Bytes,
     /// VP9 alpha: the alpha plane's own VP9 frame (Matroska `BlockAdditional`, id 1).
     pub alpha: Option<Bytes>,

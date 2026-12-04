@@ -88,6 +88,12 @@ Worth noting:
 - `lightair-media`'s reader takes `rubato` with its default FFT resampler (5 December 2026), which
   brings `realfft` 3, `rustfft` 6 and `num-complex` 0.4 (all MIT OR Apache-2.0): files' sound at
   the asked rate, synchronous and exact in length.
+- `lightair-media`'s network inputs (5 December 2026): `ureq` 3 (MIT OR Apache-2.0, features
+  `rustls-no-provider` and `platform-verifier`), `rustls` 0.23 with ring (Apache-2.0 OR ISC OR MIT)
+  and `rustls-platform-verifier` 0.7 (MIT OR Apache-2.0): HTTP(S) range requests and HLS, with the
+  same TLS setup as `lightair-live` (all three were already in the tree; no new crate). The
+  Matroska, Ogg, MPEG-TS and HLS parsers are Lightair's own, written from RFC 9559, RFC 3533,
+  RFC 7845, the Vorbis I specification, ISO/IEC 13818-1 and RFC 8216; no `ogg` or `m3u8-rs` crate.
 
 - `lightair-encode`'s file writers (5 December 2026): `gif` 0.13 (MIT OR Apache-2.0) writes the
   GIF format and its LZW; `color_quant` 1.1 (MIT, already in the tree through `image`) makes the
