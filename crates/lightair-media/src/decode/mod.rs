@@ -13,6 +13,7 @@ use crate::{Error, Result};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod apple;
+pub mod dxva;
 pub mod soft;
 #[cfg(windows)]
 pub mod windows;

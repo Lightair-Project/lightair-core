@@ -1,0 +1,441 @@
+//! The Direct3D 11 device decoding runs on, and what both decoders need from it: textures for
+//! decoded pictures (pooled, shareable), copies out of a decoder's surfaces, and reading a
+//! picture back into memory.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Query, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_Y210,
+    DXGI_FORMAT_Y216, DXGI_FORMAT_Y410, DXGI_FORMAT_Y416, DXGI_FORMAT_YUY2, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1};
+use windows::core::{BOOL, Interface, PCWSTR};
+
+use super::{Pool, TextureRef};
+use crate::decode::dxva::Rect;
+use crate::decode::{CpuImage, PixelFormat, Plane};
+use crate::{Error, Result};
+
+/// A Windows call's failure as Lightair's error.
+pub(crate) fn platform(what: &'static str) -> impl Fn(windows::core::Error) -> Error {
+    move |e| Error::Platform { what, status: e.code().0 }
+}
+
+/// A device that can decode video, and its contexts.
+pub struct Device {
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+    pub video: ID3D11VideoDevice,
+    pub video_context: ID3D11VideoContext,
+    /// The engine's own device (the compositor draws from its textures directly); otherwise
+    /// pictures are shared through NT handles.
+    pub engine: bool,
+    query: Mutex<Option<ID3D11Query>>,
+}
+
+// SAFETY: Direct3D 11 devices are free-threaded; every device here is multithread-protected
+// (the immediate context's calls are serialised by Direct3D).
+unsafe impl Send for Device {}
+unsafe impl Sync for Device {}
+
+struct EngineDevice(Option<ID3D11Device>);
+// SAFETY: as `Device`.
+unsafe impl Send for EngineDevice {}
+
+static ENGINE: Mutex<EngineDevice> = Mutex::new(EngineDevice(None));
+static OWN: Mutex<Option<Arc<Device>>> = Mutex::new(None);
+
+/// The engine's Direct3D 11 device (the compositor's): decoders made after this decode on it,
+/// so their pictures need no sharing. It must have been made with
+/// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`; `None` goes back to a device of the decoders' own.
+pub fn set_device(device: Option<ID3D11Device>) {
+    ENGINE.lock().unwrap_or_else(|e| e.into_inner()).0 = device;
+}
+
+fn protect(device: &ID3D11Device) {
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+}
+
+fn wrap(device: ID3D11Device, engine: bool) -> Result<Device> {
+    let what = "the Direct3D 11 device has no video decoding";
+    protect(&device);
+    let context = unsafe { device.GetImmediateContext() }.map_err(platform(what))?;
+    let video: ID3D11VideoDevice = device.cast().map_err(platform(what))?;
+    let video_context: ID3D11VideoContext = context.cast().map_err(platform(what))?;
+    Ok(Device { device, context, video, video_context, engine, query: Mutex::new(None) })
+}
+
+/// The device to decode on: the engine's when it was given and decodes video, else one of the
+/// decoders' own on the default adapter (made once).
+pub fn device() -> Result<Arc<Device>> {
+    let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+    if let Some(d) = engine {
+        match wrap(d, true) {
+            Ok(d) => return Ok(Arc::new(d)),
+            Err(e) => tracing::debug!("the engine's device can't decode video: {e}"),
+        }
+    }
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = own.as_ref() {
+        return Ok(d.clone());
+    }
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }
+    .map_err(platform("Direct3D 11 wouldn't make a device for decoding"))?;
+    let device = device.ok_or_else(|| Error::NoDecoder("no Direct3D 11 device".into()))?;
+    let d = Arc::new(wrap(device, false)?);
+    *own = Some(d.clone());
+    Ok(d)
+}
+
+impl Device {
+    /// Waits until the GPU has finished the work queued so far (for pictures another device
+    /// reads).
+    pub fn finish(&self) {
+        let mut q = self.query.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_none() {
+            let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            let mut made = None;
+            if unsafe { self.device.CreateQuery(&desc, Some(&mut made)) }.is_err() {
+                return;
+            }
+            *q = made;
+        }
+        let Some(query) = q.as_ref() else { return };
+        unsafe {
+            self.context.End(query);
+            self.context.Flush();
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let mut done = BOOL(0);
+            let read = unsafe {
+                self.context.GetData(query, Some(&mut done as *mut BOOL as *mut _), size_of::<BOOL>() as u32, 0)
+            };
+            if (read.is_ok() && done.as_bool()) || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn texture(&self, width: u32, height: u32, format: DXGI_FORMAT, shared: bool) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: if shared {
+                (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32
+            } else {
+                0
+            },
+        };
+        let mut out = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }
+            .map_err(platform("Direct3D 11 wouldn't make a texture for a decoded picture"))?;
+        out.ok_or_else(|| Error::Invalid("no texture".into()))
+    }
+
+    /// A texture for a picture (from `pool`, or made), with its NT handle when shared.
+    fn picture_texture(
+        &self,
+        pool: &Pool,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<(ID3D11Texture2D, Option<HANDLE>)> {
+        if let Some(t) = pool.take() {
+            return Ok(t);
+        }
+        if self.engine {
+            return Ok((self.texture(width, height, format, false)?, None));
+        }
+        // shared with the compositor's device; a format the driver won't share is copied anyway
+        match self.texture(width, height, format, true) {
+            Ok(t) => {
+                let handle = t.cast::<IDXGIResource1>().ok().and_then(|r| unsafe {
+                    r.CreateSharedHandle(
+                        None,
+                        DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                        PCWSTR::null(),
+                    )
+                    .ok()
+                });
+                Ok((t, handle))
+            }
+            Err(e) => {
+                tracing::debug!("a decoded picture's texture can't be shared: {e}");
+                Ok((self.texture(width, height, format, false)?, None))
+            }
+        }
+    }
+
+    /// Copies slice `slice` of `source` (`width` x `height`, `format`) into a texture of its own
+    /// for a frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_out(
+        &self,
+        pool: &Arc<Pool>,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        visible: Rect,
+    ) -> Result<TextureRef> {
+        let (texture, handle) = self.picture_texture(pool, width, height, format)?;
+        unsafe { self.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, source, slice, None) };
+        if handle.is_some() || !self.engine {
+            // another device reads it: finished before it's handed out
+            self.finish();
+        }
+        Ok(pool.hold(texture, handle, format, (width, height), visible, self.device.clone()))
+    }
+
+    /// Reads slice `slice` of `source` back into memory: the visible part, in Lightair's CPU
+    /// layouts (8-bit output when `keep_depth` is off).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_back(
+        &self,
+        staging: &mut Option<ID3D11Texture2D>,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        visible: Rect,
+        keep_depth: bool,
+    ) -> Result<CpuImage> {
+        if staging.is_none() {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut made = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut made)) }
+                .map_err(platform("Direct3D 11 wouldn't make a texture to read a picture back"))?;
+            *staging = made;
+        }
+        let staging = staging.as_ref().ok_or_else(|| Error::Invalid("no staging texture".into()))?;
+        unsafe { self.context.CopySubresourceRegion(staging, 0, 0, 0, 0, source, slice, None) };
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map)) }
+            .map_err(platform("a decoded picture couldn't be read back"))?;
+        let pitch = map.RowPitch as usize;
+        // NV12/P010/P016: the chroma plane follows the luma plane's `height` rows
+        let rows = match format {
+            DXGI_FORMAT_NV12 | DXGI_FORMAT_P010 | DXGI_FORMAT_P016 => height as usize * 3 / 2,
+            _ => height as usize,
+        };
+        let data = unsafe { std::slice::from_raw_parts(map.pData as *const u8, pitch * rows) };
+        let image = to_cpu(data, pitch, height as usize, format, visible, keep_depth);
+        unsafe { self.context.Unmap(staging, 0) };
+        image
+    }
+}
+
+/// A mapped picture in Lightair's CPU layouts: NV12, P010, or planar for the packed formats.
+pub(crate) fn to_cpu(
+    data: &[u8],
+    pitch: usize,
+    height: usize,
+    format: DXGI_FORMAT,
+    v: Rect,
+    keep_depth: bool,
+) -> Result<CpuImage> {
+    let (x, y, w, h) = (v.x as usize & !1, v.y as usize & !1, v.width as usize, v.height as usize);
+    let row = |r: usize| &data[r * pitch..(r + 1) * pitch];
+    match format {
+        DXGI_FORMAT_NV12 => {
+            let cw = w.div_ceil(2) * 2;
+            let mut luma = Vec::with_capacity(w * h);
+            for r in y..y + h {
+                luma.extend_from_slice(&row(r)[x..x + w]);
+            }
+            let mut chroma = Vec::with_capacity(cw * h.div_ceil(2));
+            for r in y / 2..(y + h).div_ceil(2) {
+                chroma.extend_from_slice(&row(height + r)[x..x + cw]);
+            }
+            Ok(CpuImage {
+                width: w as u32,
+                height: h as u32,
+                format: PixelFormat::Nv12,
+                planes: vec![
+                    Plane { data: Bytes::from(luma), stride: w },
+                    Plane { data: Bytes::from(chroma), stride: cw },
+                ],
+            })
+        }
+        DXGI_FORMAT_P010 | DXGI_FORMAT_P016 => {
+            let cw = w.div_ceil(2) * 2;
+            if !keep_depth {
+                // the high byte of each sample
+                let mut luma = Vec::with_capacity(w * h);
+                for r in y..y + h {
+                    luma.extend(row(r)[x * 2..(x + w) * 2].as_chunks::<2>().0.iter().map(|s| s[1]));
+                }
+                let mut chroma = Vec::with_capacity(cw * h.div_ceil(2));
+                for r in y / 2..(y + h).div_ceil(2) {
+                    chroma.extend(row(height + r)[x * 2..(x + cw) * 2].as_chunks::<2>().0.iter().map(|s| s[1]));
+                }
+                return Ok(CpuImage {
+                    width: w as u32,
+                    height: h as u32,
+                    format: PixelFormat::Nv12,
+                    planes: vec![
+                        Plane { data: Bytes::from(luma), stride: w },
+                        Plane { data: Bytes::from(chroma), stride: cw },
+                    ],
+                });
+            }
+            let mut luma = Vec::with_capacity(w * h * 2);
+            for r in y..y + h {
+                luma.extend_from_slice(&row(r)[x * 2..(x + w) * 2]);
+            }
+            let mut chroma = Vec::with_capacity(cw * 2 * h.div_ceil(2));
+            for r in y / 2..(y + h).div_ceil(2) {
+                chroma.extend_from_slice(&row(height + r)[x * 2..(x + cw) * 2]);
+            }
+            Ok(CpuImage {
+                width: w as u32,
+                height: h as u32,
+                format: PixelFormat::P010,
+                planes: vec![
+                    Plane { data: Bytes::from(luma), stride: w * 2 },
+                    Plane { data: Bytes::from(chroma), stride: cw * 2 },
+                ],
+            })
+        }
+        DXGI_FORMAT_YUY2 | DXGI_FORMAT_Y210 | DXGI_FORMAT_Y216 => {
+            // packed 4:2:2: Y0 U Y1 V, 8-bit or 16-bit (data in the high bits)
+            let wide = format != DXGI_FORMAT_YUY2;
+            let depth = if !wide || !keep_depth {
+                8
+            } else if format == DXGI_FORMAT_Y210 {
+                10
+            } else {
+                16
+            };
+            let cw = w.div_ceil(2);
+            let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+            for r in y..y + h {
+                let line = row(r);
+                let sample = |i: usize| -> u16 {
+                    if wide { u16::from_le_bytes([line[i * 2], line[i * 2 + 1]]) } else { (line[i] as u16) << 8 }
+                };
+                for px in 0..w {
+                    planes[0].push(sample((x + px) * 2));
+                }
+                for c in 0..cw {
+                    let base = (x / 2 + c) * 4;
+                    planes[1].push(sample(base + 1));
+                    planes[2].push(sample(base + 3));
+                }
+            }
+            Ok(planar(planes, [w, cw, cw], w as u32, h as u32, depth, (1, 0)))
+        }
+        DXGI_FORMAT_AYUV => {
+            // V U Y A bytes
+            let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+            for r in y..y + h {
+                for px in row(r)[x * 4..(x + w) * 4].as_chunks::<4>().0 {
+                    planes[0].push((px[2] as u16) << 8);
+                    planes[1].push((px[1] as u16) << 8);
+                    planes[2].push((px[0] as u16) << 8);
+                }
+            }
+            Ok(planar(planes, [w, w, w], w as u32, h as u32, 8, (0, 0)))
+        }
+        DXGI_FORMAT_Y410 => {
+            // U in bits 0-9, Y in 10-19, V in 20-29
+            let depth = if keep_depth { 10 } else { 8 };
+            let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+            for r in y..y + h {
+                for px in row(r)[x * 4..(x + w) * 4].as_chunks::<4>().0 {
+                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    planes[0].push((((v >> 10) & 0x3ff) as u16) << 6);
+                    planes[1].push(((v & 0x3ff) as u16) << 6);
+                    planes[2].push((((v >> 20) & 0x3ff) as u16) << 6);
+                }
+            }
+            Ok(planar(planes, [w, w, w], w as u32, h as u32, depth, (0, 0)))
+        }
+        DXGI_FORMAT_Y416 => {
+            // U, Y, V, A as 16-bit
+            let depth = if keep_depth { 16 } else { 8 };
+            let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+            for r in y..y + h {
+                for px in row(r)[x * 8..(x + w) * 8].as_chunks::<8>().0 {
+                    let s = |i: usize| u16::from_le_bytes([px[i * 2], px[i * 2 + 1]]);
+                    planes[0].push(s(1));
+                    planes[1].push(s(0));
+                    planes[2].push(s(2));
+                }
+            }
+            Ok(planar(planes, [w, w, w], w as u32, h as u32, depth, (0, 0)))
+        }
+        _ => Err(Error::NoDecoder(format!("a picture in DXGI format {}", format.0))),
+    }
+}
+
+/// Planar Y, Cb, Cr from samples with their data in the high bits, at `depth` bits (one byte
+/// per sample at 8; two, little-endian, in the low bits otherwise).
+fn planar(planes: [Vec<u16>; 3], widths: [usize; 3], width: u32, height: u32, depth: u8, shift: (u8, u8)) -> CpuImage {
+    let out = planes
+        .into_iter()
+        .zip(widths)
+        .map(|(p, w)| {
+            if depth == 8 {
+                Plane { data: Bytes::from(p.iter().map(|s| (s >> 8) as u8).collect::<Vec<u8>>()), stride: w }
+            } else {
+                let down = 16 - depth as u32;
+                Plane {
+                    data: Bytes::from(p.iter().flat_map(|s| (s >> down).to_le_bytes()).collect::<Vec<u8>>()),
+                    stride: w * 2,
+                }
+            }
+        })
+        .collect();
+    CpuImage { width, height, format: PixelFormat::Yuv { depth, chroma_shift: shift }, planes: out }
+}

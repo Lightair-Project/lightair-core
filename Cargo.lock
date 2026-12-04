@@ -2100,6 +2100,7 @@ dependencies = [
  "tracing",
  "unsafe-libopus",
  "ureq",
+ "windows",
  "zune-core",
  "zune-jpeg",
 ]
