@@ -254,8 +254,9 @@ fn k_weighting(rate: f64) -> [Biquad; 2] {
     [shelf, high_pass]
 }
 
-/// Taps per phase of the true-peak interpolator.
-const TAPS: usize = 12;
+/// Taps per phase of the true-peak interpolator (32: the 12-tap one read inter-sample peaks about
+/// 0.15 dB low, so a limited sound measured over its ceiling).
+const TAPS: usize = 32;
 /// How many times the true peak is oversampled.
 const OVERSAMPLE: usize = 4;
 
