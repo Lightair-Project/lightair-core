@@ -44,7 +44,7 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord, VTDecompressionSession,
-    VTRegisterSupplementalVideoDecoderIfAvailable, kVTInvalidSessionErr, kVTVideoDecoderMalfunctionErr,
+    kVTInvalidSessionErr, kVTVideoDecoderMalfunctionErr,
 };
 
 use super::pixel::{PixelBufferRef, is_full_range};
@@ -126,14 +126,30 @@ fn codec_type(codec: &Codec) -> Option<CMVideoCodecType> {
     })
 }
 
+/// `VTRegisterSupplementalVideoDecoderIfAvailable`, looked up when it's first needed: iOS has it
+/// only from 26.2, and linking it by name would stop the app from launching on an older iOS.
+/// Where the system lacks it, nothing is registered (VP9 and AV1 then decode in software).
+fn register_supplemental(codec: CMVideoCodecType) {
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    }
+    /// `RTLD_DEFAULT` on Apple platforms: every image loaded in the process.
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    let symbol = unsafe { dlsym(RTLD_DEFAULT, c"VTRegisterSupplementalVideoDecoderIfAvailable".as_ptr()) };
+    if !symbol.is_null() {
+        let register: unsafe extern "C-unwind" fn(CMVideoCodecType) = unsafe { std::mem::transmute(symbol) };
+        unsafe { register(codec) };
+    }
+}
+
 /// VP9 and AV1 decoders the system has but doesn't register by default; once per process.
 fn register_decoders(codec: CMVideoCodecType) {
     static VP9: Once = Once::new();
     static AV1: Once = Once::new();
     if codec == kCMVideoCodecType_VP9 {
-        VP9.call_once(|| unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9) });
+        VP9.call_once(|| register_supplemental(kCMVideoCodecType_VP9));
     } else if codec == kCMVideoCodecType_AV1 {
-        AV1.call_once(|| unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1) });
+        AV1.call_once(|| register_supplemental(kCMVideoCodecType_AV1));
     }
 }
 
