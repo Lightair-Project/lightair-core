@@ -6,7 +6,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Exports, proxies and reversed clips made by Lightair's own encoders (lightair-encode), FFmpeg's
+# behind them for what they can't make yet. Off by default: the phone apps export through their
+# platform's writer.
+export = ["dep:lightair-encode"]
+
 [dependencies]
+lightair-encode = { path = "../lightair-encode", optional = true }
 lightair-model.workspace = true
 lightair-isolate.workspace = true
 lightair-audio.workspace = true

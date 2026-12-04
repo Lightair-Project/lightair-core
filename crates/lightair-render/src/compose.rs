@@ -803,7 +803,7 @@ impl Compositor {
 
     /// A compositor whose frames are BGRA when `bgra` (as a window draws them: no swapping).
     pub fn new_with(size: (u32, u32), look: Look, bgra: bool) -> Result<Compositor, String> {
-        Self::new_in(size, look, bgra, false)
+        Self::new_in(size, look, bgra, false, false)
     }
 
     /// A compositor that blends picture layers in linear light (the scene renderer's, so a
@@ -811,10 +811,17 @@ impl Compositor {
     /// are still sRGB-encoded bytes. Reads frames back or presents into a layer; no IOSurface or
     /// visual.
     pub fn new_linear(size: (u32, u32), bgra: bool) -> Result<Compositor, String> {
-        Self::new_in(size, Look::default(), bgra, true)
+        Self::new_in(size, Look::default(), bgra, true, false)
     }
 
-    fn new_in(size: (u32, u32), look: Look, bgra: bool, linear: bool) -> Result<Compositor, String> {
+    /// A compositor for an export: frames drawn into a 16-bit float [`Compositor::target`] (the
+    /// pictures' precision kept for 10-bit and wider outputs) and kept there, never read back
+    /// ([`Compositor::keep_on_gpu`]); the export's last pass converts them for its encoder.
+    pub fn new_float(size: (u32, u32), look: Look) -> Result<Compositor, String> {
+        Self::new_in(size, look, false, false, true)
+    }
+
+    fn new_in(size: (u32, u32), look: Look, bgra: bool, linear: bool, float: bool) -> Result<Compositor, String> {
         let (device, queue) = gpu()?;
         // BGRA where the GPU draws and reads it back; OpenGL ES (which says it can, then reads
         // BGRA back as zeros) and any that can't: RGBA, the bytes swapped as it's read back
@@ -826,6 +833,7 @@ impl Compositor {
                     && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
             });
         let out_format = match (bgra && !swap, linear) {
+            _ if float => wgpu::TextureFormat::Rgba16Float,
             (true, false) => wgpu::TextureFormat::Bgra8Unorm,
             (false, false) => wgpu::TextureFormat::Rgba8Unorm,
             (true, true) => wgpu::TextureFormat::Bgra8UnormSrgb,
@@ -976,7 +984,7 @@ impl Compositor {
             imported: Default::default(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             converted: HashMap::new(),
-            keep: false,
+            keep: float,
             fx: None,
             fx_out: Vec::new(),
             adjust: Vec::new(),

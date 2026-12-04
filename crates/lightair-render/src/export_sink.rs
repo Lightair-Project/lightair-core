@@ -1,0 +1,1231 @@
+//! The export on Lightair's own encoders (docs/plans/ffmpeg-free.md §6.7): the sequence renderer
+//! draws each frame on the GPU into a 16-bit float texture, the export's last pass
+//! ([`crate::to_yuv`]) converts it straight into what the encoder takes, and the sink encodes and
+//! writes with `lightair-encode`; the sound comes from the Rust mix ([`SoundOut`]: resampled,
+//! downmixed and brought to its loudness), a second ahead of the pictures.
+//!
+//! - **VideoToolbox** (macOS: H.264, HEVC 8- and 10-bit, HEVC with alpha, every ProRes): the
+//!   frame is converted into the encoder's own IOSurface pixel buffers (NV12, P010, 10-bit 4:2:2,
+//!   16-bit A·Y'CbCr 4:4:4, BGRA), nothing read back to the CPU.
+//! - **Software encoders** (VP9 with and without alpha, AV1, FFV1, GIF, PNG): converted on the
+//!   GPU, read back once.
+//! - **Sound**: AAC, Apple Lossless and Opus through the platform, FLAC and PCM here; WAV and
+//!   FLAC files written directly.
+//! - Every picture is tagged with its colour (BT.709, limited range, the sequence's space);
+//!   10-bit formats get 10 bits from the renderer's float output; 8-bit ones are dithered.
+//!   Keyframes are put at the sequence's cuts. Subtitles go in as `tx3g`, `S_TEXT` or WebVTT.
+//!
+//! What it can't make here (Media Foundation's encoders on Windows for now, a codec this build
+//! lacks) it says before the first frame ([`Failure::started`] false), so the caller can fall
+//! back to FFmpeg's export.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use lightair_encode::encoder::{EncodedVideo, Hardware, InputFormat, VideoOutput, VideoSettings};
+use lightair_encode::{
+    AlphaMode, AudioFormat, Color, Container as Box_, Packet, Pcm, ProRes, Recorder, RecorderOptions, SubtitleFormat,
+    TrackFormat, TrackSpec, VideoCodec as VCodec, VideoFormat,
+};
+
+use crate::exporter::{AudioCodec, Container, ExportSettings, Rate, VideoCodec};
+use crate::media::MediaError;
+use crate::seqrender::SequenceRenderer;
+use crate::sound::out::{Format, SoundOut, Target};
+use crate::to_yuv::{Coding, Converter, Pass, Place, Readback};
+
+/// Why the native export stopped, and whether it had started writing (an error before the first
+/// frame leaves room to try FFmpeg's).
+#[derive(Debug)]
+pub struct Failure {
+    pub started: bool,
+    pub error: MediaError,
+}
+
+fn before(e: impl std::fmt::Display) -> Failure {
+    Failure { started: false, error: MediaError::Failed(e.to_string()) }
+}
+
+fn after(e: impl std::fmt::Display) -> Failure {
+    Failure { started: true, error: MediaError::Failed(e.to_string()) }
+}
+
+/// The export's frame rate as a fraction (NTSC rates exact).
+pub fn rate_of(fps: f64) -> (u32, u32) {
+    for (n, d) in [(24_000, 1001), (30_000, 1001), (60_000, 1001), (120_000, 1001)] {
+        if (fps - n as f64 / d as f64).abs() < 0.005 {
+            return (n, d);
+        }
+    }
+    if (fps - fps.round()).abs() < 0.001 {
+        return (fps.round().max(1.0) as u32, 1);
+    }
+    ((fps * 1000.0).round().max(1.0) as u32, 1000)
+}
+
+/// The quality 0..100 of an export as VideoToolbox's (and the software encoders') 0..1: the
+/// same scale FFmpeg's `-q:v 30 + 0.65q` gave VideoToolbox.
+fn quality_of(rate: Rate) -> Option<f32> {
+    match rate {
+        Rate::Quality(q) => Some(((30.0 + 0.65 * q.min(100) as f32) / 100.0).clamp(0.0, 1.0)),
+        Rate::Bitrate(_) => None,
+    }
+}
+
+/// The colour every export is tagged with: the canvas's, BT.709 (limited range).
+pub const EXPORT_COLOR: Color = Color::BT709;
+
+// ---------------------------------------------------------------------------------------------
+// Writing: one file's tracks, from whichever thread the encoders hand packets on
+
+/// A subtitle cue, its times from the export's start.
+struct Cue {
+    start_ns: i64,
+    end_ns: i64,
+    text: String,
+}
+
+/// The file being written once its video's format is known (VideoToolbox gives it with the first
+/// picture); sound and cues wait until then.
+struct Muxer {
+    path: PathBuf,
+    container: Box_,
+    options: RecorderOptions,
+    video: bool,
+    audio: Option<AudioFormat>,
+    subtitles: Option<SubtitleFormat>,
+    recorder: Option<Recorder>,
+    waiting_audio: Vec<(Vec<u8>, i64)>,
+    waiting_cues: Vec<Cue>,
+    /// VP9 with alpha: the alpha picture for the next colour picture.
+    alpha: Option<(i64, Vec<u8>)>,
+    error: Option<String>,
+    pictures: u64,
+}
+
+impl Muxer {
+    fn audio_track(&self) -> usize {
+        usize::from(self.video)
+    }
+
+    fn subtitle_track(&self) -> usize {
+        usize::from(self.video) + usize::from(self.audio.is_some())
+    }
+
+    fn open(&mut self, video: Option<VideoFormat>) -> Result<(), lightair_encode::Error> {
+        let mut tracks = Vec::new();
+        if let Some(v) = video {
+            tracks.push(TrackSpec::new(TrackFormat::Video(v)));
+        }
+        if let Some(a) = &self.audio {
+            tracks.push(TrackSpec::new(TrackFormat::Audio(a.clone())));
+        }
+        if let Some(s) = &self.subtitles {
+            tracks.push(TrackSpec::new(TrackFormat::Subtitle(s.clone())).named("Captions"));
+        }
+        let mut r = Recorder::create(&self.path, self.container, tracks, self.options.clone())?;
+        let at = self.audio_track();
+        for (data, pts) in std::mem::take(&mut self.waiting_audio) {
+            r.write(at, Packet::audio(&data, pts))?;
+        }
+        let st = self.subtitle_track();
+        for c in std::mem::take(&mut self.waiting_cues) {
+            r.write_cue(st, c.start_ns, c.end_ns, &c.text)?;
+        }
+        self.recorder = Some(r);
+        Ok(())
+    }
+
+    fn video(&mut self, p: EncodedVideo) {
+        if self.error.is_some() {
+            return;
+        }
+        let r = (|| {
+            if self.recorder.is_none() {
+                let Some(f) = p.format.as_deref().cloned() else {
+                    return Err(lightair_encode::Error::Mux("the encoder gave no stream format".into()));
+                };
+                self.open(Some(f))?;
+            }
+            let rec = self.recorder.as_mut().expect("opened");
+            self.pictures += 1;
+            match self.alpha.take() {
+                Some((pts, a)) if pts == p.pts_ns => rec.write_with_alpha(0, p.packet(), &a),
+                _ => rec.write(0, p.packet()),
+            }
+        })();
+        if let Err(e) = r {
+            self.error = Some(e.to_string());
+        }
+    }
+
+    fn audio(&mut self, data: &[u8], pts_ns: i64) -> Result<(), String> {
+        let at = self.audio_track();
+        match &mut self.recorder {
+            Some(r) => r.write(at, Packet::audio(data, pts_ns)).map_err(|e| e.to_string()),
+            None => {
+                self.waiting_audio.push((data.to_vec(), pts_ns));
+                Ok(())
+            }
+        }
+    }
+
+    fn cue(&mut self, c: Cue) -> Result<(), String> {
+        let st = self.subtitle_track();
+        match &mut self.recorder {
+            Some(r) => r.write_cue(st, c.start_ns, c.end_ns, &c.text).map_err(|e| e.to_string()),
+            None => {
+                self.waiting_cues.push(c);
+                Ok(())
+            }
+        }
+    }
+}
+
+type Shared = Arc<Mutex<Muxer>>;
+
+fn lock(m: &Shared) -> std::sync::MutexGuard<'_, Muxer> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sink_into(m: &Shared) -> lightair_encode::encoder::VideoSink {
+    let m = m.clone();
+    Box::new(move |out| match out {
+        VideoOutput::Packet(p) => lock(&m).video(p),
+        VideoOutput::Dropped { .. } => {}
+        VideoOutput::Failed(e) => {
+            let mut g = lock(&m);
+            g.error.get_or_insert(e.to_string());
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The GPU and the encoders' pictures
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    converter: Converter,
+}
+
+/// macOS: Metal textures over an encoder's pixel buffers' planes, made once per IOSurface (the
+/// encoder's pool hands the same buffers round).
+#[cfg(target_os = "macos")]
+mod vt_planes {
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_video::{
+        CVPixelBuffer, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface, CVPixelBufferGetPlaneCount,
+        CVPixelBufferGetWidthOfPlane, CVPixelBufferPool,
+    };
+    use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+
+    pub struct Cache {
+        entries: Vec<(usize, Vec<wgpu::Texture>)>,
+    }
+
+    fn mtl(format: wgpu::TextureFormat) -> MTLPixelFormat {
+        use wgpu::TextureFormat as F;
+        match format {
+            F::R8Uint => MTLPixelFormat::R8Uint,
+            F::Rg8Uint => MTLPixelFormat::RG8Uint,
+            F::R16Uint => MTLPixelFormat::R16Uint,
+            F::Rg16Uint => MTLPixelFormat::RG16Uint,
+            F::Rgba16Uint => MTLPixelFormat::RGBA16Uint,
+            _ => MTLPixelFormat::BGRA8Unorm,
+        }
+    }
+
+    /// A new buffer from the encoder's pool.
+    pub fn buffer(pool: &CVPixelBufferPool) -> Option<CFRetained<CVPixelBuffer>> {
+        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+        let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, pool, std::ptr::NonNull::from(&mut out)) };
+        if status != 0 {
+            return None;
+        }
+        std::ptr::NonNull::new(out).map(|p| unsafe { CFRetained::from_raw(p) })
+    }
+
+    impl Cache {
+        pub fn new() -> Cache {
+            Cache { entries: Vec::new() }
+        }
+
+        /// The planes of `buffer` as render targets of `formats`, one per plane.
+        pub fn planes(
+            &mut self,
+            device: &wgpu::Device,
+            buffer: &CVPixelBuffer,
+            formats: &[wgpu::TextureFormat],
+        ) -> Option<Vec<wgpu::Texture>> {
+            let surface = CVPixelBufferGetIOSurface(Some(buffer))?;
+            let key = CFRetained::as_ptr(&surface).as_ptr() as usize;
+            if let Some((_, t)) = self.entries.iter().find(|(k, _)| *k == key) {
+                return Some(t.clone());
+            }
+            let planar = CVPixelBufferGetPlaneCount(buffer) > 0;
+            let mut textures = Vec::new();
+            for (i, f) in formats.iter().enumerate() {
+                let (w, h) = if planar {
+                    (CVPixelBufferGetWidthOfPlane(buffer, i) as u32, CVPixelBufferGetHeightOfPlane(buffer, i) as u32)
+                } else {
+                    (
+                        objc2_core_video::CVPixelBufferGetWidth(buffer) as u32,
+                        objc2_core_video::CVPixelBufferGetHeight(buffer) as u32,
+                    )
+                };
+                let raw: Retained<ProtocolObject<dyn MTLTexture>> = {
+                    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+                    let desc = unsafe {
+                        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                            mtl(*f),
+                            w as usize,
+                            h as usize,
+                            false,
+                        )
+                    };
+                    desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+                    hal.raw_device().newTextureWithDescriptor_iosurface_plane(&desc, &surface, i)?
+                };
+                let hal_texture = unsafe {
+                    wgpu::hal::metal::Device::texture_from_raw(
+                        raw,
+                        *f,
+                        MTLTextureType::Type2D,
+                        1,
+                        1,
+                        wgpu::hal::CopyExtent { width: w, height: h, depth: 1 },
+                        None,
+                    )
+                };
+                textures.push(unsafe {
+                    device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                        hal_texture,
+                        &wgpu::TextureDescriptor {
+                            label: Some("lightair-encoder-plane"),
+                            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: *f,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[],
+                        },
+                        wgpu::TextureUses::COLOR_TARGET,
+                    )
+                });
+            }
+            if self.entries.len() >= 16 {
+                self.entries.remove(0);
+            }
+            self.entries.push((key, textures.clone()));
+            Some(textures)
+        }
+    }
+}
+
+/// What a picture is made into, and by which encoder (one per export).
+#[allow(clippy::large_enum_variant)]
+enum VideoOut {
+    #[cfg(target_os = "macos")]
+    Toolbox {
+        encoder: lightair_encode::apple::VideoEncoder,
+        planes: vt_planes::Cache,
+        passes: Vec<(Pass, wgpu::TextureFormat)>,
+    },
+    Vp9 {
+        encoder: lightair_encode::software::vp9::Encoder,
+        read: Readback,
+        alpha: bool,
+        ten_bit: bool,
+    },
+    Av1 {
+        encoder: lightair_encode::software::av1::Encoder,
+        read: Readback,
+        ten_bit: bool,
+    },
+    Ffv1 {
+        encoder: lightair_encode::software::ffv1::Encoder,
+        read: Readback,
+        alpha: bool,
+    },
+    Gif {
+        writer: Option<lightair_encode::stills::gif::GifWriter>,
+        read: Readback,
+        /// Frames held until the palette is made from them.
+        held: Vec<Vec<u8>>,
+        path: PathBuf,
+        opts: lightair_encode::stills::gif::GifOptions,
+        delay_ns: i64,
+        /// Frames in all: the palette is made from frames spread over them.
+        total: u64,
+    },
+    Png {
+        frames: lightair_encode::stills::png::PngSequence,
+        read: Readback,
+        wide: bool,
+    },
+}
+
+/// Sound out.
+enum AudioOut {
+    Encoder(Box<dyn lightair_encode::AudioEncode>),
+    Flac(lightair_encode::stills::flac::FlacEncoder),
+    Pcm(Pcm, u32),
+    Wav(lightair_encode::stills::wav::WavWriter),
+    FlacFile(lightair_encode::stills::flac::FlacWriter),
+}
+
+/// One export being made.
+struct Job {
+    gpu: Gpu,
+    size: (u32, u32),
+    fps: (u32, u32),
+    coding: Coding,
+    video: Option<VideoOut>,
+    audio: Option<AudioOut>,
+    sound: Option<SoundOut>,
+    /// Frames of sound given so far, its rate and channels.
+    sounded: u64,
+    rate: u32,
+    channels: u32,
+    muxer: Option<Shared>,
+    cues: Vec<Cue>,
+    border: [f32; 4],
+}
+
+impl Job {
+    fn frame_ns(&self, i: u64) -> i64 {
+        (i as i128 * 1_000_000_000 * self.fps.1 as i128 / self.fps.0.max(1) as i128) as i64
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match &self.muxer {
+            Some(m) => match &lock(m).error {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            },
+            None => Ok(()),
+        }
+    }
+
+    /// Encodes the frame drawn into `frame` as picture `i`.
+    fn picture(&mut self, frame: &wgpu::Texture, i: u64, keyframe: bool) -> Result<(), String> {
+        let pts = self.frame_ns(i);
+        let place = Place::fit((frame.width(), frame.height()), self.size);
+        let Some(video) = &mut self.video else { return Ok(()) };
+        let g = &mut self.gpu;
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        match video {
+            #[cfg(target_os = "macos")]
+            VideoOut::Toolbox { encoder, planes, passes } => {
+                let pool = encoder.pixel_buffer_pool().ok_or("the encoder has no pixel buffers")?;
+                let buffer = vt_planes::buffer(&pool).ok_or("the encoder gave no pixel buffer")?;
+                let formats: Vec<wgpu::TextureFormat> = passes.iter().map(|(_, f)| *f).collect();
+                let textures = planes
+                    .planes(&g.device, &buffer, &formats)
+                    .ok_or("the encoder's pixel buffer can't be drawn into")?;
+                let targets: Vec<crate::to_yuv::Target> = passes
+                    .iter()
+                    .zip(&textures)
+                    .map(|((pass, _), texture)| crate::to_yuv::Target { pass: *pass, texture })
+                    .collect();
+                g.converter.convert(&g.queue, &mut enc, frame, &self.coding, &place, self.border, &targets);
+                g.queue.submit([enc.finish()]);
+                // the picture must be whole before the encoder reads it
+                g.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+                encoder.encode(&buffer, pts, keyframe).map_err(|e| e.to_string())?;
+            }
+            VideoOut::Vp9 { encoder, read, alpha, ten_bit } => {
+                let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
+                use lightair_encode::software::vp9::Frame;
+                let (w, h) = (planes[0].width as usize, planes[0].height as usize);
+                if *ten_bit {
+                    let (y, uv) = (planes[0].u16s(), planes[1].u16s());
+                    let f = Frame::P010 { y: &y, uv: &uv, y_stride: w, uv_stride: planes[1].width as usize * 2 };
+                    encoder.encode(f, pts, keyframe).map_err(|e| e.to_string())?;
+                } else if *alpha {
+                    let (u, v) = split_uv(&planes[1].data);
+                    let cw = planes[1].width as usize;
+                    let f = Frame::I420A {
+                        y: &planes[0].data,
+                        u: &u,
+                        v: &v,
+                        a: &planes[2].data,
+                        y_stride: w,
+                        uv_stride: cw,
+                        a_stride: w,
+                    };
+                    encoder.encode(f, pts, keyframe).map_err(|e| e.to_string())?;
+                } else {
+                    let f = Frame::Nv12 {
+                        y: &planes[0].data,
+                        uv: &planes[1].data,
+                        y_stride: w,
+                        uv_stride: planes[1].width as usize * 2,
+                    };
+                    encoder.encode(f, pts, keyframe).map_err(|e| e.to_string())?;
+                }
+                let _ = h;
+            }
+            VideoOut::Av1 { encoder, read, ten_bit } => {
+                let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
+                use lightair_encode::software::av1::Frame;
+                let w = planes[0].width as usize;
+                let cw = planes[1].width as usize;
+                if *ten_bit {
+                    let (y, uv) = (planes[0].u16s(), planes[1].u16s());
+                    encoder
+                        .encode(Frame::P010 { y: &y, uv: &uv, y_stride: w, uv_stride: cw * 2 }, pts, keyframe)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let f = Frame::Nv12 { y: &planes[0].data, uv: &planes[1].data, y_stride: w, uv_stride: cw * 2 };
+                    encoder.encode(f, pts, keyframe).map_err(|e| e.to_string())?;
+                }
+            }
+            VideoOut::Ffv1 { encoder, read, alpha } => {
+                let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
+                let px = planes[0].u16s();
+                let w = planes[0].width as usize;
+                let mut data = Vec::new();
+                let _ = alpha;
+                encoder
+                    .encode(&lightair_encode::software::ffv1::Input::Rgba16 { data: &px, stride: w * 4 }, &mut data)
+                    .map_err(|e| e.to_string())?;
+                let m = self.muxer.as_ref().ok_or("no file")?;
+                let mut m = lock(m);
+                let ev =
+                    EncodedVideo { data, pts_ns: pts, dts_ns: pts, keyframe: true, codec: VCodec::Ffv1, format: None };
+                if m.recorder.is_none() {
+                    // R'G'B' coded as it is: the identity matrix, full range
+                    let rgb = Color { matrix: 0, full_range: true, ..EXPORT_COLOR };
+                    let f = encoder.format(self.fps, rgb);
+                    m.open(Some(f)).map_err(|e| e.to_string())?;
+                }
+                m.video(ev);
+            }
+            VideoOut::Gif { writer, read, held, path, opts, delay_ns, total } => {
+                let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
+                let rgba = planes.into_iter().next().map(|p| p.data).unwrap_or_default();
+                match writer {
+                    Some(w) => w.add_frame(&rgba, *delay_ns).map_err(|e| e.to_string())?,
+                    None => {
+                        held.push(rgba);
+                        // a palette from the first frames, once they're here
+                        if held.len() as u64 >= (*total).min(GIF_HELD) {
+                            open_gif(writer, held, path, opts, *delay_ns)?;
+                        }
+                    }
+                }
+            }
+            VideoOut::Png { frames, read, wide } => {
+                let planes = convert_read(g, enc, frame, &self.coding, &place, self.border, read)?;
+                let p = &planes[0];
+                if *wide {
+                    frames.push_rgba16(p.width, p.height, &p.u16s()).map_err(|e| e.to_string())?;
+                } else {
+                    frames.push_rgba8(p.width, p.height, &p.data).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sound up to frame `until` (at its rate).
+    fn sound_to(&mut self, until: u64) -> Result<(), String> {
+        let Some(sound) = &mut self.sound else { return Ok(()) };
+        while self.sounded < until {
+            let want = (until - self.sounded) as usize;
+            let Some(piece) = sound.read(want) else { break };
+            let pts = (self.sounded as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64;
+            self.sounded += (piece.len() / self.channels.max(1) as usize) as u64;
+            match &mut self.audio {
+                Some(AudioOut::Encoder(e)) => {
+                    let packets = e.encode(&piece, pts).map_err(|e| e.to_string())?;
+                    let m = self.muxer.as_ref().ok_or("no file")?;
+                    let mut m = lock(m);
+                    for p in packets {
+                        m.audio(&p.data, p.pts_ns)?;
+                    }
+                }
+                Some(AudioOut::Flac(e)) => {
+                    let frames = e.push_f32(&piece).map_err(|e| e.to_string())?;
+                    let m = self.muxer.as_ref().ok_or("no file")?;
+                    let mut m = lock(m);
+                    for f in frames {
+                        let pts = (f.start_frame as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64;
+                        m.audio(&f.data, pts)?;
+                    }
+                }
+                Some(AudioOut::Pcm(pcm, _)) => {
+                    let data = pcm_bytes(*pcm, &piece);
+                    let m = self.muxer.as_ref().ok_or("no file")?;
+                    lock(m).audio(&data, pts)?;
+                }
+                Some(AudioOut::Wav(w)) => w.write_f32(&piece).map_err(|e| e.to_string())?,
+                Some(AudioOut::FlacFile(w)) => w.write_f32(&piece).map_err(|e| e.to_string())?,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Cues whose start the pictures have reached (`until_ns`; `None`: all).
+    fn cues_to(&mut self, until_ns: Option<i64>) -> Result<(), String> {
+        let Some(m) = &self.muxer else { return Ok(()) };
+        while self.cues.first().is_some_and(|c| until_ns.is_none_or(|u| c.start_ns <= u)) {
+            let c = self.cues.remove(0);
+            lock(m).cue(c)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        // the pictures still inside the encoders
+        match self.video.take() {
+            #[cfg(target_os = "macos")]
+            Some(VideoOut::Toolbox { encoder, .. }) => {
+                encoder.flush();
+                drop(encoder);
+            }
+            Some(VideoOut::Vp9 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
+            Some(VideoOut::Av1 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
+            Some(VideoOut::Gif { mut writer, mut held, path, opts, delay_ns, .. }) => {
+                if writer.is_none() {
+                    open_gif(&mut writer, &mut held, &path, &opts, delay_ns)?;
+                }
+                if let Some(w) = writer {
+                    w.finish().map_err(|e| e.to_string())?;
+                }
+            }
+            _ => {}
+        }
+        self.check()?;
+        let sounded = self.sounded;
+        match self.audio.take() {
+            Some(AudioOut::Encoder(mut e)) => {
+                let packets = e.flush().map_err(|e| e.to_string())?;
+                if let Some(m) = &self.muxer {
+                    let mut m = lock(m);
+                    for p in packets {
+                        m.audio(&p.data, p.pts_ns)?;
+                    }
+                }
+            }
+            Some(AudioOut::Flac(mut e)) => {
+                let frames = e.finish().map_err(|e| e.to_string())?;
+                if let Some(m) = &self.muxer {
+                    let mut m = lock(m);
+                    for f in frames {
+                        let pts = (f.start_frame as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64;
+                        m.audio(&f.data, pts)?;
+                    }
+                }
+            }
+            Some(AudioOut::Wav(w)) => {
+                w.finish().map_err(|e| e.to_string())?;
+            }
+            Some(AudioOut::FlacFile(w)) => {
+                w.finish().map_err(|e| e.to_string())?;
+            }
+            _ => {}
+        }
+        self.cues_to(None)?;
+        if let Some(m) = self.muxer.take() {
+            let mut m = Arc::try_unwrap(m)
+                .map_err(|_| "the file is still in use".to_string())?
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = m.error.take() {
+                return Err(e);
+            }
+            if m.recorder.is_none() {
+                // nothing but sound and captions (a sound file, or pictures that never came)
+                if m.video {
+                    return Err("no picture was encoded".into());
+                }
+                m.open(None).map_err(|e| e.to_string())?;
+            }
+            let at = m.audio_track();
+            let mut r = m.recorder.take().expect("opened");
+            if m.audio.is_some() {
+                r.set_audio_length(at, sounded);
+            }
+            r.finish().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Frames a GIF holds before its palette is made.
+const GIF_HELD: u64 = 24;
+
+fn open_gif(
+    writer: &mut Option<lightair_encode::stills::gif::GifWriter>,
+    held: &mut Vec<Vec<u8>>,
+    path: &Path,
+    opts: &lightair_encode::stills::gif::GifOptions,
+    delay_ns: i64,
+) -> Result<(), String> {
+    let training: Vec<&[u8]> = held.iter().map(Vec::as_slice).collect();
+    let mut w =
+        lightair_encode::stills::gif::GifWriter::global(path, opts.clone(), &training).map_err(|e| e.to_string())?;
+    for f in held.drain(..) {
+        w.add_frame(&f, delay_ns).map_err(|e| e.to_string())?;
+    }
+    *writer = Some(w);
+    Ok(())
+}
+
+fn convert_read(
+    g: &mut Gpu,
+    mut enc: wgpu::CommandEncoder,
+    frame: &wgpu::Texture,
+    coding: &Coding,
+    place: &Place,
+    border: [f32; 4],
+    read: &Readback,
+) -> Result<Vec<crate::to_yuv::Plane>, String> {
+    g.converter.convert(&g.queue, &mut enc, frame, coding, place, border, &read.targets());
+    read.copy(&mut enc);
+    g.queue.submit([enc.finish()]);
+    read.read(&g.device).ok_or_else(|| "the picture couldn't be read back".to_string())
+}
+
+fn split_uv(uv: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let pairs = uv.as_chunks::<2>().0;
+    (pairs.iter().map(|p| p[0]).collect(), pairs.iter().map(|p| p[1]).collect())
+}
+
+fn pcm_bytes(pcm: Pcm, samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * pcm.bytes() as usize);
+    for s in samples {
+        let v = s.clamp(-1.0, 1.0);
+        match pcm {
+            Pcm::S16 => out.extend_from_slice(&((v * 32_767.0).round() as i16).to_le_bytes()),
+            Pcm::S24 => out.extend_from_slice(&((v * 8_388_607.0).round() as i32).to_le_bytes()[..3]),
+            Pcm::S32 => out.extend_from_slice(&((v as f64 * 2_147_483_647.0).round() as i32).to_le_bytes()),
+            Pcm::F32 => out.extend_from_slice(&s.to_le_bytes()),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Choosing the encoders
+
+fn container_of(c: Container) -> Option<Box_> {
+    match c {
+        Container::Mp4 => Some(Box_::Mp4),
+        Container::Mov => Some(Box_::Mov),
+        Container::Mkv => Some(Box_::Mkv),
+        Container::WebM => Some(Box_::WebM),
+        Container::M4a | Container::Mp3 => Some(Box_::M4a),
+        _ => None,
+    }
+}
+
+/// The settings' video bitrate, kbps (for encoders given one even in constant quality).
+fn kbps_of(s: &ExportSettings, size: (u32, u32), fps: f64) -> u32 {
+    match s.rate {
+        Rate::Bitrate(k) => k,
+        Rate::Quality(_) => {
+            s.estimate(size, fps, 1000).map_or(8_000, |b| ((b * 8 / 1000) as u32).max(500)).min(400_000)
+        }
+    }
+}
+
+fn video_settings(
+    codec: VCodec,
+    s: &ExportSettings,
+    size: (u32, u32),
+    fps: (u32, u32),
+    input: InputFormat,
+) -> VideoSettings {
+    let f = fps.0 as f64 / fps.1.max(1) as f64;
+    let mut v = VideoSettings::recording(codec, size.0, size.1, 30, kbps_of(s, size, f));
+    v.fps_num = fps.0;
+    v.fps_den = fps.1;
+    v.realtime = false;
+    v.allow_reordering = true;
+    v.input = input;
+    v.color = EXPORT_COLOR;
+    // (software only when the machine has no media engine for it)
+    v.hardware = Hardware::Prefer;
+    v.quality = quality_of(s.rate);
+    if let Rate::Bitrate(k) = s.rate {
+        v.max_bitrate_kbps = Some(k * 3 / 2);
+    }
+    v.keyframe_interval_s = 2.0;
+    v
+}
+
+/// The planes and passes for an encoder input format.
+#[cfg(target_os = "macos")]
+fn passes_of(input: InputFormat) -> (Vec<(Pass, wgpu::TextureFormat)>, Coding) {
+    use wgpu::TextureFormat as F;
+    let c = EXPORT_COLOR;
+    match input {
+        InputFormat::Nv12 => {
+            (vec![(Pass::Luma, F::R8Uint), (Pass::Chroma, F::Rg8Uint)], Coding::ycbcr(c, 8, 8, (2, 2)))
+        }
+        InputFormat::P010 => {
+            (vec![(Pass::Luma, F::R16Uint), (Pass::Chroma, F::Rg16Uint)], Coding::ycbcr(c, 10, 16, (2, 2)))
+        }
+        InputFormat::P210 => {
+            (vec![(Pass::Luma, F::R16Uint), (Pass::Chroma, F::Rg16Uint)], Coding::ycbcr(c, 10, 16, (2, 1)))
+        }
+        InputFormat::P410 => {
+            (vec![(Pass::Luma, F::R16Uint), (Pass::Chroma, F::Rg16Uint)], Coding::ycbcr(c, 10, 16, (1, 1)))
+        }
+        InputFormat::P216 => {
+            (vec![(Pass::Luma, F::R16Uint), (Pass::Chroma, F::Rg16Uint)], Coding::ycbcr(c, 16, 16, (2, 1)))
+        }
+        InputFormat::P416 => {
+            (vec![(Pass::Luma, F::R16Uint), (Pass::Chroma, F::Rg16Uint)], Coding::ycbcr(c, 16, 16, (1, 1)))
+        }
+        InputFormat::Ayuv16 => (vec![(Pass::Aycc, F::Rgba16Uint)], Coding::ycbcr(c, 16, 16, (1, 1))),
+        InputFormat::Bgra => (vec![(Pass::RgbaUnorm, F::Bgra8Unorm)], Coding::rgba(8, false, false)),
+    }
+}
+
+/// Whether this build can make `s` itself (anything else falls back to FFmpeg's export).
+pub fn supported(s: &ExportSettings) -> Result<(), String> {
+    let c = s.container;
+    if c.has_video() {
+        match s.video {
+            VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::ProRes if cfg!(target_os = "macos") => {}
+            VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Gif | VideoCodec::Png => {}
+            VideoCodec::Ffv1 if crate::exporter::FFV1_READY => {}
+            v => return Err(format!("{} isn't exported natively on this platform yet", v.name())),
+        }
+    }
+    if let Some(a) = s.audio.filter(|_| c.has_audio()) {
+        match a {
+            AudioCodec::Mp3 => {}
+            AudioCodec::Aac | AudioCodec::Opus if cfg!(any(target_os = "macos", windows)) => {}
+            AudioCodec::Alac if cfg!(target_os = "macos") || c == Container::Mkv => {}
+            AudioCodec::Pcm16 | AudioCodec::Pcm24 | AudioCodec::Flac => {}
+            a => return Err(format!("{} isn't encoded natively on this platform yet", a.name())),
+        }
+    }
+    Ok(())
+}
+
+fn audio_out(s: &ExportSettings, codec: AudioCodec, format: Format, target: &Path) -> Result<AudioOut, String> {
+    let (rate, ch) = (format.rate, format.channels as u32);
+    let e = |e: lightair_encode::Error| e.to_string();
+    Ok(match (s.container, codec) {
+        (Container::Wav, AudioCodec::Pcm16) => AudioOut::Wav(
+            lightair_encode::stills::wav::WavWriter::create(
+                target,
+                lightair_encode::stills::wav::WavFormat::Int16,
+                rate,
+                ch,
+                true,
+            )
+            .map_err(e)?,
+        ),
+        (Container::Wav, _) => AudioOut::Wav(
+            lightair_encode::stills::wav::WavWriter::create(
+                target,
+                lightair_encode::stills::wav::WavFormat::Int24,
+                rate,
+                ch,
+                false,
+            )
+            .map_err(e)?,
+        ),
+        (Container::Flac, _) => AudioOut::FlacFile(
+            lightair_encode::stills::flac::FlacWriter::create(target, rate, ch, 24, 4096).map_err(e)?,
+        ),
+        (_, AudioCodec::Pcm16) => AudioOut::Pcm(Pcm::S16, ch),
+        (_, AudioCodec::Pcm24) => AudioOut::Pcm(Pcm::S24, ch),
+        (_, AudioCodec::Flac) => {
+            AudioOut::Flac(lightair_encode::stills::flac::FlacEncoder::new(rate, ch, 24, 4096).map_err(e)?)
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        (_, codec) => {
+            use lightair_encode::apple::{AudioEncoder, AudioSettings};
+            let mut a = match codec {
+                AudioCodec::Alac => AudioSettings::alac(rate, ch, 24),
+                AudioCodec::Opus => AudioSettings::opus(s.audio_kbps.clamp(32, 256)),
+                _ => AudioSettings::aac(s.audio_kbps.clamp(64, 320)),
+            };
+            a.sample_rate = rate;
+            a.channels = ch;
+            AudioOut::Encoder(Box::new(AudioEncoder::new(a).map_err(e)?))
+        }
+        #[cfg(windows)]
+        (_, codec) => {
+            use lightair_encode::encoder::AudioSettings;
+            let mut a = match codec {
+                AudioCodec::Opus => AudioSettings::opus(s.audio_kbps.clamp(32, 256)),
+                _ => AudioSettings::aac(s.audio_kbps.clamp(64, 192)),
+            };
+            a.sample_rate = rate;
+            a.channels = ch;
+            AudioOut::Encoder(Box::new(lightair_encode::windows::AudioEncoder::new(a).map_err(e)?))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+        (_, codec) => return Err(format!("{} isn't encoded on this platform", codec.name())),
+    })
+}
+
+/// The track format of an export's sound (what the file's header says).
+fn audio_format(out: &AudioOut, rate: u32) -> Option<AudioFormat> {
+    match out {
+        AudioOut::Encoder(e) => Some(e.format().clone()),
+        AudioOut::Flac(e) => Some(e.format()),
+        AudioOut::Pcm(p, ch) => Some(AudioFormat::pcm(*p, rate, *ch)),
+        _ => None,
+    }
+}
+
+/// The times (ms, from the sequence's start) where pictures cut: clips starting or ending on a
+/// visible video track.
+fn cuts(seq: &crate::sequence::Sequence) -> Vec<u64> {
+    let mut out: Vec<u64> = seq
+        .tracks
+        .iter()
+        .filter(|t| t.kind == crate::sequence::TrackKind::Video && !t.hidden)
+        .flat_map(|t| t.clips.iter().flat_map(|c| [c.start_ms, c.end_ms()]))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Exports `start..end` of the renderer's sequence into `out` as `settings` say, on Lightair's
+/// own encoders. Where it went (PNG frames: the folder).
+pub fn export(
+    r: &mut SequenceRenderer,
+    out: &Path,
+    settings: &ExportSettings,
+    (start, end): (u64, u64),
+    progress: &mut dyn FnMut(f32) -> bool,
+) -> Result<(), Failure> {
+    supported(settings).map_err(before)?;
+    let s = settings.migrated();
+    let seq = r.sequence().clone();
+    let total_ms = (end - start).max(1);
+    let fps = rate_of(s.fps_for(seq.fps));
+    let fps_f = fps.0 as f64 / fps.1 as f64;
+    let target = s.target(out);
+    // the sound, brought to its loudness before anything is written
+    let sound = match Format::of_export(&s).filter(|_| s.audio.is_some()) {
+        Some(f) => SoundOut::new(r.seq(), (start, end), f, Target::of_export(&s)).map_err(before)?,
+        None => None,
+    };
+    // captions in the file
+    let cues = if s.subtitles.embed && s.container.subtitle_codec().is_some() {
+        crate::subtitles::cues(&seq, (start, end))
+    } else {
+        Vec::new()
+    };
+    let mut w = Writer::open(&s, s.size_for(seq.size), fps, &target, 2.0, sound, cues).map_err(before)?;
+    let frames = if s.container.has_video() { (total_ms as f64 * fps_f / 1000.0).ceil() as u64 } else { 0 };
+    // the export's frames: drawn into a float texture kept on the GPU
+    let prior_fps = r.export_begin(fps_f, s.keeps_alpha()).map_err(|e| Failure { started: false, error: e })?;
+    let result = (|| -> Result<(), Failure> {
+        let cuts = cuts(&seq);
+        let step = 1000.0 / fps_f;
+        let mut started = false;
+        let mut last_cut_key = i64::MIN;
+        for i in 0..frames {
+            let t = start + (i as f64 * step) as u64;
+            if t >= end {
+                break;
+            }
+            let frame = r.export_frame(t);
+            // a keyframe where a cut falls since the last picture (not twice in half a second)
+            let prev = if i == 0 { start } else { start + ((i - 1) as f64 * step) as u64 + 1 };
+            let at_cut = i > 0 && cuts.iter().any(|c| (prev..=t).contains(c));
+            let keyframe = at_cut && (i as i64 - last_cut_key) as f64 >= fps_f / 2.0;
+            if keyframe {
+                last_cut_key = i as i64;
+            }
+            let fail = |e: String| if started { after(e) } else { before(e) };
+            w.picture(&frame, i, keyframe).map_err(fail)?;
+            started = true;
+            let next_ms = ((i + 1) as f64 * step) as u64;
+            w.ahead(next_ms).map_err(after)?;
+            if !progress((next_ms as f32 / total_ms as f32).min(1.0)) {
+                return Err(Failure { started: true, error: MediaError::Failed("stopped".into()) });
+            }
+        }
+        w.finish().map_err(after)
+    })();
+    r.export_end(prior_fps);
+    result
+}
+
+/// An export's file being written from frames on the GPU (and its sound, its captions): what
+/// [`export`] writes with, and what proxies and reversed clips are made with.
+pub struct Writer {
+    job: Job,
+    sound_frames: u64,
+}
+
+impl Writer {
+    /// A file at `target` made as `s` says (its container, codecs, rate, alpha, depth), of
+    /// `size` at `fps`, a keyframe at least every `keyframe_s` seconds; `sound` its sound (in
+    /// the format [`Format::of_export`] says), `cues` its captions (times from its start).
+    pub fn open(
+        s: &ExportSettings,
+        size: (u32, u32),
+        fps: (u32, u32),
+        target: &Path,
+        keyframe_s: f32,
+        sound: Option<SoundOut>,
+        cues: Vec<crate::subtitles::Cue>,
+    ) -> Result<Writer, String> {
+        supported(s)?;
+        let s = s.migrated();
+        let gpu = crate::compose::shared_gpu()?;
+        let fps_f = fps.0 as f64 / fps.1.max(1) as f64;
+        let target = target.to_path_buf();
+        if let Some(d) = target.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let alpha = s.keeps_alpha();
+        let container = s.container;
+        let format = sound.as_ref().map(|o| o.format());
+        let (rate, channels) = format.map_or((48_000, 2), |f| (f.rate, f.channels as u32));
+        let audio = match (format, s.audio.filter(|_| container.has_audio())) {
+            (Some(format), Some(codec)) => Some(audio_out(&s, codec, format, &target)?),
+            _ => None,
+        };
+        let sound = sound.filter(|_| audio.is_some());
+        let audio_fmt = audio.as_ref().and_then(|a| audio_format(a, rate));
+        let cues: Vec<Cue> = cues
+            .into_iter()
+            .map(|c| Cue { start_ns: c.start_ms as i64 * 1_000_000, end_ns: c.end_ms as i64 * 1_000_000, text: c.text })
+            .collect();
+        let has_video = container.has_video();
+        let muxer = container_of(container).map(|c| {
+            let fast = matches!(c, Box_::Mp4 | Box_::Mov | Box_::M4a);
+            Arc::new(Mutex::new(Muxer {
+                path: target.clone(),
+                container: c,
+                options: RecorderOptions {
+                    fragment_ms: 4000,
+                    sync_fragments: false,
+                    fast_start: fast,
+                    ..RecorderOptions::default()
+                },
+                video: has_video,
+                audio: audio_fmt.clone(),
+                subtitles: (!cues.is_empty()).then(|| match container {
+                    Container::WebM => SubtitleFormat::web_vtt(),
+                    _ => SubtitleFormat::text(),
+                }),
+                recorder: None,
+                waiting_audio: Vec::new(),
+                waiting_cues: Vec::new(),
+                alpha: None,
+                error: None,
+                pictures: 0,
+            }))
+        });
+        // (a GIF's palette is made from its first frames)
+        let frames = u64::MAX;
+        let ten = s.ten_bit;
+        // the encoder, and how its pictures are coded
+        let mut coding = Coding::ycbcr(EXPORT_COLOR, 8, 8, (2, 2));
+        let video = if !has_video {
+            None
+        } else {
+            let d = &gpu.device;
+            use wgpu::TextureFormat as F;
+            let (w, h) = size;
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            Some(match s.video {
+                #[cfg(target_os = "macos")]
+                VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::ProRes => {
+                    let (codec, input, alpha_mode) = match s.video {
+                        VideoCodec::H264 => (VCodec::H264, InputFormat::Nv12, None),
+                        VideoCodec::Hevc if alpha => {
+                            (VCodec::Hevc { main10: false }, InputFormat::Bgra, Some(AlphaMode::Premultiplied))
+                        }
+                        VideoCodec::Hevc if ten => (VCodec::Hevc { main10: true }, InputFormat::P010, None),
+                        VideoCodec::Hevc => (VCodec::Hevc { main10: false }, InputFormat::Nv12, None),
+                        _ => {
+                            let p = match s.profile.min(4) {
+                                0 => ProRes::Proxy,
+                                1 => ProRes::Lt,
+                                2 => ProRes::Standard,
+                                3 => ProRes::Hq,
+                                _ => ProRes::P4444,
+                            };
+                            let input = if p.is_444() { InputFormat::Ayuv16 } else { InputFormat::P210 };
+                            (VCodec::ProRes(p), input, (alpha && p.is_444()).then_some(AlphaMode::Straight))
+                        }
+                    };
+                    let mut v = video_settings(codec, &s, size, fps, input);
+                    v.keyframe_interval_s = keyframe_s;
+                    v.alpha = alpha_mode;
+                    if alpha_mode.is_some() && matches!(codec, VCodec::Hevc { .. }) {
+                        v.alpha_quality = Some(0.75);
+                    }
+                    let (passes, c) = passes_of(input);
+                    coding = c;
+                    if alpha_mode.is_some() {
+                        coding = coding.with_alpha(alpha_mode == Some(AlphaMode::Straight));
+                    }
+                    let m = muxer.as_ref().expect("a video container");
+                    let encoder =
+                        lightair_encode::apple::VideoEncoder::new(v, sink_into(m)).map_err(|e| e.to_string())?;
+                    if encoder.pixel_buffer_pool().is_none() {
+                        return Err("the video encoder has no pixel buffer pool".into());
+                    }
+                    VideoOut::Toolbox { encoder, planes: vt_planes::Cache::new(), passes }
+                }
+                VideoCodec::Vp9 => {
+                    let ten = ten && !alpha;
+                    let input = if ten { InputFormat::P010 } else { InputFormat::Nv12 };
+                    let mut v = video_settings(VCodec::Vp9, &s, size, fps, input);
+                    v.alpha = alpha.then_some(AlphaMode::Straight);
+                    v.keyframe_interval_s = keyframe_s.max(5.0);
+                    let m = muxer.as_ref().expect("a video container");
+                    let alpha_sink: Option<lightair_encode::software::vp9::AlphaSink> = alpha.then(|| {
+                        let m = m.clone();
+                        Box::new(move |pts: i64, a: Vec<u8>| lock(&m).alpha = Some((pts, a)))
+                            as lightair_encode::software::vp9::AlphaSink
+                    });
+                    let options = lightair_encode::software::vp9::Options {
+                        cpu_used: 4,
+                        ..lightair_encode::software::vp9::Options::default()
+                    };
+                    let encoder = lightair_encode::software::vp9::Encoder::new(v, options, sink_into(m), alpha_sink)
+                        .map_err(|e| e.to_string())?;
+                    coding = if ten {
+                        Coding::ycbcr(EXPORT_COLOR, 10, 16, (2, 2))
+                    } else {
+                        Coding::ycbcr(EXPORT_COLOR, 8, 8, (2, 2))
+                    };
+                    let mut planes = if ten {
+                        vec![(Pass::Luma, F::R16Uint, (w, h)), (Pass::Chroma, F::Rg16Uint, (cw, ch))]
+                    } else {
+                        vec![(Pass::Luma, F::R8Uint, (w, h)), (Pass::Chroma, F::Rg8Uint, (cw, ch))]
+                    };
+                    if alpha {
+                        coding = coding.with_alpha(true);
+                        coding.alpha_max = 255;
+                        planes.push((Pass::Alpha, F::R8Uint, (w, h)));
+                    }
+                    VideoOut::Vp9 { encoder, read: Readback::new(d, &planes), alpha, ten_bit: ten }
+                }
+                VideoCodec::Av1 => {
+                    let input = if ten { InputFormat::P010 } else { InputFormat::Nv12 };
+                    let mut v = video_settings(VCodec::Av1, &s, size, fps, input);
+                    v.keyframe_interval_s = keyframe_s.max(5.0);
+                    let m = muxer.as_ref().expect("a video container");
+                    let options = lightair_encode::software::av1::Options {
+                        speed: AV1_SPEED,
+                        ..lightair_encode::software::av1::Options::default()
+                    };
+                    let encoder = lightair_encode::software::av1::Encoder::new(v, options, sink_into(m))
+                        .map_err(|e| e.to_string())?;
+                    coding = if ten {
+                        Coding::ycbcr(EXPORT_COLOR, 10, 16, (2, 2))
+                    } else {
+                        Coding::ycbcr(EXPORT_COLOR, 8, 8, (2, 2))
+                    };
+                    let planes = if ten {
+                        vec![(Pass::Luma, F::R16Uint, (w, h)), (Pass::Chroma, F::Rg16Uint, (cw, ch))]
+                    } else {
+                        vec![(Pass::Luma, F::R8Uint, (w, h)), (Pass::Chroma, F::Rg8Uint, (cw, ch))]
+                    };
+                    VideoOut::Av1 { encoder, read: Readback::new(d, &planes), ten_bit: ten }
+                }
+                VideoCodec::Ffv1 => {
+                    let mut o = lightair_encode::software::ffv1::Options::rgba(w, h, 10);
+                    o.alpha = alpha;
+                    let encoder = lightair_encode::software::ffv1::Encoder::new(o).map_err(|e| e.to_string())?;
+                    coding = Coding::rgba(10, alpha, true);
+                    coding.alpha_max = 1023;
+                    let read = Readback::new(d, &[(Pass::RgbaUint, F::Rgba16Uint, (w, h))]);
+                    VideoOut::Ffv1 { encoder, read, alpha }
+                }
+                VideoCodec::Gif => {
+                    coding = Coding::rgba(8, false, true);
+                    let mut opts = lightair_encode::stills::gif::GifOptions::new(w as u16, h as u16);
+                    opts.dither = lightair_encode::stills::gif::Dither::Ordered;
+                    VideoOut::Gif {
+                        writer: None,
+                        read: Readback::new(d, &[(Pass::RgbaUnorm, F::Rgba8Unorm, (w, h))]),
+                        held: Vec::new(),
+                        path: target.clone(),
+                        opts,
+                        delay_ns: (1e9 / fps_f) as i64,
+                        total: frames,
+                    }
+                }
+                VideoCodec::Png => {
+                    let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let prefix = target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().replace("%05d.png", ""))
+                        .unwrap_or_else(|| "frame_".into());
+                    let wide = ten;
+                    coding = Coding::rgba(if wide { 16 } else { 8 }, alpha, true);
+                    let format = if wide { F::Rgba16Uint } else { F::Rgba8Unorm };
+                    VideoOut::Png {
+                        frames: lightair_encode::stills::png::PngSequence::new(dir, prefix, 0, 5, alpha),
+                        read: Readback::new(
+                            d,
+                            &[(if wide { Pass::RgbaUint } else { Pass::RgbaUnorm }, format, (w, h))],
+                        ),
+                        wide,
+                    }
+                }
+                v => return Err(format!("{} isn't exported natively here", v.name())),
+            })
+        };
+        let border = if alpha { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
+        let job = Job {
+            gpu: Gpu { converter: Converter::new(&gpu.device), device: gpu.device, queue: gpu.queue },
+            size,
+            fps,
+            coding,
+            video,
+            audio,
+            sound,
+            sounded: 0,
+            rate,
+            channels,
+            muxer,
+            cues,
+            border,
+        };
+        let sound_frames = job.sound.as_ref().map_or(0, |s| s.frames());
+        Ok(Writer { job, sound_frames })
+    }
+
+    /// Encodes `frame` (premultiplied R'G'B'A, any size: fitted in the picture) as picture `i`;
+    /// a keyframe when `keyframe`.
+    pub fn picture(&mut self, frame: &wgpu::Texture, i: u64, keyframe: bool) -> Result<(), String> {
+        self.job.picture(frame, i, keyframe)?;
+        self.job.check()
+    }
+
+    /// The sound up to a second past `ms` (from the start), and the captions that start by then.
+    pub fn ahead(&mut self, ms: u64) -> Result<(), String> {
+        let want = (ms * self.job.rate as u64 / 1000 + self.job.rate as u64).min(self.sound_frames);
+        self.job.sound_to(want)?;
+        self.job.cues_to(Some(ms as i64 * 1_000_000))
+    }
+
+    /// The rest of the sound, what the encoders hold, and the file's index: it's complete.
+    pub fn finish(mut self) -> Result<(), String> {
+        self.job.sound_to(self.sound_frames)?;
+        self.job.finish()
+    }
+}
+
+/// SVT-AV1's preset for exports (0 slowest to 13 fastest): 8, as FFmpeg's export used.
+pub const AV1_SPEED: u8 = 8;

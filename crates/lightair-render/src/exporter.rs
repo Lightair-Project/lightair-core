@@ -1,6 +1,10 @@
 //! What an export makes: its container, its video and sound and how they're encoded, its size,
 //! rate and stretch of time; ready-made settings for where it's going (`PRESETS`); and the
-//! FFmpeg arguments that make it (`Encoder::start_export`).
+//! FFmpeg arguments that make it when Lightair's own encoders can't (`Encoder::start_export`,
+//! the fallback behind `export_sink`).
+//!
+//! DNxHR and MP3 exports are gone (FFmpeg-freedom decisions D3 and D5): settings saved with
+//! them read as ProRes 422 HQ and AAC in M4A ([`ExportSettings::migrated`]).
 
 use std::path::{Path, PathBuf};
 
@@ -18,12 +22,14 @@ pub enum Container {
     Png,
     Wav,
     M4a,
+    /// No longer made: read from settings saved before, as M4A ([`ExportSettings::migrated`]).
+    #[doc(hidden)]
     Mp3,
     Flac,
 }
 
 impl Container {
-    pub const ALL: [Container; 10] = [
+    pub const ALL: [Container; 9] = [
         Container::Mp4,
         Container::Mov,
         Container::Mkv,
@@ -32,7 +38,6 @@ impl Container {
         Container::Png,
         Container::Wav,
         Container::M4a,
-        Container::Mp3,
         Container::Flac,
     ];
 
@@ -89,7 +94,7 @@ impl Container {
         use VideoCodec::*;
         match self {
             Container::Mp4 => &[H264, Hevc, Av1],
-            Container::Mov => &[ProRes, H264, Hevc, DnxHr],
+            Container::Mov => &[ProRes, H264, Hevc],
             Container::Mkv => &[H264, Hevc, Av1, Vp9, Ffv1],
             Container::WebM => &[Vp9, Av1],
             Container::Gif => &[Gif],
@@ -102,13 +107,13 @@ impl Container {
     pub fn audio_codecs(self) -> &'static [AudioCodec] {
         use AudioCodec::*;
         match self {
-            Container::Mp4 => &[Aac, Alac, Mp3],
+            Container::Mp4 => &[Aac, Alac],
             Container::Mov => &[Aac, Pcm16, Pcm24, Alac],
-            Container::Mkv => &[Aac, Opus, Flac, Pcm24, Mp3],
+            Container::Mkv => &[Aac, Opus, Flac, Pcm24],
             Container::WebM => &[Opus],
             Container::Wav => &[Pcm16, Pcm24],
             Container::M4a => &[Aac, Alac],
-            Container::Mp3 => &[Mp3],
+            Container::Mp3 => &[Aac],
             Container::Flac => &[Flac],
             _ => &[],
         }
@@ -121,7 +126,9 @@ pub enum VideoCodec {
     Hevc,
     /// ProRes: `profile` 0 Proxy, 1 LT, 2 422, 3 HQ, 4 4444.
     ProRes,
-    /// DNxHR: `profile` 0 LB, 1 SQ, 2 HQ, 3 HQX (10-bit).
+    /// No longer made: read from settings saved before, as ProRes 422 HQ
+    /// ([`ExportSettings::migrated`]).
+    #[doc(hidden)]
     DnxHr,
     Av1,
     Vp9,
@@ -175,6 +182,8 @@ pub enum AudioCodec {
     Pcm24,
     Alac,
     Flac,
+    /// No longer made: read from settings saved before, as AAC ([`ExportSettings::migrated`]).
+    #[doc(hidden)]
     Mp3,
     Opus,
 }
@@ -212,6 +221,7 @@ pub enum Rate {
 
 /// Everything an export is made with.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ExportSettings {
     pub container: Container,
     pub video: VideoCodec,
@@ -243,6 +253,23 @@ pub struct ExportSettings {
     #[serde(default, skip_serializing_if = "crate::subtitles::SubtitleOut::is_off")]
     pub subtitles: crate::subtitles::SubtitleOut,
 }
+
+impl Serialize for ExportSettings {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ExportSettings::serialize(self, s)
+    }
+}
+
+/// Settings read are [`ExportSettings::migrated`]: DNxHR and MP3 from older projects come in as
+/// ProRes 422 HQ and M4A.
+impl<'de> Deserialize<'de> for ExportSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        ExportSettings::deserialize(d).map(ExportSettings::migrated)
+    }
+}
+
+/// The FFV1 encoder (the lossless archive) is ready to offer (FFmpeg-freedom decision D4).
+pub const FFV1_READY: bool = true;
 
 impl Default for ExportSettings {
     fn default() -> Self {
@@ -315,11 +342,11 @@ pub const PRESETS: &[(&str, &str, ExportSettings)] = &[
         },
     ),
     (
-        "DNxHR HQ",
-        "For Avid and Resolve",
+        "AV1",
+        "AV1 MP4: smaller than HEVC, for the web and YouTube (slow to make without a GPU that encodes it)",
         ExportSettings {
             hardware: false,
-            ..video(Container::Mov, VideoCodec::DnxHr, Rate::Quality(100), Some(AudioCodec::Pcm24), 192)
+            ..video(Container::Mp4, VideoCodec::Av1, Rate::Quality(70), Some(AudioCodec::Aac), 192)
         },
     ),
     (
@@ -391,12 +418,12 @@ pub const PRESETS: &[(&str, &str, ExportSettings)] = &[
         },
     ),
     (
-        "Audio (MP3)",
-        "The sound alone, small, at −16 LUFS",
+        "Audio (FLAC)",
+        "The sound alone, lossless and smaller than WAV, at −16 LUFS",
         ExportSettings {
             hardware: false,
             loudness: crate::loudness::LoudnessTarget::Podcast,
-            ..video(Container::Mp3, VideoCodec::H264, Rate::Quality(70), Some(AudioCodec::Mp3), 320)
+            ..video(Container::Flac, VideoCodec::H264, Rate::Quality(70), Some(AudioCodec::Flac), 192)
         },
     ),
     (
@@ -427,9 +454,39 @@ impl ExportSettings {
         self.alpha && self.alpha_possible()
     }
 
+    /// Settings saved before DNxHR and MP3 exports were dropped, made into what replaces them:
+    /// DNxHR is ProRes 422 HQ, MP3 is AAC (an MP3 file an M4A).
+    pub fn migrated(mut self) -> ExportSettings {
+        if self.video == VideoCodec::DnxHr {
+            self.video = VideoCodec::ProRes;
+            self.profile = 3;
+            self.ten_bit = true;
+            self.hardware = true;
+            if self.container != Container::Mkv {
+                self.container = Container::Mov;
+            }
+        }
+        if self.container == Container::Mp3 {
+            self.container = Container::M4a;
+        }
+        if self.audio == Some(AudioCodec::Mp3) {
+            self.audio = Some(AudioCodec::Aac);
+        }
+        self
+    }
+
+    /// Whether Lightair offers it (the lossless archive only once its encoder is ready).
+    pub fn available(&self) -> bool {
+        !(self.container.has_video() && self.video == VideoCodec::Ffv1 && !FFV1_READY)
+    }
+
     /// The settings made to fit together after one changed: a video codec and audio codec the
     /// container holds, a profile the codec has.
-    pub fn fixed(mut self) -> ExportSettings {
+    pub fn fixed(self) -> ExportSettings {
+        self.migrated().fix()
+    }
+
+    fn fix(mut self) -> ExportSettings {
         let vs = self.container.video_codecs();
         if !vs.is_empty() && !vs.contains(&self.video) {
             self.video = vs[0];

@@ -1199,6 +1199,10 @@ impl SequenceRenderer {
 impl SequenceRenderer {
     /// Renders `from_ms..to_ms` of the sequence into `out` as `settings` say. `progress(fraction)`
     /// returns false to stop. Where it went (PNG frames: their folder).
+    ///
+    /// Lightair's own encoders make it ([`crate::export_sink`], with the `export` feature);
+    /// FFmpeg's export is the fallback for what they can't make yet, or when they fail before the
+    /// first frame (`LIGHTAIR_EXPORT=ffmpeg` asks for FFmpeg's, `native` forbids the fallback).
     pub fn export_with(
         &mut self,
         out: &Path,
@@ -1208,8 +1212,71 @@ impl SequenceRenderer {
     ) -> Result<std::path::PathBuf, MediaError> {
         let end = to_ms.min(self.seq.duration_ms());
         let start = from_ms.min(end);
-        let total = (end - start).max(1);
         crate::sound::prepare(self.seq())?;
+        let settings = &settings.migrated();
+        let cues =
+            if settings.subtitles.is_off() { Vec::new() } else { crate::subtitles::cues(&self.seq, (start, end)) };
+        let asked = std::env::var("LIGHTAIR_EXPORT").unwrap_or_default();
+        let mut result = Err(MediaError::Failed("no export ran".into()));
+        let mut native_ran = false;
+        #[cfg(feature = "export")]
+        if asked != "ffmpeg" {
+            match crate::export_sink::export(self, out, settings, (start, end), &mut progress) {
+                Ok(()) => {
+                    result = Ok(());
+                    native_ran = true;
+                }
+                Err(f) if !f.started && asked != "native" => {
+                    tracing::warn!(error = %f.error, "Lightair's export can't make this; FFmpeg's makes it");
+                }
+                Err(f) => {
+                    result = Err(f.error);
+                    native_ran = true;
+                }
+            }
+        }
+        if !native_ran {
+            result = self.export_ffmpeg(out, settings, (start, end), &cues, &mut progress);
+        }
+        let target = settings.target(out);
+        let beside = settings.subtitles.file.filter(|_| !cues.is_empty()).map(|f| (target.with_extension(f.ext()), f));
+        let written = if settings.container == crate::exporter::Container::Png {
+            target.parent().map(Path::to_path_buf).unwrap_or(target)
+        } else {
+            target
+        };
+        let result = result.and_then(|()| match &beside {
+            Some((path, f)) => std::fs::write(path, crate::subtitles::write(&cues, *f)).map_err(MediaError::from),
+            None => Ok(()),
+        });
+        match result {
+            Ok(()) => Ok(written),
+            Err(e) => {
+                if let Some((path, _)) = &beside {
+                    let _ = std::fs::remove_file(path);
+                }
+                // nothing half made stays
+                if written.is_dir() {
+                    let _ = std::fs::remove_dir_all(&written);
+                } else {
+                    let _ = std::fs::remove_file(&written);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The export through FFmpeg (the fallback until Lightair's own makes everything): frames
+    /// read back and piped, the sound mixed into a WAV it reads.
+    fn export_ffmpeg(
+        &mut self,
+        out: &Path,
+        settings: &crate::exporter::ExportSettings,
+        (start, end): (u64, u64),
+        cues: &[crate::subtitles::Cue],
+        progress: &mut dyn FnMut(f32) -> bool,
+    ) -> Result<(), MediaError> {
+        let total = (end - start).max(1);
         self.zero_copy = false;
         self.set_preview(None);
         // where nothing covers the frame: see-through, or black
@@ -1221,14 +1288,12 @@ impl SequenceRenderer {
         // and loudness), mixed into a WAV the encoder reads
         let loud = crate::sound::out::for_export(self.seq(), (start, end), settings)?;
         let (inputs, mix) = crate::sound::out::encoder_input(loud.as_deref());
-        // the captions as subtitles: in the file (through a SubRip file in the cache), beside it
-        let cues =
-            if settings.subtitles.is_off() { Vec::new() } else { crate::subtitles::cues(&self.seq, (start, end)) };
+        // the captions as subtitles in the file (through a SubRip file in the cache)
         let embedded = (settings.subtitles.embed && !cues.is_empty() && settings.container.subtitle_codec().is_some())
             .then(|| {
                 let path = crate::sound::cache().join(format!("subtitles-{}.srt", lightair_model::Id::new()));
                 std::fs::create_dir_all(crate::sound::cache())
-                    .and_then(|_| std::fs::write(&path, crate::subtitles::srt(&cues)))
+                    .and_then(|_| std::fs::write(&path, crate::subtitles::srt(cues)))
                     .map(|_| path)
             })
             .transpose()?;
@@ -1270,31 +1335,34 @@ impl SequenceRenderer {
         if let Some(p) = &loud {
             let _ = std::fs::remove_file(p);
         }
-        let target = settings.target(out);
-        let beside = settings.subtitles.file.filter(|_| !cues.is_empty()).map(|f| (target.with_extension(f.ext()), f));
-        let written = if settings.container == crate::exporter::Container::Png {
-            target.parent().map(Path::to_path_buf).unwrap_or(target)
-        } else {
-            target
-        };
-        let result = result.and_then(|()| match &beside {
-            Some((path, f)) => std::fs::write(path, crate::subtitles::write(&cues, *f)).map_err(MediaError::from),
-            None => Ok(()),
-        });
-        match result {
-            Ok(()) => Ok(written),
-            Err(e) => {
-                if let Some((path, _)) = &beside {
-                    let _ = std::fs::remove_file(path);
-                }
-                // nothing half made stays
-                if written.is_dir() {
-                    let _ = std::fs::remove_dir_all(&written);
-                } else {
-                    let _ = std::fs::remove_file(&written);
-                }
-                Err(e)
-            }
+        result
+    }
+
+    /// An export starts: frames drawn at the sequence's size into a 16-bit float texture kept
+    /// on the GPU (see-through where nothing covers them when `transparent`), at `fps`. The
+    /// frame rate it had, for [`SequenceRenderer::export_end`].
+    pub fn export_begin(&mut self, fps: f64, transparent: bool) -> Result<f64, MediaError> {
+        self.zero_copy = false;
+        self.set_preview(None);
+        let mut c = Compositor::new_float(self.out, Look::default()).map_err(MediaError::Failed)?;
+        c.set_transparent(transparent);
+        self.compositor = c;
+        Ok(std::mem::replace(&mut self.fps, fps.max(1.0)))
+    }
+
+    /// The frame at `t` drawn for the export (after [`SequenceRenderer::export_begin`]): the
+    /// texture it's in, premultiplied R'G'B'A, until the next frame is drawn.
+    pub fn export_frame(&mut self, t: u64) -> wgpu::Texture {
+        self.draw_frame(t);
+        self.compositor.target().clone()
+    }
+
+    /// The export is over: frames are read back again, at `fps`.
+    pub fn export_end(&mut self, fps: f64) {
+        self.fps = fps;
+        if let Ok(c) = Compositor::new_with(self.out, Look::default(), self.preview.is_some()) {
+            self.compositor = c;
+            self.attach();
         }
     }
 }
