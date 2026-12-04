@@ -987,7 +987,7 @@ pub fn export(
         let cuts = cuts(&seq);
         let step = 1000.0 / fps_f;
         let mut started = false;
-        let mut last_cut_key = i64::MIN;
+        let mut last_cut_key: Option<u64> = None;
         for i in 0..frames {
             let t = start + at_ms(i, step);
             if t >= end {
@@ -997,9 +997,9 @@ pub fn export(
             // a keyframe where a cut falls since the last picture (not twice in half a second)
             let prev = if i == 0 { start } else { start + at_ms(i - 1, step) + 1 };
             let at_cut = i > 0 && cuts.iter().any(|c| (prev..=t).contains(c));
-            let keyframe = at_cut && (i as i64 - last_cut_key) as f64 >= fps_f / 2.0;
+            let keyframe = at_cut && last_cut_key.is_none_or(|k| (i - k) as f64 >= fps_f / 2.0);
             if keyframe {
-                last_cut_key = i as i64;
+                last_cut_key = Some(i);
             }
             let fail = |e: String| if started { after(e) } else { before(e) };
             w.picture(&frame, i, keyframe).map_err(fail)?;
