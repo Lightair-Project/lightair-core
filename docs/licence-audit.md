@@ -97,8 +97,8 @@ Worth noting:
   RFC 7845, the Vorbis I specification, ISO/IEC 13818-1 and RFC 8216; no `ogg` or `m3u8-rs` crate.
 
 - `lightair-encode`'s file writers (5 December 2026): `gif` 0.13 (MIT OR Apache-2.0) writes the
-  GIF format and its LZW; `color_quant` 1.1 (MIT, already in the tree through `image`) makes the
-  GIF palettes (NeuQuant); `png` 0.17 (MIT OR Apache-2.0) writes PNG pictures and sequences;
+  GIF format and its LZW (the palettes and dithering are Lightair's own, from Wu's quantiser as
+  published in Graphics Gems II and Lloyd's k-means: no crate); `png` 0.17 (MIT OR Apache-2.0) writes PNG pictures and sequences;
   `flacenc` 0.5 (Apache-2.0, `default-features = false`: no threads, no serde) encodes FLAC for
   `.flac` files and for FLAC in MP4, Matroska and WebM. WAV and RF64 are Lightair's own writer.
   Never gifski or libimagequant (AGPL and GPL).

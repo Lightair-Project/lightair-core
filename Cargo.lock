@@ -1940,7 +1940,6 @@ dependencies = [
 name = "lightair-encode"
 version = "1.0.0"
 dependencies = [
- "color_quant",
  "flacenc",
  "gif 0.13.3",
  "lightair-svtav1",

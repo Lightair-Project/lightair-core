@@ -17,10 +17,9 @@ openh264 = ["dep:openh264", "dep:openh264-sys2"]
 thiserror.workspace = true
 lightair-vpx = { path = "../lightair-vpx" }
 lightair-svtav1 = { path = "../lightair-svtav1" }
-# stills and sound files (src/stills): GIF's format and LZW, PNG, FLAC, the GIF palette
+# stills and sound files (src/stills): GIF's format and LZW, PNG, FLAC
 gif = "0.13"
 png = "0.17"
-color_quant = "1.1"
 flacenc = { version = "0.5", default-features = false }
 openh264 = { version = "0.9.10", optional = true, default-features = false, features = ["source"] }
 openh264-sys2 = { version = "0.9.10", optional = true, default-features = false, features = ["source"] }
