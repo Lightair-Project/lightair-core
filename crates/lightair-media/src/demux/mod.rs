@@ -12,6 +12,8 @@ use crate::sniff::{Format, sniff_source};
 use crate::{Error, Result};
 
 pub mod audio;
+pub(crate) mod conf;
+pub(crate) mod io;
 pub mod mkv;
 pub mod mp4;
 pub mod ogg;
