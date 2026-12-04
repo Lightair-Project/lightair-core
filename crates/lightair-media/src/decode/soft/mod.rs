@@ -4,16 +4,22 @@
 //! Each decoder lives in its own module; the two functions here pick one by the track's codec.
 
 use crate::decode::{AudioDecoder, VideoDecoder, VideoOptions};
-use crate::packet::Track;
+use crate::packet::{Codec, Track};
 use crate::{Error, Result};
 
 pub mod audio;
+pub mod av1;
+pub mod mjpeg;
+pub mod vp9;
 
 /// A software video decoder for the track, if there is one. (Each decoder adds its codec to the
 /// match.)
 #[allow(clippy::match_single_binding)]
-pub fn video_decoder(track: &Track, _options: VideoOptions) -> Result<Box<dyn VideoDecoder>> {
+pub fn video_decoder(track: &Track, options: VideoOptions) -> Result<Box<dyn VideoDecoder>> {
     match &track.codec {
+        Codec::Vp8 | Codec::Vp9 => vp9::decoder(track, options),
+        Codec::Av1 => av1::decoder(track, options),
+        Codec::Mjpeg => mjpeg::decoder(track, options),
         _ => Err(Error::NoDecoder(track.codec.name())),
     }
 }

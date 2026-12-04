@@ -34,6 +34,7 @@ exceptions = [
   { name = "lightair-media",       allow = ["GPL-3.0-or-later"] },
   { name = "lightair-pack",        allow = ["GPL-3.0-or-later"] },
   { name = "lightair-voice",       allow = ["GPL-3.0-or-later"] },
+  { name = "lightair-vpx",         allow = ["GPL-3.0-or-later"] },
   { name = "lightair-script",      allow = ["GPL-3.0-or-later"] },
   { name = "xtask",                allow = ["GPL-3.0-or-later"] },
 ]
@@ -55,6 +56,8 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# rav1d (BSD-2-Clause) from its repository at a pinned commit: lightair-media's Cargo.toml says why
+allow-git = ["https://github.com/memorysafety/rav1d"]
 
 [advisories]
 unmaintained = "workspace"

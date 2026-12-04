@@ -7,10 +7,14 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["net"]
+default = ["asm", "net", "prores"]
+# rav1d's hand-written assembly (x86-64 needs NASM when building); off, AV1 decodes about 7x slower
+asm = ["rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
 # Media read over HTTP(S) and HLS (`net`): rustls with ring. Off, the crate builds with no TLS stack
 # (and can be checked for Windows from a Mac, where ring needs the Windows SDK headers).
 net = ["dep:rustls", "dep:rustls-platform-verifier", "dep:ureq"]
+# Lightair's own ProRes decoder (SMPTE RDD 36), for platforms with no system decoder; on by default
+prores = []
 
 [dependencies]
 thiserror.workspace = true
@@ -21,6 +25,14 @@ symphonia = { version = "0.6", default-features = false, features = ["aac", "aif
 unsafe-libopus = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 gif = "0.13"
+lightair-vpx = { path = "../lightair-vpx" }
+# AV1 decoding in Rust (BSD-2-Clause), at the v1.1.0 tag from its repository: the published crate
+# leaves out the headers its arm64 assembly includes (and without assembly it is 7x slower), so
+# the assembly builds only from the repository. x86-64 assembly needs NASM on the build machine.
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "782dab2135ea64a057c097088a13eb8ed3cc3320", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+libc = "0.2"
+zune-jpeg = "0.5"
+zune-core = "0.5"
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = { version = "0.7", optional = true }
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }

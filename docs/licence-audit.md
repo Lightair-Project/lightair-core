@@ -102,6 +102,20 @@ Worth noting:
   `.flac` files and for FLAC in MP4, Matroska and WebM. WAV and RF64 are Lightair's own writer.
   Never gifski or libimagequant (AGPL and GPL).
 
+- `lightair-vpx` and the software video codecs (5 December 2026), FFmpeg freedom phases 4 and 5:
+  **libvpx** 1.15.2 (BSD-3-Clause, with the WebM Project's patent grant; C, the one C library in
+  the media stack, decision D1) linked statically through `lightair-vpx`: VP8 and VP9 decoding,
+  VP9 encoding (with alpha as a second stream). Found by `pkg-config`, built from the official
+  release tarball (pinned by SHA-256, `LIGHTAIR_VPX_SOURCE=build`) or taken prebuilt from
+  `LIGHTAIR_VPX_LIB_DIR`; the tarball's source is not in this repository. `rav1d` 1.1.0
+  (BSD-2-Clause, Rust port of dav1d) decodes AV1, from its repository at the v1.1.0 commit
+  `782dab2` (`cargo deny` lists the repository under `allow-git`), because the published crate
+  leaves out its arm64 assembly headers. `rav1e` 0.8 (BSD-2-Clause with the AOMedia patent
+  licence, Rust; with `v_frame`, `av-scenechange`, `av1-grain`, `rayon` and their dependencies, all
+  permissive) encodes AV1. `zune-jpeg` 0.5 and `zune-core` 0.5 (MIT OR Apache-2.0 OR Zlib, already
+  in the tree through `image`) decode Motion JPEG. Build-time only: `pkg-config` (MIT OR Apache-2.0)
+  and `sha2` (MIT OR Apache-2.0) for `lightair-vpx`'s build script.
+
 No dependency is GPL-, LGPL- or AGPL-only. Each app's own `cargo deny` enforces this on its
 whole tree (lightair-live docs/11 §1).
 

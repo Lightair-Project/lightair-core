@@ -1,0 +1,15 @@
+[package]
+name = "lightair-vpx"
+description = "Safe Rust bindings to libvpx (BSD-3-Clause): VP8 and VP9 decoding and VP9 encoding, 8 and 10-bit, with VP9 alpha as a second stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"
+sha2 = "0.10"
