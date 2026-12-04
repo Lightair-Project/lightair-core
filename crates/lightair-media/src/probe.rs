@@ -9,7 +9,9 @@ use std::path::Path;
 use crate::demux;
 use crate::packet::{Track, TrackKind};
 use crate::sniff::{self, Format};
-use crate::{Error, Result, still};
+#[cfg(feature = "stills")]
+use crate::still;
+use crate::{Error, Result};
 
 /// A file's format, tracks and length.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +43,11 @@ impl MediaInfo {
 /// Reads what a file holds.
 pub fn probe(path: &Path) -> Result<MediaInfo> {
     let format = sniff::sniff_file(path)?;
+    #[cfg(not(feature = "stills"))]
+    if format.is_image() {
+        return Err(Error::Unsupported(format));
+    }
+    #[cfg(feature = "stills")]
     if format.is_image() {
         let info =
             still::probe_still(path).ok_or_else(|| Error::Invalid(format!("unreadable {} picture", format.name())))?;

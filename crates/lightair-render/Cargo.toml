@@ -7,6 +7,11 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# Lightair's own media reading with every decoder and format (lightair-media's defaults): the
+# desktop and the Editor. An app that reads media its own way (Lightair Live) turns it off and
+# keeps lightair-media's model, demuxers, reader and the platform's decoders.
+default = ["native"]
+native = ["lightair-media/default"]
 # Exports, proxies and reversed clips made by Lightair's own encoders (lightair-encode), FFmpeg's
 # behind them for what they can't make yet. Off by default: the phone apps export through their
 # platform's writer.

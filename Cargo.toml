@@ -13,7 +13,7 @@ publish = false
 lightair-audio = { path = "crates/lightair-audio" }
 lightair-feed = { path = "crates/lightair-feed" }
 lightair-isolate = { path = "crates/lightair-isolate" }
-lightair-media = { path = "crates/lightair-media" }
+lightair-media = { path = "crates/lightair-media", default-features = false }
 lightair-overlay = { path = "crates/lightair-overlay" }
 lightair-remote = { path = "crates/lightair-remote" }
 lightair-model = { path = "crates/lightair-model" }

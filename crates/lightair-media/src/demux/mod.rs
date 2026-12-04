@@ -11,6 +11,7 @@ use crate::packet::{Packet, Track};
 use crate::sniff::{Format, sniff_source};
 use crate::{Error, Result};
 
+#[cfg(feature = "soft-audio")]
 pub mod audio;
 pub(crate) mod conf;
 pub(crate) mod io;
@@ -128,6 +129,7 @@ pub fn open_source(mut src: Box<dyn Source>) -> Result<Box<dyn Demuxer>> {
         Format::Matroska | Format::WebM => mkv::open(src, format),
         Format::Ogg => ogg::open(src),
         Format::MpegTs => ts::open(src),
+        #[cfg(feature = "soft-audio")]
         Format::Wav | Format::Aiff | Format::Caf | Format::Mp3 | Format::Flac | Format::Adts => {
             audio::open(src, format)
         }

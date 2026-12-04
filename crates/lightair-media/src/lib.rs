@@ -22,6 +22,7 @@ pub mod packet;
 pub mod probe;
 pub mod reader;
 pub mod sniff;
+#[cfg(feature = "stills")]
 pub mod still;
 pub mod time;
 

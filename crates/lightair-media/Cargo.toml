@@ -7,9 +7,22 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["asm", "net", "prores"]
+# Everything on by default (the desktop). An app that reads media its own way (Lightair Live)
+# turns the defaults off and keeps the model, the demuxers, the reader and the platform's decoders.
+default = ["asm", "net", "prores", "vpx", "av1", "mjpeg", "soft-audio", "stills"]
 # rav1d's hand-written assembly (x86-64 needs NASM when building); off, AV1 decodes about 7x slower
-asm = ["rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
+asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
+# VP8 and VP9 in software through libvpx (and VP9 with alpha)
+vpx = ["dep:lightair-vpx"]
+# AV1 in software through rav1d
+av1 = ["dep:rav1d", "dep:libc"]
+# Motion JPEG in software
+mjpeg = ["dep:zune-jpeg", "dep:zune-core"]
+# Audio files (WAV, AIFF, CAF, MP3, FLAC, ADTS) and the software audio decoders (MP3, FLAC,
+# Vorbis, ALAC, PCM, Opus; AAC-LC as the last resort)
+soft-audio = ["dep:symphonia", "dep:unsafe-libopus"]
+# Still pictures (PNG, JPEG, GIF, WebP, BMP, TIFF; HEIC and AVIF through the platform)
+stills = ["dep:image", "dep:gif", "dep:objc2-image-io", "dep:objc2-core-graphics"]
 # Media read over HTTP(S) and HLS (`net`): rustls with ring. Off, the crate builds with no TLS stack
 # (and can be checked for Windows from a Mac, where ring needs the Windows SDK headers).
 net = ["dep:rustls", "dep:rustls-platform-verifier", "dep:ureq"]
@@ -21,18 +34,18 @@ thiserror.workspace = true
 tracing.workspace = true
 bytes = "1"
 rubato = "5.1"
-symphonia = { version = "0.6", default-features = false, features = ["aac", "aiff", "alac", "caf", "flac", "id3v1", "id3v2", "mp3", "pcm", "vorbis", "wav"] }
-unsafe-libopus = "0.2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
-gif = "0.13"
-lightair-vpx = { path = "../lightair-vpx" }
+symphonia = { version = "0.6", optional = true, default-features = false, features = ["aac", "aiff", "alac", "caf", "flac", "id3v1", "id3v2", "mp3", "pcm", "vorbis", "wav"] }
+unsafe-libopus = { version = "0.2", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+gif = { version = "0.13", optional = true }
+lightair-vpx = { path = "../lightair-vpx", optional = true }
 # AV1 decoding in Rust (BSD-2-Clause), at the v1.1.0 tag from its repository: the published crate
 # leaves out the headers its arm64 assembly includes (and without assembly it is 7x slower), so
 # the assembly builds only from the repository. x86-64 assembly needs NASM on the build machine.
-rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "782dab2135ea64a057c097088a13eb8ed3cc3320", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
-libc = "0.2"
-zune-jpeg = "0.5"
-zune-core = "0.5"
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "782dab2135ea64a057c097088a13eb8ed3cc3320", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+libc = { version = "0.2", optional = true }
+zune-jpeg = { version = "0.5", optional = true }
+zune-core = { version = "0.5", optional = true }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = { version = "0.7", optional = true }
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
@@ -45,8 +58,8 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = ["s
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTBase", "VTDecompressionSession", "VTDecompressionProperties", "VTErrors", "VTUtilities", "VTProfessionalVideoWorkflow", "VTSession", "objc2-core-media", "objc2-core-video"] }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
-objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "ImageIOBase", "objc2-core-graphics"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage", "CGBitmapContext", "CGColorSpace", "CGContext"] }
+objc2-image-io = { version = "0.3.2", optional = true, default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "ImageIOBase", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3.2", optional = true, default-features = false, features = ["std", "CGImage", "CGBitmapContext", "CGColorSpace", "CGContext"] }
 
 [target.'cfg(windows)'.dependencies]
 # Direct3D 11 video decoding (Lightair's own DXVA path) and Media Foundation's decoders
