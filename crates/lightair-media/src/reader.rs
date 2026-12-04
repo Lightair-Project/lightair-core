@@ -63,13 +63,27 @@ pub struct Media {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static OPEN: LazyLock<Mutex<HashMap<PathBuf, Weak<Media>>>> = LazyLock::new(Default::default);
+/// The files opened last, kept open (and their decoded pictures cached) between uses: a frame, a
+/// thumbnail, a probe asked for one after another doesn't open the file again each time.
+static RECENT: LazyLock<Mutex<std::collections::VecDeque<Arc<Media>>>> = LazyLock::new(Default::default);
+/// How many files [`RECENT`] keeps.
+const RECENT_FILES: usize = 8;
+
+fn keep(media: &Arc<Media>) {
+    let mut recent = lock(&RECENT);
+    recent.retain(|m| !Arc::ptr_eq(m, media) && m.path != media.path);
+    recent.push_front(media.clone());
+    recent.truncate(RECENT_FILES);
+}
 
 /// The file at `path`, opened once for the whole process: a second caller gets the same
 /// [`Media`] while anyone holds it and the file hasn't changed (its modification time and
 /// length).
 pub fn open(path: &Path) -> Result<Arc<Media>> {
     let stamp = Stamp::of(path)?;
-    if let Some(m) = lock(&OPEN).get(path).and_then(Weak::upgrade).filter(|m| m.stamp == stamp) {
+    let open = lock(&OPEN).get(path).and_then(Weak::upgrade).filter(|m| m.stamp == stamp);
+    if let Some(m) = open {
+        keep(&m);
         return Ok(m);
     }
     let info = crate::probe::probe(path)?;
@@ -77,6 +91,8 @@ pub fn open(path: &Path) -> Result<Arc<Media>> {
     let mut open = lock(&OPEN);
     open.retain(|_, w| w.strong_count() > 0);
     open.insert(path.to_path_buf(), Arc::downgrade(&media));
+    drop(open);
+    keep(&media);
     Ok(media)
 }
 
@@ -776,6 +792,15 @@ impl Paced {
         Paced { video, start_ns, rate, n: 0, shown: None, ahead: None, ended: false }
     }
 
+    /// Starts again from `start_ns` (a seek), keeping the cursor and its decoder.
+    pub fn restart(&mut self, start_ns: i64) {
+        self.start_ns = start_ns;
+        self.n = 0;
+        self.shown = None;
+        self.ahead = None;
+        self.ended = false;
+    }
+
     /// The time of frame `n` in nanoseconds.
     pub fn time_ns(&self, n: u64) -> i64 {
         self.start_ns + (n as i128 * 1_000_000_000 * self.rate.den as i128 / self.rate.num as i128) as i64
@@ -888,26 +913,84 @@ impl RealTime {
 /// Samples of input decoded before a range's start so the resampler's and decoder's edges fall
 /// outside it.
 const AUDIO_PAD: i64 = 4096;
+/// The shortest part a long track is decoded in, in seconds ([`Media::audio`]).
+const PART_SECONDS: i64 = 30;
 
 impl Media {
     /// Audio track `track` (an index into the file's tracks) decoded whole: interleaved f32 with
     /// `channels` at `rate`.
     pub fn audio(&self, track: usize, rate: u32, channels: u16) -> Result<Vec<f32>> {
+        if let Some(all) = self.audio_in_parts(track, rate, channels) {
+            return Ok(all);
+        }
+        self.audio_whole(track, rate, channels)
+    }
+
+    fn audio_whole(&self, track: usize, rate: u32, channels: u16) -> Result<Vec<f32>> {
         let (src, r, ch) = self.decode_audio(track, 0, None)?;
         let mixed = remix(&src, ch, channels);
         resample(&mixed, channels, r, rate)
     }
 
+    /// A long track from a file whose index seeks to the exact sample (MP4, MOV, WAV, AIFF, CAF)
+    /// decoded in parts at once, one per core: each part is a range, which lands on the samples a
+    /// whole decode gives. `None` when it isn't worth it or a part couldn't be read so.
+    fn audio_in_parts(&self, track: usize, rate: u32, channels: u16) -> Option<Vec<f32>> {
+        use crate::sniff::Format;
+        if !matches!(self.info.format, Format::Mp4 | Format::Mov | Format::Wav | Format::Aiff | Format::Caf) {
+            return None;
+        }
+        let t = self.info.tracks.get(track)?;
+        let r = t.audio.as_ref()?.rate.max(1);
+        let length = t.timebase.rescale(t.duration?, Timebase::per_second(r));
+        let parts = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) as i64;
+        let parts = parts.min(length / (PART_SECONDS * r as i64));
+        if parts < 2 {
+            return None;
+        }
+        let rate = rate.max(1);
+        let total = (length as u64 * rate as u64).div_ceil(r as u64);
+        let each = total.div_ceil(parts as u64);
+        let pieces: Vec<Option<Vec<f32>>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..parts as u64)
+                .map(|k| {
+                    let from = k * each;
+                    let frames = each.min(total.saturating_sub(from)) as usize;
+                    s.spawn(move || self.range(track, rate, channels, from, frames).ok().flatten())
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+        });
+        let mut all = Vec::with_capacity(total as usize * channels.max(1) as usize);
+        for p in pieces {
+            all.extend(p?);
+        }
+        Some(all)
+    }
+
     /// `frames` frames of audio track `track` from frame `from`, both at `rate`: the same
     /// samples [`Media::audio`] gives there, decoded from a seek (shorter where the track ends).
     pub fn audio_range(&self, track: usize, rate: u32, channels: u16, from: u64, frames: usize) -> Result<Vec<f32>> {
+        if let Some(r) = self.range(track, rate, channels, from, frames)? {
+            return Ok(r);
+        }
+        // the decoder plays at another rate than the container says (HE-AAC): whole and cut
+        let c = channels.max(1) as usize;
+        let all = self.audio_whole(track, rate, channels)?;
+        let start = (from as usize * c).min(all.len());
+        Ok(all[start..(start + frames * c).min(all.len())].to_vec())
+    }
+
+    /// [`Media::audio_range`], or `None` when the decoder plays at another rate than the
+    /// container says.
+    fn range(&self, track: usize, rate: u32, channels: u16, from: u64, frames: usize) -> Result<Option<Vec<f32>>> {
         let t = self.info.tracks.get(track).ok_or_else(|| Error::Invalid(format!("no track {track}")))?;
         let r = t.audio.as_ref().map_or(rate, |a| a.rate).max(1);
         let rate = rate.max(1);
         let c = channels.max(1) as usize;
         if r == rate {
-            let (src, _, ch) = self.decode_audio(track, from as i64, Some(from as i64 + frames as i64))?;
-            return Ok(remix(&src, ch, channels));
+            let (src, got_rate, ch) = self.decode_audio(track, from as i64, Some(from as i64 + frames as i64))?;
+            return Ok((got_rate == r).then(|| remix(&src, ch, channels)));
         }
         // start on an input sample that lands exactly on an output sample, so the output's samples
         // fall where a whole decode puts them
@@ -921,16 +1004,13 @@ impl Media {
             (((from as i128 + frames as i128) * r as i128 + rate as i128 - 1) / rate as i128) as i64 + AUDIO_PAD;
         let (src, got_rate, ch) = self.decode_audio(track, s0, Some(in_end))?;
         if got_rate != r {
-            // the decoder plays at another rate than the container says (HE-AAC): whole and cut
-            let all = self.audio(track, rate, channels)?;
-            let start = (from as usize * c).min(all.len());
-            return Ok(all[start..(start + frames * c).min(all.len())].to_vec());
+            return Ok(None);
         }
         let mixed = remix(&src, ch, channels);
         let out = resample(&mixed, channels, r, rate)?;
         let skip = ((from as i64 - o0).max(0) as usize) * c;
         let start = skip.min(out.len());
-        Ok(out[start..(start + frames * c).min(out.len())].to_vec())
+        Ok(Some(out[start..(start + frames * c).min(out.len())].to_vec()))
     }
 
     /// Samples `from..to` (at the decoder's rate; `to: None` for the end) of an audio track,
@@ -1043,25 +1123,38 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a.max(1)
 }
 
-/// Interleaved samples from `from` channels to `to`: the same; mono spread to every channel;
-/// to mono, the average; 5.1 (L R C LFE Ls Rs) to stereo with the usual −3 dB centre and
-/// surrounds; otherwise the first channels kept and missing ones silent.
+/// Interleaved samples from `from` channels to `to`, with the gains players use: mono spread to
+/// two channels at −3 dB each (centred at equal power); two channels to mono summed at −3 dB;
+/// 5.1 (L R C LFE Ls Rs) to stereo with the centre and surrounds at −3 dB, the LFE left out; more
+/// channels to mono through stereo; otherwise the first channels kept and missing ones silent.
 pub fn remix(samples: &[f32], from: u16, to: u16) -> Vec<f32> {
     let (f, t) = (from.max(1) as usize, to.max(1) as usize);
     if f == t {
         return samples.to_vec();
     }
+    const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let frames = samples.len() / f;
     let mut out = Vec::with_capacity(frames * t);
-    const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let stereo = |fr: &[f32]| -> (f32, f32) {
+        match fr.len() {
+            1 => (fr[0] * M3DB, fr[0] * M3DB),
+            6 => (fr[0] + M3DB * fr[2] + M3DB * fr[4], fr[1] + M3DB * fr[2] + M3DB * fr[5]),
+            _ => (fr[0], fr[1]),
+        }
+    };
     for fr in samples.chunks_exact(f) {
-        if f == 1 {
-            out.extend(std::iter::repeat_n(fr[0], t));
-        } else if t == 1 {
-            out.push(fr.iter().sum::<f32>() / f as f32);
-        } else if f == 6 && t == 2 {
-            out.push(fr[0] + M3DB * fr[2] + M3DB * fr[4]);
-            out.push(fr[1] + M3DB * fr[2] + M3DB * fr[5]);
+        if t == 1 {
+            let (l, r) = stereo(fr);
+            out.push((l + r) * M3DB);
+        } else if t == 2 || f == 6 {
+            let (l, r) = stereo(fr);
+            out.push(l);
+            out.push(r);
+            out.extend(std::iter::repeat_n(0.0, t - 2));
+        } else if f == 1 {
+            out.push(fr[0] * M3DB);
+            out.push(fr[0] * M3DB);
+            out.extend(std::iter::repeat_n(0.0, t - 2));
         } else {
             for c in 0..t {
                 out.push(fr.get(c).copied().unwrap_or(0.0));
@@ -1081,8 +1174,19 @@ pub fn resample(samples: &[f32], channels: u16, from: u32, to: u32) -> Result<Ve
         return Ok(samples.to_vec());
     }
     let frames = samples.len() / c;
-    let mut r = Fft::<f32>::new(from as usize, to as usize, 1024, c, FixedSync::Input)
-        .map_err(|e| Error::Invalid(format!("resampler: {e}")))?;
+    // chunks of 1024 frames in; FFTs over the whole chunk when the rate comes down (measured
+    // twice as fast for 48 kHz to 8 kHz), over quarters otherwise
+    let sub = if to < from { 1 } else { 4 };
+    let mut r = Fft::<f32>::new_custom(
+        from as usize,
+        to as usize,
+        1024,
+        sub,
+        c,
+        rubato::WindowFunction::BlackmanHarris2,
+        FixedSync::Input,
+    )
+    .map_err(|e| Error::Invalid(format!("resampler: {e}")))?;
     let input = InterleavedSlice::new(&samples[..frames * c], c, frames)
         .map_err(|e| Error::Invalid(format!("resampler: {e}")))?;
     let out = r.process_all(&input, frames, None).map_err(|e| Error::Invalid(format!("resampler: {e}")))?;
