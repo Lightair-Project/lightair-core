@@ -277,3 +277,20 @@ pub fn thd_n_db(out: &[f32], rate: u32, f: f64) -> f64 {
 pub fn f32le(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
+
+/// Onsets (seconds) of the clicks in a mono signal: bursts that start with a sine from phase 0
+/// (the corpus's A/V file). A burst is found where a sample first passes 0.2 after half a second
+/// of quiet; its start is the straight line through that sample and the one before it, back to
+/// zero, which for a sine starting at zero is its first sample to a hundredth.
+pub fn click_onsets(x: &[f32], rate: u32) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for i in 1..x.len() {
+        let t = i as f64 / rate as f64;
+        if x[i].abs() > 0.2 && out.last().is_none_or(|&c| t - c > 0.5) {
+            let (a, b) = (x[i - 1] as f64, x[i] as f64);
+            let start = if (b - a).abs() > 1e-9 { i as f64 - b / (b - a) } else { i as f64 };
+            out.push(start / rate as f64);
+        }
+    }
+    out
+}

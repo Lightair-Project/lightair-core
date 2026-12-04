@@ -2114,7 +2114,9 @@ dependencies = [
  "anyhow",
  "libc",
  "lightair-media",
+ "lightair-render",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

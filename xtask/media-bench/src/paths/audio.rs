@@ -125,10 +125,12 @@ pub fn sound(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
         );
         r.today = Cell::Text(format!("{med:.1} ms (a new ffmpeg per play and seek)"));
         r.best = Cell::Text("same".into());
-        match lightair::sound_start_ms(&p) {
-            Ok(ms) => {
-                r.lightair = Cell::Text(format!("{ms:.1} ms"));
-                r.verdict = if ms <= 10.7 { Verdict::Pass } else { Verdict::Fail };
+        match lightair::sound_start(&p) {
+            Ok((kept, cold)) => {
+                r.lightair = Cell::Text(format!(
+                    "{kept:.3} ms to the first 2048 frames after a seek with the mix kept (what play and seek do while the sequence is unchanged); {cold:.1} ms for a new mix's first play (its first window read)"
+                ));
+                r.verdict = if kept <= 10.7 { Verdict::Pass } else { Verdict::Fail };
             }
             Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
         }
@@ -168,7 +170,41 @@ pub fn sound(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             i.map(|v| mine - v).unwrap_or(f64::NAN),
             tp.map(|v| mine_tp - v).unwrap_or(f64::NAN)
         ));
-        r.lightair = Cell::Text("pending: Lightair's meter and limiter on the Rust mix not built yet".into());
+        // the exports' normaliser (SoundOut) to two targets, the second hot enough to need the
+        // true-peak limiter, measured by the bench's own meter
+        let mut parts = Vec::new();
+        let mut pass = true;
+        for target in [-16.0f32, -9.0] {
+            match lightair::loudness_run(&p, target) {
+                Ok(l) => {
+                    let ok = (l.lufs - target as f64).abs() <= 0.1 && l.true_peak_db <= -1.0 + 0.05;
+                    pass &= ok;
+                    parts.push(format!(
+                        "target {target:.0} LUFS{}: got {:.2} LUFS, true peak {:.2} dBTP (ceiling -1.0){}",
+                        if l.limited { " with the limiter" } else { "" },
+                        l.lufs,
+                        l.true_peak_db,
+                        if ok { "" } else { " MISSED" }
+                    ));
+                    if target == -16.0 {
+                        parts.insert(
+                            0,
+                            format!(
+                                "Lightair's meter before: {} LUFS, {:.2} dBTP (bench meter {mine:.2}, {mine_tp:.2})",
+                                l.before_lufs.map(|v| format!("{v:.2}")).unwrap_or("?".into()),
+                                l.before_tp
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    parts.push(format!("pending: {e}"));
+                    pass = false;
+                }
+            }
+        }
+        r.lightair = Cell::Text(parts.join("; "));
+        r.verdict = if pass { Verdict::Pass } else { Verdict::Fail };
         rows.push(r);
     }
     // --- the resampler
@@ -227,13 +263,7 @@ fn av_offsets(p: &Path) -> Result<Vec<f64>> {
         }
     }
     let (_, x) = decode_f32(p, 48_000, 1, None)?;
-    let mut clicks: Vec<f64> = Vec::new();
-    for (i, v) in x.iter().enumerate() {
-        let t = i as f64 / 48_000.0;
-        if v.abs() > 0.2 && clicks.last().is_none_or(|&c| t - c > 0.5) {
-            clicks.push(t);
-        }
-    }
+    let clicks = metrics::click_onsets(&x, 48_000);
     Ok(flashes.iter().zip(&clicks).map(|(f, c)| (c - f) * 1000.0).collect())
 }
 

@@ -22,6 +22,7 @@ pub struct Facts {
     pub audio_titles: Vec<String>,
 }
 
+#[cfg(not(feature = "lightair"))]
 pub fn not_built(what: &str) -> String {
     format!("{what} not built yet")
 }
@@ -113,54 +114,103 @@ pub fn demux_meas(_: &Path) -> Res<Meas> {
     Err("lightair-media not linked into this bench build".into())
 }
 
-// Paths whose Lightair code isn't there yet. Each takes what its row feeds it, so filling one
-// in later changes only this file.
+// Video and sound paths: `lightair_real.rs` (the `lightair` feature), or "not linked" without it.
 
-/// Decode every frame of the first video track; `frames` decoded, pictures kept on the GPU.
-pub fn decode_meas(_: &Path) -> Res<Meas> {
-    Err(not_built("reader and decoders"))
+/// One seek of the scrub row.
+pub struct Seek {
+    /// Until the exact frame is in hand (a GPU picture counts), a cold seek.
+    pub ready_ms: f64,
+    /// The process's CPU time over that seek, and its peak memory.
+    pub cpu_ms: f64,
+    pub rss_mb: f64,
+    /// The same seek asked again straight after (the picture is in the reader's cache).
+    pub cached_ms: f64,
+    /// Until the same frame is RGBA at the scrub size in memory (the Editor's `frame_at`).
+    pub rgba_ms: f64,
+    /// The index of the frame shown, among the frame times given.
+    pub index: u64,
+    /// The luma plane of the frame decoded on the CPU, row by row with no padding (16-bit\n    /// little-endian samples, 10 bits in the low bits, when `luma_wide`).
+    pub luma: Vec<u8>,
+    pub luma_wide: bool,
 }
-/// Play the file paced to real time for `secs` seconds.
-pub fn playback_meas(_: &Path, _secs: f64) -> Res<Meas> {
-    Err(not_built("reader pacing"))
+
+/// One loudness normalisation of a program, measured by the bench's own meter.
+pub struct LoudnessRun {
+    pub lufs: f64,
+    pub true_peak_db: f64,
+    /// What Lightair's meter said of the program before it was brought to the target.
+    pub before_lufs: Option<f32>,
+    pub before_tp: f32,
+    pub limited: bool,
 }
-/// Seek to each time (ms) and return the time per seek and the frame index shown.
-pub fn scrub(_: &Path, _times_ms: &[u64]) -> Res<Vec<(f64, u64, Vec<u8>)>> {
-    Err(not_built("reader seeking"))
+
+#[cfg(feature = "lightair")]
+pub use crate::lightair_real::*;
+
+#[cfg(not(feature = "lightair"))]
+mod unlinked {
+    use super::*;
+    const NO: &str = "lightair-media not linked into this bench build";
+    pub fn decode_meas(_: &Path) -> Res<Meas> {
+        Err(NO.into())
+    }
+    pub fn playback_meas(_: &Path, _: f64) -> Res<Meas> {
+        Err(NO.into())
+    }
+    pub fn scrub(_: &Path, _: &[u64], _: &[f64], _: (u32, u32)) -> Res<Vec<Seek>> {
+        Err(NO.into())
+    }
+    pub fn filmstrip_meas(_: &Path) -> Res<Meas> {
+        Err(NO.into())
+    }
+    pub fn waveform_meas(_: &Path) -> Res<Meas> {
+        Err(NO.into())
+    }
+    pub fn mix_meas(_: &[&Path]) -> Res<(Meas, Vec<f32>)> {
+        Err(NO.into())
+    }
+    pub fn sound_start(_: &Path) -> Res<(f64, f64)> {
+        Err(NO.into())
+    }
+    pub fn avsync_offset_ms(_: &Path) -> Res<f64> {
+        Err(NO.into())
+    }
+    pub fn resample(_: &Path, _: u32) -> Res<Vec<f32>> {
+        Err(NO.into())
+    }
+    pub fn loudness_run(_: &Path, _: f32) -> Res<LoudnessRun> {
+        Err(NO.into())
+    }
+    pub fn first_frame_rgba(_: &Path) -> Res<(u32, u32, Vec<u8>)> {
+        Err(NO.into())
+    }
+    pub fn decode_hash(_: &Path) -> Res<String> {
+        Err(NO.into())
+    }
+    pub fn decode_hash_soft(_: &Path) -> Option<String> {
+        None
+    }
 }
-pub fn filmstrip_meas(_: &Path) -> Res<Meas> {
-    Err(not_built("keyframe-only decode"))
-}
-pub fn waveform_meas(_: &Path) -> Res<Meas> {
-    Err(not_built("audio decoders"))
-}
+#[cfg(not(feature = "lightair"))]
+pub use unlinked::*;
+
+// The export agent's paths: `lightair_export.rs` (the `lightair` feature).
+
+#[cfg(feature = "lightair")]
+#[path = "lightair_export.rs"]
+mod export_real;
+#[cfg(feature = "lightair")]
+pub use export_real::{export_meas, gif_meas, proxy_meas};
+
+#[cfg(not(feature = "lightair"))]
 pub fn proxy_meas(_: &Path, _out: &Path) -> Res<Meas> {
-    Err(not_built("proxy writer"))
+    Err(not_built("lightair-render in this bench build (the proxy maker)"))
 }
+#[cfg(not(feature = "lightair"))]
 pub fn export_meas(_preset: &str, _out: &Path) -> Res<Meas> {
-    Err(not_built("export"))
+    Err(not_built("lightair-render in this bench build (the export writer)"))
 }
+#[cfg(not(feature = "lightair"))]
 pub fn gif_meas(_out: &Path) -> Res<Meas> {
-    Err(not_built("GIF export"))
-}
-pub fn mix_meas(_inputs: &[&Path]) -> Res<(Meas, Vec<f32>)> {
-    Err(not_built("mix"))
-}
-pub fn resample(_input: &Path, _to_rate: u32) -> Res<Vec<f32>> {
-    Err(not_built("resampler"))
-}
-pub fn sound_start_ms(_: &Path) -> Res<f64> {
-    Err(not_built("mix and audio decoders"))
-}
-/// The A/V offset in ms: audio click time minus video flash time.
-pub fn avsync_offset_ms(_: &Path) -> Res<f64> {
-    Err(not_built("reader and decoders"))
-}
-/// The first frame as RGBA (width, height, bytes).
-pub fn first_frame_rgba(_: &Path) -> Res<(u32, u32, Vec<u8>)> {
-    Err(not_built("reader and decoders"))
-}
-/// SHA-256 text of the decoded YUV of the first video track.
-pub fn decode_hash(_: &Path) -> Res<String> {
-    Err(not_built("decoders"))
+    Err(not_built("lightair-render in this bench build (the GIF writer)"))
 }

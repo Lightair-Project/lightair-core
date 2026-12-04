@@ -9,6 +9,8 @@
 
 mod corpus;
 mod lightair;
+#[cfg(feature = "lightair")]
+mod lightair_real;
 mod metrics;
 mod paths;
 mod proc;

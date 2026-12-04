@@ -240,13 +240,55 @@ pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
         let (mv, ms) = (median_of(best_vt.clone()).wall_ms, median_of(best_sw.clone()).wall_ms);
         let (runs, label) = if mv < ms { (best_vt, "VideoToolbox") } else { (best_sw, "software, threads auto") };
         r.best = Cell::Meas(summarise(&runs, format!("; {label}; exactness not checked")));
-        match lightair::scrub(&p, &at_ms) {
+        match lightair::scrub(&p, &at_ms, &times, SCRUB) {
             Ok(res) => {
-                let walls: Vec<Meas> =
-                    res.iter().map(|(ms, _, _)| Meas { wall_ms: *ms, ..Default::default() }).collect();
-                let ok = res.iter().zip(&want_idx).filter(|((_, i, _), w)| *i == **w as u64).count();
-                r.lightair = Cell::Meas(summarise(&walls, format!("; exact frame {ok}/{}", picks.len())));
-                let all = ok == picks.len();
+                let cold: Vec<Meas> = res
+                    .iter()
+                    .map(|s| Meas { wall_ms: s.ready_ms, cpu_ms: s.cpu_ms, rss_mb: s.rss_mb, ..Default::default() })
+                    .collect();
+                let cached: Vec<f64> = res.iter().map(|s| s.cached_ms).collect();
+                let rgba: Vec<f64> = res.iter().map(|s| s.rgba_ms).collect();
+                let by_index = res.iter().zip(&want_idx).filter(|(s, w)| s.index == **w as u64).count();
+                // the decoded luma plane against FFmpeg's exact frame of that number, unscaled
+                // and unconverted (the decoders are bit-exact: a match is 99 dB)
+                let mut worst_y = 99.0f64;
+                for (s, &n) in res.iter().zip(&want_idx) {
+                    let pix = if s.luma_wide { "yuv420p10le" } else { "yuv420p" };
+                    let reference = av(&[
+                        "-noautorotate",
+                        "-i",
+                        &self::s(&p),
+                        "-vf",
+                        &format!("select=eq(n\\,{n})"),
+                        "-fps_mode",
+                        "passthrough",
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        pix,
+                        "-",
+                    ]);
+                    let (_, rf) = run_ff(reference, Options { keep_stdout: true, feed: None })?;
+                    let y = &rf.stdout[..s.luma.len().min(rf.stdout.len())];
+                    worst_y = worst_y.min(if y.len() == s.luma.len() { metrics::psnr(&s.luma, y) } else { 0.0 });
+                }
+                let exact = if worst_y >= 60.0 { by_index } else { 0 };
+                let (med_cached, med_rgba) =
+                    (proc::percentile(&mut cached.clone(), 0.5), proc::percentile(&mut rgba.clone(), 0.5));
+                let frame_ms = (times[times.len() - 1] - times[0]) * 1000.0 / (times.len() - 1) as f64;
+                r.lightair = Cell::Meas(summarise(
+                    &cold,
+                    format!(
+                        "; picture ready (a GPU picture counts), cold; exact frame {exact}/{} (frame number {by_index}/{}, luma plane against FFmpeg's frame worst {worst_y:.0} dB); the same seek again {med_cached:.3} ms (a frame is {frame_ms:.1} ms); as RGBA at {}x{} through the Editor's frame_at: median {med_rgba:.0} ms",
+                        picks.len(),
+                        picks.len(),
+                        SCRUB.0,
+                        SCRUB.1
+                    ),
+                ));
+                let all = exact == picks.len();
                 r.judge(move |l, _, t| all && l.wall_ms <= t.wall_ms / 2.0);
             }
             Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
@@ -678,10 +720,19 @@ pub fn correctness(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
         r.best = Cell::Text(format!("VideoToolbox {vt}"));
         r.today =
             Cell::Text(format!("software {sw}{}", if vt == sw { " (identical)" } else { " (VideoToolbox DIFFERS)" }));
+        let soft = lightair::decode_hash_soft(&p);
         match lightair::decode_hash(&p) {
             Ok(h) => {
-                r.lightair = Cell::Text(h.clone());
-                r.verdict = if sw.starts_with(&h) || h.starts_with(&sw) { Verdict::Pass } else { Verdict::Fail };
+                let same = |a: &str, b: &str| a.starts_with(b) || b.starts_with(a);
+                let ok = same(&sw, &h);
+                r.lightair = Cell::Text(match &soft {
+                    Some(sh) => format!(
+                        "{h} (the reader's decoder); Lightair's software decoder {sh} ({})",
+                        if same(&sw, sh) { "identical" } else { "DIFFERS" }
+                    ),
+                    None => format!("{h} (the reader's decoder; no software decoder for this codec)"),
+                });
+                r.verdict = if ok { Verdict::Pass } else { Verdict::Fail };
             }
             Err(e) => r.lightair = Cell::Text(format!("pending: {e}")),
         }
