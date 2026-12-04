@@ -206,16 +206,8 @@ fn cost(frame: &VideoFrame) -> (usize, bool) {
     match &frame.image.pixels {
         Pixels::Cpu(c) => (c.planes.iter().map(|p| p.data.len()).sum(), false),
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        Pixels::PixelBuffer(b) => {
-            let per = match b.pixel_format() {
-                Some(decode::PixelFormat::Nv12) => 3,
-                Some(decode::PixelFormat::P010) => 6,
-                Some(decode::PixelFormat::P210) => 8,
-                Some(decode::PixelFormat::Bgra8) => 8,
-                _ => 16,
-            };
-            (w * h * per / 2, true)
-        }
+        // (about: NV12 is 1.5 bytes a pixel, P010 3, 4:4:4 with alpha 8)
+        Pixels::PixelBuffer(_) => (w * h * 2, true),
         #[cfg(windows)]
         Pixels::D3d11(_) => (w * h * 3, true),
     }
@@ -411,8 +403,9 @@ struct Worker {
     /// The time the current run was asked for, and the sync sample it started from.
     target: i64,
     sync: Option<i64>,
-    /// The last frame received in this run, and whether it was the first.
-    latest: Option<i64>,
+    /// The last frame received in this run, and the `pts` of the one before it.
+    latest: Option<VideoFrame>,
+    before: Option<i64>,
     ended: bool,
     /// A step back to the sync sample before was taken for this run (a frame was lost).
     stepped_back: bool,
@@ -464,41 +457,40 @@ impl Video {
             return Ok(Some(f));
         }
         let near = self.near();
-        let reuse = self.worker.as_ref().is_some_and(|w| match w.latest {
-            Some(l) => l <= ts && (ts - l <= near || w.ended),
+        let reuse = self.worker.as_ref().is_some_and(|w| match &w.latest {
+            Some(l) => l.pts <= ts && (ts - l.pts <= near || w.ended),
             None => !w.ended && w.target <= ts && ts - w.target <= near,
         });
         if !reuse {
             self.seek_worker(ts)?;
         }
+        // the last frame at or before `ts` so far
+        let mut shown = self.worker.as_ref().and_then(|w| w.latest.clone()).filter(|l| l.pts <= ts);
         // decode on until a frame after `ts` (or the end): the one before it is shown at `ts`
-        loop {
-            let w = self.worker.as_ref().expect("positioned");
-            if w.ended {
-                break;
+        let got = loop {
+            let Some(f) = self.pull()? else { break shown };
+            if f.pts <= ts {
+                shown = Some(f);
+                continue;
             }
-            let Some(f) = self.pull()? else { break };
-            if f.pts > ts {
-                let w = self.worker.as_mut().expect("positioned");
-                // the frame shown at `ts` was lost (it didn't decode): once, from the sync sample
-                // before the one this run started at
-                if let Some(sync) = w.sync
-                    && sync <= ts
-                    && !w.stepped_back
-                    && lock(&CACHE).lookup(base, ts).is_none_or(|g| g.pts > ts)
-                    && sync > 0
-                {
+            if shown.is_some() {
+                break shown;
+            }
+            let w = self.worker.as_mut().expect("positioned");
+            // nothing at or before `ts` though the run started at or before it: the frame shown
+            // at `ts` was lost (it didn't decode). Once, from the sync sample before.
+            match w.sync {
+                Some(sync) if sync <= ts && sync > i64::MIN / 2 && !w.stepped_back => {
                     let target = w.target;
                     self.seek_worker(sync - 1)?;
                     let w = self.worker.as_mut().expect("positioned");
                     w.stepped_back = true;
                     w.target = target;
-                    continue;
                 }
-                break;
+                // a time before the first frame: the first frame
+                _ => break Some(f),
             }
-        }
-        let got = lock(&CACHE).lookup(base, ts);
+        };
         if let Some(f) = &got {
             self.at = Some(f.pts);
         }
@@ -523,8 +515,16 @@ impl Video {
             Ok(None) => {}
             Err(()) => return Ok(None),
         }
+        // the worker's last frame follows it
+        if let Some(w) = &self.worker
+            && w.before == Some(at)
+            && let Some(l) = &w.latest
+        {
+            self.at = Some(l.pts);
+            return Ok(Some(l.clone()));
+        }
         // decode: from where the worker is when it's just there, else from a seek
-        let positioned = self.worker.as_ref().is_some_and(|w| w.latest == Some(at) && !w.ended);
+        let positioned = self.worker.as_ref().is_some_and(|w| w.latest.as_ref().map(|l| l.pts) == Some(at) && !w.ended);
         if !positioned {
             self.seek_worker(at)?;
             loop {
@@ -566,6 +566,7 @@ impl Video {
                 target: 0,
                 sync: None,
                 latest: None,
+                before: None,
                 ended: true,
                 stepped_back: false,
             });
@@ -575,6 +576,7 @@ impl Video {
         w.target = ts;
         w.sync = None;
         w.latest = None;
+        w.before = None;
         w.ended = false;
         w.stepped_back = false;
         if w.cmds.send(Cmd::Seek { run: w.run, ts }).is_err() {
@@ -604,24 +606,26 @@ impl Video {
                 Msg::Seeked(g, sync) if g == w.run => w.sync = Some(sync),
                 Msg::Frame(g, f) if g == w.run => {
                     // decoders hand frames out in presentation order; one out of order is dropped
-                    if w.latest.is_some_and(|l| f.pts <= l) {
-                        tracing::debug!("a frame out of order ({} after {:?}) dropped", f.pts, w.latest);
+                    let latest = w.latest.as_ref().map(|l| l.pts);
+                    if latest.is_some_and(|l| f.pts <= l) {
+                        tracing::debug!("a frame out of order ({} after {latest:?}) dropped", f.pts);
                         continue;
                     }
                     let mut cache = lock(&CACHE);
                     // the first frame of a run from the file's start is the stream's first
-                    let first = w.latest.is_none() && w.sync.is_some_and(|s| w.target <= s);
+                    let first = latest.is_none() && w.sync.is_some_and(|s| w.target <= s);
                     cache.insert(Key { pts: f.pts, ..base }, f.clone(), first);
-                    if let Some(l) = w.latest {
+                    if let Some(l) = latest {
                         cache.link(base, l, Some(f.pts));
                     }
-                    w.latest = Some(f.pts);
+                    w.before = latest;
+                    w.latest = Some(f.clone());
                     return Ok(Some(f));
                 }
                 Msg::End(g) if g == w.run => {
                     w.ended = true;
-                    if let Some(l) = w.latest {
-                        lock(&CACHE).link(base, l, None);
+                    if let Some(l) = &w.latest {
+                        lock(&CACHE).link(base, l.pts, None);
                     }
                     return Ok(None);
                 }
@@ -1082,5 +1086,9 @@ pub fn resample(samples: &[f32], channels: u16, from: u32, to: u32) -> Result<Ve
     let input = InterleavedSlice::new(&samples[..frames * c], c, frames)
         .map_err(|e| Error::Invalid(format!("resampler: {e}")))?;
     let out = r.process_all(&input, frames, None).map_err(|e| Error::Invalid(format!("resampler: {e}")))?;
-    Ok(out.take_data())
+    let mut out = out.take_data();
+    // the length in integers (the resampler rounds a float ratio up)
+    let len = (frames as u64 * to as u64).div_ceil(from as u64) as usize;
+    out.truncate(len * c);
+    Ok(out)
 }
