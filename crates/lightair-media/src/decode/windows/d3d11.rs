@@ -12,7 +12,16 @@
 //! - **Show**: the surface copied into a texture of the frame's own (pooled), or read back into
 //!   memory for CPU pictures, so the decoder can reuse the surface at once.
 //!
-//! A new codec (VP9, AV1) needs only a [`dxva::Codec`]; [`open_with`] runs it.
+//! A new codec needs only a [`dxva::Codec`]; [`open_with`] runs it (H.264, HEVC, MPEG-2, VP9
+//! and AV1 have one).
+//!
+//! **Handing over**: a stream can turn out to be one the GPU doesn't decode only once its first
+//! picture header is read (a VP9 track with no configuration record that is 4:4:4 or 12-bit, a
+//! stream labelled 8-bit that is 10-bit on a GPU without 10-bit VP9). Until the first picture
+//! is shown the packets sent are kept; when the codec refuses the stream
+//! ([`Error::NoDecoder`]) or no decoder can be made for its real format, the next decoder in
+//! order (Media Foundation's, then the software decoders) gets the packets again and the stream
+//! from then on.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -56,7 +65,7 @@ pub fn supports(profile: u128, format: u32) -> bool {
         && unsafe { d.video.CheckVideoDecoderFormat(&guid, DXGI_FORMAT(format as i32)) }.is_ok_and(|ok| ok.as_bool())
 }
 
-/// A decoder for the track through Lightair's own DXVA codecs (H.264, HEVC, MPEG-2).
+/// A decoder for the track through Lightair's own DXVA codecs (H.264, HEVC, MPEG-2, VP9, AV1).
 pub fn open(track: &Track, options: VideoOptions) -> Result<Box<dyn VideoDecoder>> {
     let codec = dxva::codec(track)?;
     Ok(Box::new(open_with(codec, track, options)?))
@@ -76,6 +85,9 @@ pub fn open_with(codec: Box<dyn dxva::Codec>, track: &Track, options: VideoOptio
         steps: Vec::new(),
         ready: VecDeque::new(),
         failed: 0,
+        track: track.clone(),
+        replay: Some(Vec::new()),
+        fallback: None,
     };
     if let Some(format) = d.codec.initial_format() {
         d.configure(&format)?;
@@ -107,7 +119,18 @@ pub struct D3d11Decoder {
     steps: Vec<Step>,
     ready: VecDeque<VideoFrame>,
     failed: u64,
+    track: Track,
+    /// The packets sent since the start (or the last reset) while no picture has been shown:
+    /// what a decoder taking over is given again. `None` once a picture was shown (or too many
+    /// packets went by to keep them).
+    replay: Option<Vec<Packet>>,
+    /// The decoder that took the stream over.
+    fallback: Option<Box<dyn VideoDecoder>>,
 }
+
+/// Packets kept for a hand-over before it is given up (a stream with no picture for this long
+/// stays with this decoder).
+const REPLAY_LIMIT: usize = 512;
 
 // SAFETY: the Direct3D objects are free-threaded and the device multithread-protected; the
 // decoder is used from one thread at a time.
@@ -231,6 +254,31 @@ impl D3d11Decoder {
         Ok(())
     }
 
+    /// Gives the stream to the next decoder in order, with the packets sent so far. Leaves the
+    /// decoder as it was when none can take it.
+    fn hand_over(&mut self, why: &Error) -> Result<()> {
+        let Some(packets) = self.replay.take() else { return Err(clone_error(why)) };
+        let next = super::mf::open(&self.track, self.options).or_else(|e| {
+            tracing::debug!("{}: Media Foundation can't take the stream either: {e}", self.name);
+            crate::decode::soft::video_decoder(&self.track, self.options)
+        });
+        let mut next = match next {
+            Ok(n) => n,
+            Err(_) => {
+                self.replay = Some(packets);
+                return Err(clone_error(why));
+            }
+        };
+        tracing::debug!("{}: {why}; {} takes the stream over", self.name, next.name());
+        for p in &packets {
+            next.send(p)?;
+        }
+        self.steps.clear();
+        self.session = None;
+        self.fallback = Some(next);
+        Ok(())
+    }
+
     fn run_steps(&mut self) -> Result<()> {
         let steps = std::mem::take(&mut self.steps);
         for step in steps {
@@ -248,7 +296,10 @@ impl D3d11Decoder {
                     }
                 }
                 Step::Show(s) => match self.show(s) {
-                    Ok(Some(f)) => self.ready.push_back(f),
+                    Ok(Some(f)) => {
+                        self.replay = None;
+                        self.ready.push_back(f);
+                    }
                     Ok(None) => {}
                     Err(e) => tracing::warn!("{}: a decoded picture was lost: {e}", self.name),
                 },
@@ -364,25 +415,70 @@ pub(crate) fn picture_colour(track: Colour, stream: Colour) -> Colour {
 
 impl VideoDecoder for D3d11Decoder {
     fn name(&self) -> &str {
-        &self.name
+        self.fallback.as_ref().map_or(&self.name, |f| f.name())
     }
 
     fn send(&mut self, packet: &Packet) -> Result<()> {
-        let result = self.codec.send(packet, &mut self.steps);
-        self.run_steps()?;
-        result
+        if let Some(f) = &mut self.fallback {
+            return f.send(packet);
+        }
+        if let Some(kept) = &mut self.replay {
+            if kept.len() < REPLAY_LIMIT {
+                kept.push(packet.clone());
+            } else {
+                self.replay = None;
+            }
+        }
+        let sent = self.codec.send(packet, &mut self.steps);
+        let ran = self.run_steps();
+        // a refusal before any picture was shown (the packet just kept is replayed too)
+        let refused = match (&ran, &sent) {
+            (Err(e), _) => Some(e),
+            (Ok(()), Err(e @ Error::NoDecoder(_))) => Some(e),
+            _ => None,
+        };
+        if let Some(e) = refused
+            && self.replay.is_some()
+        {
+            let e = clone_error(e);
+            if self.hand_over(&e).is_ok() {
+                return Ok(());
+            }
+        }
+        ran?;
+        sent
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        if let Some(f) = &mut self.fallback {
+            return f.receive();
+        }
         Ok(self.ready.pop_front())
     }
 
     fn flush(&mut self) -> Result<()> {
+        if let Some(f) = &mut self.fallback {
+            return f.flush();
+        }
         self.codec.flush(&mut self.steps);
-        self.run_steps()
+        match self.run_steps() {
+            Err(e) if self.replay.is_some() => {
+                if self.hand_over(&e).is_ok() {
+                    return self.fallback.as_mut().expect("just made").flush();
+                }
+                Err(e)
+            }
+            r => r,
+        }
     }
 
     fn reset(&mut self) -> Result<()> {
+        if let Some(f) = &mut self.fallback {
+            return f.reset();
+        }
+        if self.replay.is_some() {
+            self.replay = Some(Vec::new());
+        }
         self.codec.reset();
         self.steps.clear();
         self.ready.clear();
@@ -398,5 +494,16 @@ impl Drop for D3d11Decoder {
         if self.failed > 0 {
             tracing::debug!(failed = self.failed, "{}: pictures that failed", self.name);
         }
+    }
+}
+
+/// A copy of an error for the cases where one is reported twice.
+fn clone_error(e: &Error) -> Error {
+    match e {
+        Error::NoDecoder(s) => Error::NoDecoder(s.clone()),
+        Error::Invalid(s) => Error::Invalid(s.clone()),
+        Error::Platform { what, status } => Error::Platform { what, status: *status },
+        Error::Unsupported(f) => Error::Unsupported(*f),
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
     }
 }

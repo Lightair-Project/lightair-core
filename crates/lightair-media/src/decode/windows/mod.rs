@@ -4,9 +4,11 @@
 //!
 //! 1. Lightair's own Direct3D 11 video decoding ([`d3d11`]): it drives `ID3D11VideoDecoder`
 //!    with its own header parsing and picture management ([`crate::decode::dxva`]) for H.264,
-//!    HEVC (8/10/12-bit, 4:2:2 and 4:4:4 where the GPU offers them) and MPEG-2. Needs only the
-//!    GPU's driver: no Media Foundation codec, so it works on Windows "N" editions and without
-//!    Microsoft's HEVC extension.
+//!    HEVC (8/10/12-bit, 4:2:2 and 4:4:4 where the GPU offers them), MPEG-2, VP9 and AV1. Needs
+//!    only the GPU's driver: no Media Foundation codec, so it works on Windows "N" editions and
+//!    without Microsoft's HEVC extension. A stream it finds, at its first picture, to be one the
+//!    GPU doesn't decode (VP9 4:4:4 or 12-bit, a depth the GPU lacks) is handed, with the packets
+//!    sent so far, to the next decoder.
 //! 2. Media Foundation's decoder transforms ([`mf`]): H.264, HEVC (with Microsoft's extension),
 //!    VP9, AV1, MPEG-2 and MJPEG, fed Lightair's packets, on the same Direct3D 11 device.
 //! 3. The software decoders (`decode::soft`), tried by `decode::video_decoder` after this.
