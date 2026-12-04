@@ -17,6 +17,8 @@ pub mod duck;
 pub use compose::{SharedGpu, set_backends, shared_gpu};
 pub mod edit;
 pub mod export;
+#[cfg(feature = "export")]
+pub mod export_sink;
 pub mod exporter;
 pub mod fx;
 pub mod generate;
@@ -43,5 +45,8 @@ pub mod surface;
 pub mod texture;
 pub mod thumbs;
 pub mod timeline;
+#[cfg(feature = "export")]
+pub mod to_yuv;
 pub mod tracking;
+pub mod unreadable;
 pub mod zoom;
