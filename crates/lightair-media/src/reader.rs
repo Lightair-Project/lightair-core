@@ -137,6 +137,16 @@ impl Media {
         Ok(Video::new(self.clone(), track, options))
     }
 
+    /// A cursor over the video track shown whose pictures aren't kept in the shared cache: only
+    /// the few decoded ahead ([`AHEAD`]) and the last handed out are held. For media played on
+    /// and on in real time (a live source, a stinger), where nothing is looked at twice and a
+    /// cache of decoder surfaces would only grow.
+    pub fn video_streaming(self: &Arc<Self>, options: VideoOptions) -> Result<Video> {
+        let mut video = self.video(options)?;
+        video.keep = false;
+        Ok(video)
+    }
+
     /// The sync sample at or before each of `times` (in the track's timebase, ascending),
     /// decoded: a filmstrip's pictures. A time that lands on the same sync sample as the one
     /// before gets the same picture. Only sync samples are read and decoded.
@@ -435,11 +445,25 @@ pub struct Video {
     worker: Option<Worker>,
     /// The frame handed out last (its `pts`).
     at: Option<i64>,
+    /// Its pictures go into the shared cache (not for [`Media::video_streaming`]'s).
+    keep: bool,
 }
 
 impl Video {
     fn new(media: Arc<Media>, track: Track, options: VideoOptions) -> Video {
-        Video { media, track, options, worker: None, at: None }
+        Video { media, track, options, worker: None, at: None, keep: true }
+    }
+
+    /// Another cursor over the same track, made the same way (cached or not), not positioned.
+    fn twin(&self) -> Video {
+        Video { keep: self.keep, ..Video::new(self.media.clone(), self.track.clone(), self.options) }
+    }
+
+    /// Starts decoding from the sync sample before `ns` on the cursor's thread and returns at
+    /// once: a later [`Video::frame_at_ns`] for a time just after it finds the pictures ready.
+    pub fn prepare_ns(&mut self, ns: i64) -> Result<()> {
+        let ts = Timebase::NANOS.rescale_floor(ns, self.track.timebase);
+        self.seek_worker(ts)
     }
 
     pub fn track(&self) -> &Track {
@@ -467,7 +491,9 @@ impl Video {
     /// `None` only when the track has no frame at all.
     pub fn frame_at(&mut self, ts: i64) -> Result<Option<VideoFrame>> {
         let base = self.key();
-        if let Some(f) = lock(&CACHE).lookup(base, ts) {
+        if self.keep
+            && let Some(f) = lock(&CACHE).lookup(base, ts)
+        {
             self.at = Some(f.pts);
             return Ok(Some(f));
         }
@@ -522,7 +548,7 @@ impl Video {
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
         let Some(at) = self.at else { return self.frame_at(i64::MIN / 2) };
         let base = self.key();
-        match lock(&CACHE).successor(base, at) {
+        match if self.keep { lock(&CACHE).successor(base, at) } else { Ok(None) } {
             Ok(Some(f)) => {
                 self.at = Some(f.pts);
                 return Ok(Some(f));
@@ -604,6 +630,7 @@ impl Video {
     /// The next frame of the current run, cached and linked to the one before; `None` at its end.
     fn pull(&mut self) -> Result<Option<VideoFrame>> {
         let base = self.key();
+        let keep = self.keep;
         let w = self.worker.as_mut().ok_or_else(|| Error::Invalid("nothing to decode".into()))?;
         if w.ended {
             return Ok(None);
@@ -626,13 +653,16 @@ impl Video {
                         tracing::debug!("a frame out of order ({} after {latest:?}) dropped", f.pts);
                         continue;
                     }
-                    let mut cache = lock(&CACHE);
-                    // the first frame of a run from the file's start is the stream's first (a run
-                    // that starts exactly on a later sync sample isn't: earlier times aren't its)
-                    let first = latest.is_none() && w.target <= 0 && w.sync.is_some_and(|s| w.target <= s);
-                    cache.insert(Key { pts: f.pts, ..base }, f.clone(), first);
-                    if let Some(l) = latest {
-                        cache.link(base, l, Some(f.pts));
+                    if keep {
+                        let mut cache = lock(&CACHE);
+                        // the first frame of a run from the file's start is the stream's first (a
+                        // run that starts exactly on a later sync sample isn't: earlier times
+                        // aren't its)
+                        let first = latest.is_none() && w.target <= 0 && w.sync.is_some_and(|s| w.target <= s);
+                        cache.insert(Key { pts: f.pts, ..base }, f.clone(), first);
+                        if let Some(l) = latest {
+                            cache.link(base, l, Some(f.pts));
+                        }
                     }
                     w.before = latest;
                     w.latest = Some(f.clone());
@@ -640,7 +670,7 @@ impl Video {
                 }
                 Msg::End(g) if g == w.run => {
                     w.ended = true;
-                    if let Some(l) = &w.latest {
+                    if keep && let Some(l) = &w.latest {
                         lock(&CACHE).link(base, l.pts, None);
                     }
                     return Ok(None);
@@ -855,6 +885,10 @@ impl Paced {
 
 /// Frames for a clock: a live source's media played in real time from when it was (re)started,
 /// at a speed, looping or not.
+///
+/// Looping is seamless: a second before the end, a second cursor starts decoding the start, and
+/// the next round's first frame is ready when it's due. The two cursors take turns, each
+/// keeping its decoder.
 pub struct RealTime {
     video: Video,
     /// The clock's time (ns) at which the media's start is shown.
@@ -862,7 +896,16 @@ pub struct RealTime {
     speed: f64,
     looping: bool,
     duration_ns: i64,
+    /// The round (loops so far) `video` is positioned in.
+    round: i64,
+    /// The cursor for the next round, decoding its start (looping, near the end).
+    next: Option<Video>,
+    /// The last round's cursor, idle until it's the next round's.
+    spare: Option<Video>,
 }
+
+/// How long before a looping file's end the next round starts decoding.
+const LOOP_LEAD_NS: i64 = 1_000_000_000;
 
 impl RealTime {
     pub fn new(video: Video, clock_ns: i64, speed: f64, looping: bool) -> RealTime {
@@ -873,12 +916,26 @@ impl RealTime {
             .map(|d| tb.to_ns(d))
             .or(video.media().info().duration_ns.gt(&0).then_some(video.media().info().duration_ns))
             .unwrap_or(0);
-        RealTime { video, origin_ns: clock_ns, speed: if speed > 0.0 { speed } else { 1.0 }, looping, duration_ns }
+        RealTime {
+            video,
+            origin_ns: clock_ns,
+            speed: if speed > 0.0 { speed } else { 1.0 },
+            looping,
+            duration_ns,
+            round: 0,
+            next: None,
+            spare: None,
+        }
     }
 
     /// Shows the start again from `clock_ns`.
     pub fn restart(&mut self, clock_ns: i64) {
         self.origin_ns = clock_ns;
+    }
+
+    /// Shows media time `media_ns` at `clock_ns` (and on from there): playing from a place.
+    pub fn start_at(&mut self, media_ns: i64, clock_ns: i64) {
+        self.origin_ns = clock_ns - (media_ns as f64 / self.speed) as i64;
     }
 
     /// Plays at `speed` from now on, from where it is at `clock_ns`.
@@ -893,10 +950,31 @@ impl RealTime {
         self.looping = looping;
     }
 
+    /// The media's length the clock loops over (0: not known).
+    pub fn duration_ns(&self) -> i64 {
+        self.duration_ns
+    }
+
+    /// The media's time at `clock_ns`, counted on through the loops.
+    fn played_ns(&self, clock_ns: i64) -> i64 {
+        (((clock_ns - self.origin_ns).max(0)) as f64 * self.speed) as i64
+    }
+
     /// The media's time shown at `clock_ns` (looped when looping).
     pub fn media_ns(&self, clock_ns: i64) -> i64 {
-        let t = (((clock_ns - self.origin_ns).max(0)) as f64 * self.speed) as i64;
+        let t = self.played_ns(clock_ns);
         if self.looping && self.duration_ns > 0 { t.rem_euclid(self.duration_ns) } else { t }
+    }
+
+    /// The clock's time at which media time `media_ns` of the round shown at `clock_ns` is shown
+    /// (a frame's end: when the next one is due).
+    pub fn clock_at(&self, media_ns: i64, clock_ns: i64) -> i64 {
+        let round = if self.looping && self.duration_ns > 0 {
+            self.played_ns(clock_ns).div_euclid(self.duration_ns)
+        } else {
+            0
+        };
+        self.origin_ns + ((round * self.duration_ns.max(0) + media_ns) as f64 / self.speed).ceil() as i64
     }
 
     /// Played to the end (never when looping).
@@ -910,6 +988,33 @@ impl RealTime {
             return Ok(None);
         }
         let t = self.media_ns(clock_ns);
+        if self.looping && self.duration_ns > 0 {
+            let round = self.played_ns(clock_ns).div_euclid(self.duration_ns);
+            if round != self.round {
+                // the next round: from the cursor that has been decoding its start (else a seek)
+                if round == self.round + 1
+                    && let Some(next) = self.next.take()
+                {
+                    let mut last = std::mem::replace(&mut self.video, next);
+                    // (its last picture let go: nothing of a round is held after it)
+                    if let Some(w) = last.worker.as_mut() {
+                        w.latest = None;
+                    }
+                    self.spare = Some(last);
+                }
+                if let Some(next) = self.next.take() {
+                    self.spare = Some(next);
+                }
+                self.round = round;
+            }
+            if self.next.is_none() && self.duration_ns - t <= LOOP_LEAD_NS.min(self.duration_ns / 2) {
+                let mut next = self.spare.take().unwrap_or_else(|| self.video.twin());
+                match next.prepare_ns(0) {
+                    Ok(()) => self.next = Some(next),
+                    Err(e) => tracing::debug!("the next round can't start decoding early: {e}"),
+                }
+            }
+        }
         self.video.frame_at_ns(t)
     }
 }
