@@ -527,14 +527,15 @@ fn media(c: &mut Check, folder: &Path, rel: &str) {
     if files.is_empty() {
         return;
     }
-    if lightair_render::media::ffmpeg().is_err() {
-        return c.note("FFmpeg isn't here, so video and sound weren't probed", Some(rel));
-    }
     for f in files {
         let name = f.strip_prefix(folder).unwrap_or(&f).to_string_lossy().into_owned();
-        match lightair_render::media::probe(&f) {
+        // through the media backend: Lightair's own reader where the app set it, else FFmpeg
+        match lightair_render::media::contents(&f) {
             Ok(_) => {}
-            Err(e) => c.fail(format!("FFmpeg can't read it: {e}"), Some(&name)),
+            Err(lightair_render::media::MediaError::NoFfmpeg) => {
+                return c.note("FFmpeg isn't here, so video and sound weren't probed", Some(rel));
+            }
+            Err(e) => c.fail(format!("Lightair can't read it: {e}"), Some(&name)),
         }
     }
 }

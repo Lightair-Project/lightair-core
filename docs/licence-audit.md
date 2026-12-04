@@ -85,6 +85,9 @@ Worth noting:
   Apache-2.0, added 5 December 2026 for `lightair-render`'s sound): the resampler for exports,
   speech input and the Editor's player on an output at another rate (`default-features = false`:
   no FFT resampler). `hound` 3.5 (Apache-2.0): the WAV files the sound paths write.
+- `lightair-media`'s reader takes `rubato` with its default FFT resampler (5 December 2026), which
+  brings `realfft` 3, `rustfft` 6 and `num-complex` 0.4 (all MIT OR Apache-2.0): files' sound at
+  the asked rate, synchronous and exact in length.
 
 No dependency is GPL-, LGPL- or AGPL-only. Each app's own `cargo deny` enforces this on its
 whole tree (lightair-live docs/11 §1).
