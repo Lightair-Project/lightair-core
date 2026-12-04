@@ -58,7 +58,6 @@ fn a_wav_cut_inside_its_last_frame_still_gives_every_whole_frame_before_it() {
 }
 
 #[test]
-#[ignore = "bug: a WAV whose data chunk runs past the end of the file (cut one frame or more short) ends with Err(UnexpectedEof) after its last whole packet instead of Ok(None)"]
 fn a_wav_whose_data_runs_past_the_end_of_the_file_ends_cleanly() {
     let data = ramp(1000);
     let mut bytes = wav(16, 2, 44100, &data);
@@ -180,7 +179,6 @@ fn flac_is_read_with_its_rate_depth_and_length() {
 }
 
 #[test]
-#[ignore = "bug: a FLAC file written by lightair-encode's FlacWriter whose last frame is shorter than the block (any length that isn't a multiple of 4096) fails to open with 'unexpected end of file': the writer's STREAMINFO has the short frame as its minimum block size, which the reader takes to mean variable-size blocks"]
 fn a_flac_file_with_a_short_last_frame_opens() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = lightair_media::demux::open(&flac_file(dir.path(), 20_000)).unwrap();

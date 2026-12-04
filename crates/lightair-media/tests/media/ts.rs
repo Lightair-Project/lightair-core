@@ -89,7 +89,6 @@ fn a_jump_in_the_timeline_carries_on_from_where_it_was() {
 }
 
 #[test]
-#[ignore = "bug: the first picture after a timeline jump gets the last picture's time (the carried-on position is taken from packets that left, and video leaves one late)"]
 fn the_first_picture_after_a_jump_is_shown_after_the_last_one_before_it() {
     let mut d = open(stream_with_a_jump());
     let packets = read_all(&mut *d);

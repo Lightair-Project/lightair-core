@@ -135,7 +135,6 @@ fn the_tkhd_matrix_turns_a_portrait_phone_video_upright() {
 }
 
 #[test]
-#[ignore = "bug: tkhd's matrix is read as its first four numbers (a, b, u, c), so a mirror has no determinant and shows as a 180 degree turn"]
 fn a_mirrored_matrix_is_a_flip_not_a_half_turn() {
     // mirrored left to right: a = -1, d = 1
     let mirrored = [-0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
