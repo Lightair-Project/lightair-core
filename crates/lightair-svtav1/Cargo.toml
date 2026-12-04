@@ -1,0 +1,15 @@
+[package]
+name = "lightair-svtav1"
+description = "Safe Rust bindings to SVT-AV1 (BSD-3-Clause-Clear with the AOMedia patent licence): AV1 encoding, 8 and 10-bit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"
+sha2 = "0.10"
