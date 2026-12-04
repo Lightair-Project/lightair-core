@@ -116,6 +116,10 @@ Worth noting:
   in the tree through `image`) decode Motion JPEG. Build-time only: `pkg-config` (MIT OR Apache-2.0)
   and `sha2` (MIT OR Apache-2.0) for `lightair-vpx`'s build script.
 
+- `lightair-core/fuzz` (the fuzz targets for `lightair-media`'s demuxers, sniffing, headers and
+  stills; excluded from the workspace, never shipped): `libfuzzer-sys` (MIT OR Apache-2.0, with
+  LLVM's libFuzzer under Apache-2.0 WITH LLVM-exception).
+
 No dependency is GPL-, LGPL- or AGPL-only. Each app's own `cargo deny` enforces this on its
 whole tree (lightair-live docs/11 §1).
 

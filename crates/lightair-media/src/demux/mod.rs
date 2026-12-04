@@ -21,6 +21,7 @@ pub mod ts;
 
 /// Where a demuxer reads from: a file, a buffer, later an HTTP resource read with range
 /// requests.
+#[allow(clippy::len_without_is_empty)] // a length that may be unknown, not a collection
 pub trait Source: Read + Seek + Send {
     /// Its length in bytes, when known (a file; not a live stream).
     fn len(&self) -> Option<u64>;
