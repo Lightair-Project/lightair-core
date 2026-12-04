@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["net"]
+# Media read over HTTP(S) and HLS (`net`): rustls with ring. Off, the crate builds with no TLS stack
+# (and can be checked for Windows from a Mac, where ring needs the Windows SDK headers).
+net = ["dep:rustls", "dep:rustls-platform-verifier", "dep:ureq"]
+
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
@@ -15,9 +21,9 @@ symphonia = { version = "0.6", default-features = false, features = ["aac", "aif
 unsafe-libopus = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 gif = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-platform-verifier = "0.7"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = { version = "0.7", optional = true }
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString"] }

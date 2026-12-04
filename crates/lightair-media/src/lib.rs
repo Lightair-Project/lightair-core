@@ -16,6 +16,7 @@
 pub mod decode;
 pub mod demux;
 pub mod headers;
+#[cfg(feature = "net")]
 pub mod net;
 pub mod packet;
 pub mod probe;
