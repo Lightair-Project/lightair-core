@@ -10,17 +10,25 @@ pub enum Cell {
     Text(String),
 }
 
+/// A duration in ms as "1.23 s", "45.6 ms" or "78 us".
+fn dur(ms: f64) -> String {
+    if ms >= 1000.0 {
+        format!("{:.2} s", ms / 1000.0)
+    } else if ms >= 10.0 {
+        format!("{ms:.0} ms")
+    } else if ms >= 1.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{:.0} us", ms * 1000.0)
+    }
+}
+
 impl Cell {
     pub fn text(&self) -> String {
         match self {
             Cell::Text(t) => t.clone(),
             Cell::Meas(m) => {
-                let t = if m.wall_ms >= 1000.0 {
-                    format!("{:.2} s", m.wall_ms / 1000.0)
-                } else {
-                    format!("{:.1} ms", m.wall_ms)
-                };
-                let mut s = format!("{t}, cpu {:.0} ms ({:.0}%), {:.0} MB", m.cpu_ms, m.cpu_pct(), m.rss_mb);
+                let mut s = format!("{}, cpu {} ({:.0}%), {:.0} MB", dur(m.wall_ms), dur(m.cpu_ms), m.cpu_pct(), m.rss_mb);
                 let mut note = m.note.as_str();
                 if let (Some(r), true) = (m.rate(), note.starts_with("fps")) {
                     s.push_str(&format!(", {r:.0} fps"));
@@ -114,7 +122,7 @@ impl Row {
             return;
         };
         self.ratio = format!(
-            "wall {:.2}x, cpu {:.2}x of best; wall {:.2}x, cpu {:.2}x of today",
+            "wall {:.3}x, cpu {:.3}x of best; wall {:.3}x, cpu {:.3}x of today",
             l.wall_ms / b.wall_ms.max(1e-9),
             l.cpu_ms / b.cpu_ms.max(1e-9),
             l.wall_ms / t.wall_ms.max(1e-9),

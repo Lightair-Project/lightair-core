@@ -63,27 +63,13 @@ pub struct Media {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static OPEN: LazyLock<Mutex<HashMap<PathBuf, Weak<Media>>>> = LazyLock::new(Default::default);
-/// The files opened last, kept open (and their decoded pictures cached) between uses: a frame, a
-/// thumbnail, a probe asked for one after another doesn't open the file again each time.
-static RECENT: LazyLock<Mutex<std::collections::VecDeque<Arc<Media>>>> = LazyLock::new(Default::default);
-/// How many files [`RECENT`] keeps.
-const RECENT_FILES: usize = 8;
-
-fn keep(media: &Arc<Media>) {
-    let mut recent = lock(&RECENT);
-    recent.retain(|m| !Arc::ptr_eq(m, media) && m.path != media.path);
-    recent.push_front(media.clone());
-    recent.truncate(RECENT_FILES);
-}
 
 /// The file at `path`, opened once for the whole process: a second caller gets the same
 /// [`Media`] while anyone holds it and the file hasn't changed (its modification time and
 /// length).
 pub fn open(path: &Path) -> Result<Arc<Media>> {
     let stamp = Stamp::of(path)?;
-    let open = lock(&OPEN).get(path).and_then(Weak::upgrade).filter(|m| m.stamp == stamp);
-    if let Some(m) = open {
-        keep(&m);
+    if let Some(m) = lock(&OPEN).get(path).and_then(Weak::upgrade).filter(|m| m.stamp == stamp) {
         return Ok(m);
     }
     let info = crate::probe::probe(path)?;
@@ -91,8 +77,6 @@ pub fn open(path: &Path) -> Result<Arc<Media>> {
     let mut open = lock(&OPEN);
     open.retain(|_, w| w.strong_count() > 0);
     open.insert(path.to_path_buf(), Arc::downgrade(&media));
-    drop(open);
-    keep(&media);
     Ok(media)
 }
 
@@ -792,15 +776,6 @@ impl Paced {
         Paced { video, start_ns, rate, n: 0, shown: None, ahead: None, ended: false }
     }
 
-    /// Starts again from `start_ns` (a seek), keeping the cursor and its decoder.
-    pub fn restart(&mut self, start_ns: i64) {
-        self.start_ns = start_ns;
-        self.n = 0;
-        self.shown = None;
-        self.ahead = None;
-        self.ended = false;
-    }
-
     /// The time of frame `n` in nanoseconds.
     pub fn time_ns(&self, n: u64) -> i64 {
         self.start_ns + (n as i128 * 1_000_000_000 * self.rate.den as i128 / self.rate.num as i128) as i64
@@ -1068,38 +1043,25 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a.max(1)
 }
 
-/// Interleaved samples from `from` channels to `to`, with the gains players use: mono spread to
-/// two channels at −3 dB each (centred at equal power); two channels to mono summed at −3 dB;
-/// 5.1 (L R C LFE Ls Rs) to stereo with the centre and surrounds at −3 dB, the LFE left out; more
-/// channels to mono through stereo; otherwise the first channels kept and missing ones silent.
+/// Interleaved samples from `from` channels to `to`: the same; mono spread to every channel;
+/// to mono, the average; 5.1 (L R C LFE Ls Rs) to stereo with the usual −3 dB centre and
+/// surrounds; otherwise the first channels kept and missing ones silent.
 pub fn remix(samples: &[f32], from: u16, to: u16) -> Vec<f32> {
     let (f, t) = (from.max(1) as usize, to.max(1) as usize);
     if f == t {
         return samples.to_vec();
     }
-    const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let frames = samples.len() / f;
     let mut out = Vec::with_capacity(frames * t);
-    let stereo = |fr: &[f32]| -> (f32, f32) {
-        match fr.len() {
-            1 => (fr[0] * M3DB, fr[0] * M3DB),
-            6 => (fr[0] + M3DB * fr[2] + M3DB * fr[4], fr[1] + M3DB * fr[2] + M3DB * fr[5]),
-            _ => (fr[0], fr[1]),
-        }
-    };
+    const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
     for fr in samples.chunks_exact(f) {
-        if t == 1 {
-            let (l, r) = stereo(fr);
-            out.push((l + r) * M3DB);
-        } else if t == 2 || f == 6 {
-            let (l, r) = stereo(fr);
-            out.push(l);
-            out.push(r);
-            out.extend(std::iter::repeat_n(0.0, t - 2));
-        } else if f == 1 {
-            out.push(fr[0] * M3DB);
-            out.push(fr[0] * M3DB);
-            out.extend(std::iter::repeat_n(0.0, t - 2));
+        if f == 1 {
+            out.extend(std::iter::repeat_n(fr[0], t));
+        } else if t == 1 {
+            out.push(fr.iter().sum::<f32>() / f as f32);
+        } else if f == 6 && t == 2 {
+            out.push(fr[0] + M3DB * fr[2] + M3DB * fr[4]);
+            out.push(fr[1] + M3DB * fr[2] + M3DB * fr[5]);
         } else {
             for c in 0..t {
                 out.push(fr.get(c).copied().unwrap_or(0.0));

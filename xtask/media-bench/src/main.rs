@@ -78,6 +78,17 @@ fn main() -> anyhow::Result<()> {
             );
             let ctx = paths::Ctx { quick: flag("--quick"), only };
             let rows = paths::run_all(&ctx);
+            let mut rows_json: Vec<Value> = rows.iter().map(table::Row::to_json).collect();
+            let file = corpus::dir().join(format!("results-{}.json", table::today()));
+            // `--only` re-measures some sections: they replace theirs in today's results
+            if ctx.only.is_some() {
+                if let Some(old) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+                    let redone: Vec<&str> = rows_json.iter().filter_map(|r| r["id"].as_str()).collect();
+                    let mut merged: Vec<Value> = old["rows"].as_array().cloned().unwrap_or_default().into_iter().filter(|r| !redone.contains(&r["id"].as_str().unwrap_or(""))).collect();
+                    merged.extend(rows_json);
+                    rows_json = merged;
+                }
+            }
             let v = json!({
                 "date": table::today(),
                 "quick": ctx.quick,
@@ -87,9 +98,8 @@ fn main() -> anyhow::Result<()> {
                     "ffmpeg": sh(proc::FFMPEG, &["-version"]).lines().next().unwrap_or("").to_string(),
                 },
                 "lightair_linked": cfg!(feature = "lightair"),
-                "rows": rows.iter().map(table::Row::to_json).collect::<Vec<_>>(),
+                "rows": rows_json,
             });
-            let file = corpus::dir().join(format!("results-{}.json", table::today()));
             std::fs::write(&file, serde_json::to_string_pretty(&v)?)?;
             print_table(&v);
             eprintln!("results: {}", file.display());
