@@ -4,6 +4,12 @@
 //! range (NV12, P010, 10-bit 4:2:2 and 4:4:4, 16-bit A·Y'CbCr), alpha, or R'G'B'A. Codes of 8
 //! bits are dithered (an ordered pattern, the same every frame); wider ones are rounded.
 //!
+//! A frame drawn at another size than it's placed at is scaled first, one axis a pass into
+//! 16-bit float textures kept for the next frame: Lanczos-3 in linear light (the canvas's sRGB
+//! curve decoded, filtered, encoded again) on premultiplied colour, the kernel widened by the step
+//! when shrinking so it antialiases, and its overshoot past the samples under its middle lobe
+//! taken off, so edges keep no halo and fine detail isn't darkened. Upscales the same way.
+//!
 //! The planes are any textures of the right formats: an encoder's own pixel buffers (macOS,
 //! [`crate::to_yuv::Converter::convert`] into Metal textures over their IOSurfaces), an
 //! encoder's own input textures (Windows: the planes of a shared NV12 or P010 texture, written
@@ -148,7 +154,6 @@ struct Uniforms {
     code: [f32; 4],
     limits: [f32; 4],
     place: [f32; 4],
-    src: [f32; 4],
     sub: [f32; 4],
     border: [f32; 4],
 }
@@ -159,7 +164,7 @@ impl Uniforms {
         unsafe { std::slice::from_raw_parts((self as *const Uniforms).cast(), std::mem::size_of::<Uniforms>()) }
     }
 
-    fn new(coding: &Coding, place: &Place, frame: (u32, u32), border: [f32; 4]) -> Uniforms {
+    fn new(coding: &Coding, place: &Place, border: [f32; 4]) -> Uniforms {
         let (kr, kb) = kr_kb(coding.color.matrix);
         let kg = 1.0 - kr - kb;
         let cb = 2.0 * (1.0 - kb);
@@ -171,8 +176,6 @@ impl Uniforms {
         } else {
             (16.0 * k, 219.0 * k, 128.0 * k, 224.0 * k)
         };
-        // taps across and down: enough to cover what one output pixel takes of the frame
-        let taps = |frame: u32, drawn: f32| (frame as f32 / drawn.max(1.0)).ceil().clamp(1.0, 4.0);
         Uniforms {
             ry: [kr, kg, kb, 0.0],
             rcb: [-kr / cb, -kg / cb, 0.5, 0.0],
@@ -180,7 +183,6 @@ impl Uniforms {
             code: [yo, ys, co, cs],
             limits: [unit - 1.0, (1u32 << coding.shift) as f32, coding.dither, coding.alpha_max as f32],
             place: [place.rect.0, place.rect.1, place.rect.2.max(1.0), place.rect.3.max(1.0)],
-            src: [frame.0 as f32, frame.1 as f32, taps(frame.0, place.rect.2), taps(frame.1, place.rect.3)],
             sub: [
                 coding.sub.0 as f32,
                 coding.sub.1 as f32,
@@ -190,6 +192,36 @@ impl Uniforms {
             border,
         }
     }
+}
+
+/// The scaler's uniforms (`Scale` in to_yuv.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScaleUniforms {
+    size: [f32; 4],
+    mode: [f32; 4],
+    ring: [f32; 4],
+}
+
+impl ScaleUniforms {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: plain f32s, no padding
+        unsafe {
+            std::slice::from_raw_parts((self as *const ScaleUniforms).cast(), std::mem::size_of::<ScaleUniforms>())
+        }
+    }
+}
+
+/// The scaler's kernel: Lanczos-3 (Lanczos-2 aliases fine lines at 2:1), with all of its
+/// overshoot past the samples under the middle lobe taken off: in linear light the negative
+/// lobes otherwise leave black halos beside bright edges and lines (60 codes deep on a 60/200
+/// step at 2:1 and 1.5:1, against at most 1 with them taken off).
+const LOBES: f32 = 3.0;
+const ANTI_RINGING: f32 = 1.0;
+
+/// The size a frame is scaled to for `place`: its rectangle in whole pixels.
+fn drawn(place: &Place) -> (u32, u32) {
+    (place.rect.2.round().max(1.0) as u32, place.rect.3.round().max(1.0) as u32)
 }
 
 /// One target of a conversion: a pass and the texture it writes (the plane of it, for a
@@ -216,7 +248,15 @@ pub struct Converter {
     sampler: wgpu::Sampler,
     pipelines: std::collections::HashMap<(Pass, wgpu::TextureFormat), wgpu::RenderPipeline>,
     uniforms: wgpu::Buffer,
+    scale_layout: wgpu::BindGroupLayout,
+    scale_pipeline: wgpu::RenderPipeline,
+    /// The scaler's uniforms: across, down.
+    scale_uniforms: [wgpu::Buffer; 2],
+    /// The scaler's textures: between the axes, and the frame scaled (kept while the sizes stay).
+    scaled: [Option<wgpu::Texture>; 2],
 }
+
+const SCALED: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 impl Converter {
     pub fn new(device: &wgpu::Device) -> Converter {
@@ -273,6 +313,69 @@ impl Converter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let scale_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lightair-to-yuv-scale"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let scale_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lightair-to-yuv-scale"),
+            bind_group_layouts: &[Some(&scale_layout)],
+            immediate_size: 0,
+        });
+        let scale_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lightair-to-yuv-scale"),
+            layout: Some(&scale_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_scale"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCALED,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let scale_uniform = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lightair-to-yuv-scale"),
+                size: std::mem::size_of::<ScaleUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
         Converter {
             device: device.clone(),
             module,
@@ -281,6 +384,110 @@ impl Converter {
             sampler,
             pipelines: Default::default(),
             uniforms,
+            scale_layout,
+            scale_pipeline,
+            scale_uniforms: [scale_uniform(), scale_uniform()],
+            scaled: [None, None],
+        }
+    }
+
+    /// Scratch texture `slot` at `size`, made again only when the size changes.
+    fn scratch(&mut self, slot: usize, size: (u32, u32)) -> wgpu::Texture {
+        if let Some(t) = &self.scaled[slot]
+            && (t.width(), t.height()) == size
+        {
+            return t.clone();
+        }
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lightair-to-yuv-scaled"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCALED,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        self.scaled[slot] = Some(t.clone());
+        t
+    }
+
+    /// One axis of the scaler from `from` into `to` (`down`: vertically), decoding the canvas's
+    /// transfer on the way in and encoding it on the way out as asked.
+    #[allow(clippy::too_many_arguments)]
+    fn scale_pass(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        from: &wgpu::Texture,
+        to: &wgpu::Texture,
+        down: bool,
+        decode: bool,
+        encode: bool,
+    ) {
+        let flag = |b: bool| if b { 1.0 } else { 0.0 };
+        let u = ScaleUniforms {
+            size: [from.width() as f32, from.height() as f32, to.width() as f32, to.height() as f32],
+            mode: [flag(down), flag(decode), flag(encode), LOBES],
+            ring: [ANTI_RINGING, 0.0, 0.0, 0.0],
+        };
+        let buffer = &self.scale_uniforms[down as usize];
+        queue.write_buffer(buffer, 0, u.bytes());
+        let view = from.create_view(&Default::default());
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lightair-to-yuv-scale"),
+            layout: &self.scale_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) },
+            ],
+        });
+        let out = to.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lightair-to-yuv-scale"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.scale_pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// `frame` scaled to the size `place` draws it at, or `None` when it's that size already.
+    fn scale(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Texture,
+        place: &Place,
+    ) -> Option<wgpu::Texture> {
+        let (w, h) = drawn(place);
+        let (fw, fh) = (frame.width(), frame.height());
+        match (w != fw, h != fh) {
+            (false, false) => None,
+            (true, true) => {
+                let mid = self.scratch(0, (w, fh));
+                let out = self.scratch(1, (w, h));
+                self.scale_pass(queue, encoder, frame, &mid, false, true, false);
+                self.scale_pass(queue, encoder, &mid, &out, true, false, true);
+                Some(out)
+            }
+            (across, _) => {
+                let out = self.scratch(1, (w, h));
+                self.scale_pass(queue, encoder, frame, &out, !across, true, true);
+                Some(out)
+            }
         }
     }
 
@@ -316,8 +523,9 @@ impl Converter {
     }
 
     /// Records the passes writing `frame` into `targets` as `coding` and `place` say (where the
-    /// frame doesn't reach: `border`, premultiplied), into `encoder`. The uniforms are written
-    /// through `queue`: submit before the next conversion.
+    /// frame doesn't reach: `border`, premultiplied), into `encoder`; a frame drawn at another
+    /// size is scaled first. The uniforms are written through `queue`: submit before the next
+    /// conversion.
     #[allow(clippy::too_many_arguments)]
     pub fn convert(
         &mut self,
@@ -329,7 +537,9 @@ impl Converter {
         border: [f32; 4],
         targets: &[Target<'_>],
     ) {
-        let u = Uniforms::new(coding, place, (frame.width(), frame.height()), border);
+        let scaled = self.scale(queue, encoder, frame, place);
+        let frame = scaled.as_ref().unwrap_or(frame);
+        let u = Uniforms::new(coding, place, border);
         queue.write_buffer(&self.uniforms, 0, u.bytes());
         let view = frame.create_view(&Default::default());
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

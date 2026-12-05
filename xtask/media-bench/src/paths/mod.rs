@@ -15,7 +15,7 @@ use crate::table::{Cell, Row};
 
 mod audio;
 mod probe;
-mod video;
+pub(crate) mod video;
 
 pub struct Ctx {
     pub quick: bool,

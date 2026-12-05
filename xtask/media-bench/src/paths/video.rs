@@ -566,54 +566,107 @@ pub fn export(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             let _ = std::fs::remove_file(f);
         }
     }
-    // GIF: today's palette graph
+    // GIF: today's palette graph. Judged twice, both GIFs the same way: scaled (960 wide), each
+    // first frame against the source frame scaled by Lanczos-3 in linear light (the downscale the
+    // plan requires; FFmpeg's gamma-space Lanczos, its own scaler, printed beside it); and at the
+    // source's size, where only the palette and dither count, against the source frame.
     let mut r = Row::new(
         "export",
         &format!("Export GIF (1080p to 960 wide, {} frames)", total / 3),
         "generated test sequence",
-        ">= today; SSIM at least as good",
+        ">= today; SSIM at least as good scaled (linear-light reference) and at the source's size",
     );
     let out = wd.join("export_today.gif");
     let graph = "[0:v]fps=15,scale='min(960,iw)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4";
-    let a = av(&[
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        &size,
-        "-r",
-        "30",
-        "-i",
-        "-",
-        "-filter_complex",
-        graph,
-        "-loop",
-        "0",
-        &s(&out),
-    ]);
-    let (mut m, _) = run_ff(a, feeder(rgba.clone(), w * h * 4, total))?;
-    // first frame against the source frame scaled the same way
-    let (_, gif0) = run_ff(
-        av(&["-i", &s(&out), "-frames:v", "1", "-vf", "scale=960:540", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]),
-        Options { keep_stdout: true, feed: None },
-    )?;
-    let first = Arc::new(rgba[..w * h * 4].to_vec());
-    let (_, src0) = run_ff(
+    let gif_args = |graph: &str, out: &Path| {
         av(&[
+            "-y",
             "-f",
             "rawvideo",
             "-pix_fmt",
             "rgba",
             "-s",
             &size,
+            "-r",
+            "30",
+            "-i",
+            "-",
+            "-filter_complex",
+            graph,
+            "-loop",
+            "0",
+            &s(out),
+        ])
+    };
+    let (mut m, _) = run_ff(gif_args(graph, &out), feeder(rgba.clone(), w * h * 4, total))?;
+    let first_frame = |gif: &Path| -> Result<Vec<u8>> {
+        let (_, d) = run_ff(
+            av(&["-i", &s(gif), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]),
+            Options { keep_stdout: true, feed: None },
+        )?;
+        Ok(d.stdout)
+    };
+    let gif0 = first_frame(&out)?;
+    let first = &rgba[..w * h * 4];
+    let refs = gif_references(first, (w, h), (960, 540))?;
+    // palette and dither alone: today's graph at the source's size
+    let full = wd.join("export_today_fullsize.gif");
+    run_ff(
+        gif_args(
+            "[0:v]fps=15,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+            &full,
+        ),
+        feeder(rgba.clone(), w * h * 4, nframes as usize),
+    )?;
+    let full0 = first_frame(&full)?;
+    m.note = format!("{:.2} MB; {}", size_mb(&out), gif_quality(&gif0, &refs, &full0, first, (w, h), size_mb(&full)));
+    let _ = std::fs::remove_file(&full);
+    r.today = Cell::Meas(m.clone());
+    r.best = Cell::Text("same command (GIF has no hardware or threaded path)".into());
+    r.set_lightair(lightair::gif_meas(&wd.join("export_lightair.gif")));
+    r.judge(|l, _, _| l.wall_ms <= m.wall_ms);
+    if r.best.meas().is_none()
+        && let Some(l) = r.lightair.meas()
+    {
+        // speed, and SSIM at least as good both ways (compared as printed, 3 decimals)
+        let at_least = |key: &str| {
+            let v =
+                |note: &str| note.split(key).nth(1).and_then(|t| t.split([',', ' ', ')']).next()?.parse::<f64>().ok());
+            matches!((v(&l.note), v(&m.note)), (Some(a), Some(b)) if a + 1e-9 >= b)
+        };
+        let quality_ok = at_least("linear-ref SSIM ") && at_least("source-size SSIM ");
+        r.verdict = if l.wall_ms <= m.wall_ms && quality_ok { Verdict::Pass } else { Verdict::Fail };
+    }
+    rows.push(r);
+    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_file(ref_yuv);
+    Ok(())
+}
+
+/// The two references a scaled GIF's first frame is scored against: the source frame scaled by
+/// Lanczos-3 in linear light, and by FFmpeg's Lanczos in gamma-encoded RGB.
+pub struct GifRefs {
+    pub linear: Vec<u8>,
+    pub gamma: Vec<u8>,
+    pub size: (usize, usize),
+}
+
+pub fn gif_references(first: &[u8], from: (usize, usize), to: (usize, usize)) -> Result<GifRefs> {
+    let frame = Arc::new(first.to_vec());
+    let (_, gamma) = run_ff(
+        av(&[
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{}x{}", from.0, from.1),
             "-i",
             "-",
             "-frames:v",
             "1",
             "-vf",
-            "scale=960:540:flags=lanczos",
+            &format!("scale={}:{}:flags=lanczos", to.0, to.1),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -623,33 +676,102 @@ pub fn export(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
         Options {
             keep_stdout: true,
             feed: Some(Box::new(move |w: &mut dyn Write| {
-                let _ = w.write_all(&first);
+                let _ = w.write_all(&frame);
             })),
         },
     )?;
-    m.note = format!(
-        "{:.2} MB; first frame PSNR {:.1} dB, SSIM {:.3}",
-        size_mb(&out),
-        metrics::psnr(&gif0.stdout, &src0.stdout),
-        metrics::ssim_rgba(&gif0.stdout, &src0.stdout, 960, 540)
-    );
-    r.today = Cell::Meas(m.clone());
-    r.best = Cell::Text("same command (GIF has no hardware or threaded path)".into());
-    r.set_lightair(lightair::gif_meas(&wd.join("export_lightair.gif")));
-    r.judge(|l, _, _| l.wall_ms <= m.wall_ms);
-    if r.best.meas().is_none()
-        && let Some(l) = r.lightair.meas()
-    {
-        // the target is speed and SSIM at least as good (compared as printed, 3 decimals)
-        let ssim = |note: &str| note.split("SSIM ").nth(1).and_then(|t| t.trim_end_matches(')').parse::<f64>().ok());
-        let (sl, st) = (ssim(&l.note), ssim(&m.note));
-        let quality_ok = matches!((sl, st), (Some(a), Some(b)) if a + 1e-9 >= b);
-        r.verdict = if l.wall_ms <= m.wall_ms && quality_ok { Verdict::Pass } else { Verdict::Fail };
+    Ok(GifRefs { linear: scale_linear(first, from, to), gamma: gamma.stdout, size: to })
+}
+
+/// A GIF's quality note, the same for both sides: its scaled first frame against both
+/// references, and the first frame of a GIF made at the source's size against the source frame.
+pub fn gif_quality(
+    scaled: &[u8],
+    refs: &GifRefs,
+    full: &[u8],
+    source: &[u8],
+    source_size: (usize, usize),
+    full_mb: f64,
+) -> String {
+    let (sw, sh) = refs.size;
+    format!(
+        "first frame scaled: linear-ref SSIM {:.3}, PSNR {:.1} dB (gamma-ref SSIM {:.3}, PSNR {:.1} dB); at the \
+         source's size (palette and dither alone): source-size SSIM {:.3}, PSNR {:.1} dB ({:.2} MB)",
+        metrics::ssim_rgba(scaled, &refs.linear, sw, sh),
+        metrics::psnr(scaled, &refs.linear),
+        metrics::ssim_rgba(scaled, &refs.gamma, sw, sh),
+        metrics::psnr(scaled, &refs.gamma),
+        metrics::ssim_rgba(full, source, source_size.0, source_size.1),
+        metrics::psnr(full, source),
+        full_mb,
+    )
+}
+
+/// RGBA pictures (frames one after another) scaled to `to` by Lanczos-3 in linear light (sRGB
+/// decoded, filtered, encoded again), with no ringing control: the reference a scaled export is
+/// judged against.
+pub fn scale_linear(rgba: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
+    fn lin(v: u8) -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
     }
-    rows.push(r);
-    let _ = std::fs::remove_file(out);
-    let _ = std::fs::remove_file(ref_yuv);
-    Ok(())
+    fn enc(l: f32) -> u8 {
+        let l = l.clamp(0.0, 1.0);
+        let c = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (c * 255.0).round() as u8
+    }
+    fn lanczos(x: f32) -> f32 {
+        if x.abs() < 1e-6 {
+            return 1.0;
+        }
+        if x.abs() >= 3.0 {
+            return 0.0;
+        }
+        let px = std::f32::consts::PI * x;
+        3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+    }
+    // per output position: the source taps and their weights
+    fn taps(n_in: usize, n_out: usize) -> Vec<Vec<(usize, f32)>> {
+        let k = n_in as f32 / n_out as f32;
+        let support = 3.0 * k.max(1.0);
+        (0..n_out)
+            .map(|o| {
+                let c = (o as f32 + 0.5) * k - 0.5;
+                let (lo, hi) = ((c - support).floor() as i64, (c + support).ceil() as i64);
+                let mut t: Vec<(usize, f32)> = (lo..=hi)
+                    .map(|i| (i.clamp(0, n_in as i64 - 1) as usize, lanczos((i as f32 - c) / k.max(1.0))))
+                    .filter(|(_, w)| *w != 0.0)
+                    .collect();
+                let sum: f32 = t.iter().map(|(_, w)| w).sum();
+                t.iter_mut().for_each(|(_, w)| *w /= sum);
+                t
+            })
+            .collect()
+    }
+    let ((w0, h0), (w1, h1)) = (from, to);
+    let table: Vec<f32> = (0..=255u8).map(lin).collect();
+    let (tx, ty) = (taps(w0, w1), taps(h0, h1));
+    let mut out = Vec::with_capacity(rgba.len() / (w0 * h0) * w1 * h1 * 4);
+    for frame in rgba.chunks_exact(w0 * h0 * 4) {
+        let src: Vec<f32> = frame.iter().map(|v| table[*v as usize]).collect();
+        let mut mid = vec![0f32; w1 * h0 * 4];
+        for y in 0..h0 {
+            for (x, t) in tx.iter().enumerate() {
+                for c in 0..4 {
+                    mid[(y * w1 + x) * 4 + c] = t.iter().map(|(i, w)| src[(y * w0 + i) * 4 + c] * w).sum();
+                }
+            }
+        }
+        for t in &ty {
+            for x in 0..w1 {
+                for c in 0..4 {
+                    let v: f32 = t.iter().map(|(i, w)| mid[(i * w1 + x) * 4 + c] * w).sum();
+                    out.push(if c == 3 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 } else { enc(v) });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The colour rows: file, label, how the file's values reach an sRGB display (`colour_ref`).

@@ -1,8 +1,12 @@
 // An export's last pass: the renderer's frame (premultiplied R'G'B'A, 16-bit float or 8-bit)
-// placed and scaled into the output picture, then written as an encoder takes it: Y'CbCr with
-// the export's matrix and range at its precision (chroma subsampled with left-sited
-// horizontal filtering, centred vertically), alpha, or R'G'B'A. 8-bit codes are dithered with
-// an ordered 8×8 pattern (the same every frame, so still areas stay still).
+// placed into the output picture, then written as an encoder takes it: Y'CbCr with the export's
+// matrix and range at its precision (chroma subsampled with left-sited horizontal filtering,
+// centred vertically), alpha, or R'G'B'A. 8-bit codes are dithered with an ordered 8×8 pattern
+// (the same every frame, so still areas stay still).
+//
+// A frame drawn at another size is scaled first (`fs_scale`, below, one axis a pass): Lanczos in
+// linear light on premultiplied colour at 16-bit float, the kernel widened by the step when
+// shrinking so it antialiases, its overshoot held to what the nearest samples span.
 
 struct Params {
     // Y', Cb', Cr' from R'G'B' (rows of the matrix)
@@ -15,8 +19,6 @@ struct Params {
     limits: vec4<f32>,
     // where the frame lands in the output's luma pixels: (x, y, w, h)
     place: vec4<f32>,
-    // (frame w, frame h, taps across, taps down)
-    src: vec4<f32>,
     // (chroma subsampling across, down, straight alpha 1/0, keep alpha 1/0)
     sub: vec4<f32>,
     // premultiplied R'G'B'A where the frame doesn't reach
@@ -39,27 +41,14 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     return o;
 }
 
-// The frame's premultiplied colour at output luma position `at` (pixel units), filtered over
-// the output pixel's footprint when the frame is scaled down.
+// The frame's premultiplied colour at output luma position `at` (pixel units). The frame is at
+// the size it's drawn at (scaled by `fs_scale` when it wasn't), so this lands on its samples.
 fn rgba_at(at: vec2<f32>) -> vec4<f32> {
     let q = (at - p.place.xy) / p.place.zw;
     if q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0 {
         return p.border;
     }
-    let n = vec2<i32>(p.src.zw);
-    if n.x <= 1 && n.y <= 1 {
-        return textureSampleLevel(frame, smp, q, 0.0);
-    }
-    // the output pixel covers this much of the frame (in frame uv)
-    let foot = vec2<f32>(1.0) / p.place.zw;
-    var sum = vec4<f32>(0.0);
-    for (var j = 0; j < n.y; j++) {
-        for (var i = 0; i < n.x; i++) {
-            let o = (vec2<f32>(f32(i), f32(j)) + 0.5) / vec2<f32>(n) - 0.5;
-            sum += textureSampleLevel(frame, smp, q + o * foot, 0.0);
-        }
-    }
-    return sum / f32(n.x * n.y);
+    return textureSampleLevel(frame, smp, q, 0.0);
 }
 
 // The colour channels as written: premultiplied over black for opaque outputs, straight where
@@ -208,4 +197,105 @@ fn fs_rgba_unorm(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     return vec4<f32>(rgb, a);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scaler: one axis of a resize, ahead of the passes above.
+
+struct Scale {
+    // (source w, h, destination w, h)
+    size: vec4<f32>,
+    // (axis: 0 across, 1 down; input canvas-encoded 1/0; output canvas-encoded 1/0; lobes)
+    mode: vec4<f32>,
+    // (how much of the overshoot past the nearest samples is taken off, 0 to 1; 0, 0, 0)
+    ring: vec4<f32>,
+};
+
+@group(0) @binding(3) var<uniform> sc: Scale;
+@group(0) @binding(4) var scale_in: texture_2d<f32>;
+
+// The canvas's transfer: the sRGB curve.
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    let a = max(c, vec3<f32>(0.0));
+    return select(pow((a + 0.055) / 1.055, vec3<f32>(2.4)), a / 12.92, a <= vec3<f32>(0.04045));
+}
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let a = max(c, vec3<f32>(0.0));
+    return select(1.055 * pow(a, vec3<f32>(1.0 / 2.4)) - 0.055, a * 12.92, a <= vec3<f32>(0.0031308));
+}
+
+// Premultiplied R'G'B'A to premultiplied linear RGBA, and back.
+fn to_linear(c: vec4<f32>) -> vec4<f32> {
+    if c.a <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(srgb_decode(c.rgb / c.a) * c.a, c.a);
+}
+
+fn from_linear(c: vec4<f32>) -> vec4<f32> {
+    if c.a <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(srgb_encode(c.rgb / c.a) * c.a, c.a);
+}
+
+@fragment
+fn fs_scale(in: VsOut) -> @location(0) vec4<f32> {
+    let down = sc.mode.x > 0.5;
+    let src_len = select(sc.size.x, sc.size.y, down);
+    let dst_len = select(sc.size.z, sc.size.w, down);
+    let k = src_len / dst_len;
+    // shrinking: the kernel widens with the step, so every source sample counts once
+    let s = max(k, 1.0);
+    let lobes = sc.mode.w;
+    let centre = select(in.pos.x, in.pos.y, down) * k;
+    let first = i32(floor(centre - lobes * s));
+    let last = i32(ceil(centre + lobes * s));
+    let n = i32(src_len);
+    let other = i32(select(in.pos.y, in.pos.x, down));
+    var sum = vec4<f32>(0.0);
+    var weights = 0.0;
+    // what the samples under the kernel's middle lobe span
+    var lo = vec4<f32>(1e30);
+    var hi = vec4<f32>(-1e30);
+    // the kernel sinc(x)·sinc(x / lobes), its two sines stepped from tap to tap by rotation
+    let pi = 3.14159265358979;
+    let step = 1.0 / s;
+    let x0 = (f32(first) + 0.5 - centre) * step;
+    var a = vec2<f32>(sin(pi * x0), cos(pi * x0));
+    var b = vec2<f32>(sin(pi * x0 / lobes), cos(pi * x0 / lobes));
+    let da = vec2<f32>(sin(pi * step), cos(pi * step));
+    let db = vec2<f32>(sin(pi * step / lobes), cos(pi * step / lobes));
+    // the taps under the middle lobe (|x| < 1)
+    let m0 = i32(ceil(centre - s - 0.5));
+    let m1 = i32(floor(centre + s - 0.5));
+    let decode = sc.mode.y > 0.5;
+    for (var i = first; i <= last; i++) {
+        let x = x0 + f32(i - first) * step;
+        let w = select(a.x * b.x * lobes / (pi * pi * max(x * x, 1e-8)), 1.0, abs(x) < 1e-4) * f32(abs(x) < lobes);
+        a = vec2<f32>(a.x * da.y + a.y * da.x, a.y * da.y - a.x * da.x);
+        b = vec2<f32>(b.x * db.y + b.y * db.x, b.y * db.y - b.x * db.x);
+        let j = clamp(i, 0, n - 1);
+        var v = textureLoad(scale_in, select(vec2<i32>(j, other), vec2<i32>(other, j), down), 0);
+        if decode {
+            v = to_linear(v);
+        }
+        sum += v * w;
+        weights += w;
+        let mid = i >= m0 && i <= m1;
+        lo = select(lo, min(lo, v), mid);
+        hi = select(hi, max(hi, v), mid);
+    }
+    var c = sum / max(weights, 1e-6);
+    c = mix(c, clamp(c, lo, hi), sc.ring.x);
+    if sc.mode.z < 0.5 {
+        // between the axes: kept as it is, below zero too, so the second axis sees what the
+        // first made
+        return c;
+    }
+    // premultiplied: no colour past its alpha, none below zero
+    c.a = clamp(c.a, 0.0, 1.0);
+    c = vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(c.a)), c.a);
+    return from_linear(c);
 }

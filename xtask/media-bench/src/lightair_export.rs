@@ -16,6 +16,7 @@ use lightair_render::export_sink::{Writer, wgpu};
 use lightair_render::exporter::{Container, ExportSettings, PRESETS, Rate, VideoCodec};
 
 use crate::lightair::Res;
+use crate::paths::video::{gif_quality, gif_references, scale_linear};
 use crate::paths::{av, run_ff, s, size_mb, work_dir};
 use crate::proc::{self, Meas, self_cpu_ms, self_rss_mb};
 
@@ -115,6 +116,11 @@ fn raw_yuv(path: &Path, out: &Path) -> Res<()> {
 
 /// The generated RGBA frames as 8-bit 4:2:0 with `matrix` (limited range), into a raw file.
 fn reference_yuv(rgba: &Arc<Vec<u8>>, matrix: &str, out: &Path) -> Res<()> {
+    reference_yuv_at(rgba, (W, H), matrix, out)
+}
+
+/// RGBA frames of `size` as 8-bit 4:2:0 with `matrix` (limited range), into a raw file.
+fn reference_yuv_at(rgba: &Arc<Vec<u8>>, size: (u32, u32), matrix: &str, out: &Path) -> Res<()> {
     let frames = rgba.clone();
     let (_, d) = run_ff(
         av(&[
@@ -123,7 +129,7 @@ fn reference_yuv(rgba: &Arc<Vec<u8>>, matrix: &str, out: &Path) -> Res<()> {
             "-pix_fmt",
             "rgba",
             "-s",
-            &format!("{W}x{H}"),
+            &format!("{}x{}", size.0, size.1),
             "-i",
             "-",
             "-vf",
@@ -145,25 +151,110 @@ fn reference_yuv(rgba: &Arc<Vec<u8>>, matrix: &str, out: &Path) -> Res<()> {
 
 /// VMAF of a file's first 30 frames against the generated source frames.
 fn vmaf_of(path: &Path, reference: &Path) -> Option<f64> {
+    quality_of(path, reference, (W, H)).map(|q| q.vmaf)
+}
+
+/// VMAF (0.6.1), PSNR of luma and SSIM of luma.
+struct Quality {
+    vmaf: f64,
+    psnr: f64,
+    ssim: f64,
+}
+
+impl std::fmt::Display for Quality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VMAF {:.2}, PSNR-Y {:.1} dB, SSIM-Y {:.4}", self.vmaf, self.psnr, self.ssim)
+    }
+}
+
+/// A file's first 30 frames (of `size`) against a raw 4:2:0 reference.
+fn quality_of(path: &Path, reference: &Path, size: (u32, u32)) -> Option<Quality> {
     let dis = work_dir().join("export_lightair_dis.yuv");
     raw_yuv(path, &dis).ok()?;
     let json = work_dir().join("export_lightair_vmaf.json");
     let ok = std::process::Command::new("vmaf")
-        .args(["--reference", &s(reference), "--distorted", &s(&dis), "--width", &W.to_string()])
-        .args(["--height", &H.to_string(), "--pixel_format", "420", "--bitdepth", "8"])
-        .args(["--model", "version=vmaf_v0.6.1", "--threads", "4", "--json", "--output", &s(&json)])
+        .args(["--reference", &s(reference), "--distorted", &s(&dis), "--width", &size.0.to_string()])
+        .args(["--height", &size.1.to_string(), "--pixel_format", "420", "--bitdepth", "8"])
+        .args(["--model", "version=vmaf_v0.6.1", "--feature", "psnr", "--feature", "float_ssim"])
+        .args(["--threads", "4", "--json", "--output", &s(&json)])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    let v = ok
+    let j = ok
         .then(|| std::fs::read(&json).ok())
         .flatten()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|j| j["pooled_metrics"]["vmaf"]["mean"].as_f64());
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     let _ = std::fs::remove_file(json);
     let _ = std::fs::remove_file(dis);
-    v
+    let m = |k: &str| j.as_ref().and_then(|j| j["pooled_metrics"][k]["mean"].as_f64());
+    Some(Quality { vmaf: m("vmaf")?, psnr: m("psnr_y")?, ssim: m("float_ssim")? })
+}
+
+/// Scaled exports, Lightair's and FFmpeg's today at the same bitrate, made from the generated
+/// 1080p frames at 1280×720 and judged against the same references for both sides: the frames
+/// scaled by Lanczos-3 in linear light (what the plan requires; the first figures), and by
+/// FFmpeg's Lanczos in gamma-encoded RGB (its own scaler, in brackets), each coded as its file is
+/// (BT.709 for Lightair's, BT.601 for FFmpeg's untagged ones).
+fn scaled_note(
+    settings: &ExportSettings,
+    today: &[&str],
+    rgba: &Arc<Vec<u8>>,
+    textures: &[wgpu::Texture],
+) -> Res<String> {
+    const TO: (u32, u32) = (1280, 720);
+    let wd = work_dir();
+    let ours = wd.join("export_lightair_scaled.mp4");
+    encode(&ExportSettings { size: Some(TO), ..*settings }, TO, 30, textures, TOTAL, &ours)?;
+    let mb = size_mb(&ours);
+    let kbps = (mb * 8000.0 / (TOTAL as f64 / 30.0)).round() as u32;
+    let theirs = wd.join("export_ffmpeg_scaled.mp4");
+    let mut args = today.to_vec();
+    let fit = format!("scale={}:{}:flags=lanczos", TO.0, TO.1);
+    args.extend(["-vf", &fit]);
+    ffmpeg_at(rgba.clone(), &args, kbps, &theirs)?;
+    // the references, RGBA then 4:2:0 in each side's matrix
+    let linear = Arc::new(scale_linear(rgba, (W as usize, H as usize), (TO.0 as usize, TO.1 as usize)));
+    let frames = rgba.clone();
+    let (_, gamma) = run_ff(
+        av(&["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{W}x{H}"), "-i", "-", "-vf", &fit])
+            .into_iter()
+            .chain(av(&["-f", "rawvideo", "-pix_fmt", "rgba", "-"]))
+            .collect(),
+        proc::Options {
+            keep_stdout: true,
+            feed: Some(Box::new(move |w: &mut dyn Write| {
+                let _ = w.write_all(&frames);
+            })),
+        },
+    )
+    .map_err(e)?;
+    let gamma = Arc::new(gamma.stdout);
+    let mut q = Vec::new();
+    for (file, matrix) in [(&ours, "bt709"), (&theirs, "bt601")] {
+        let mut pair = Vec::new();
+        for reference in [&linear, &gamma] {
+            let r = wd.join("export_scaled_ref.yuv");
+            reference_yuv_at(reference, TO, matrix, &r)?;
+            pair.push(quality_of(file, &r, TO));
+            let _ = std::fs::remove_file(r);
+        }
+        q.push((size_mb(file), pair));
+    }
+    let _ = std::fs::remove_file(&ours);
+    let _ = std::fs::remove_file(&theirs);
+    let show = |(mb, p): &(f64, Vec<Option<Quality>>)| match (&p[0], &p[1]) {
+        (Some(l), Some(g)) => format!("{mb:.1} MB, {l} ({g})"),
+        _ => format!("{mb:.1} MB, VMAF unavailable"),
+    };
+    Ok(format!(
+        "scaled to {}x{} ({kbps} kb/s), against the frames scaled by Lanczos-3 in linear light (by FFmpeg's \
+         gamma-space Lanczos): Lightair {}; FFmpeg today {}",
+        TO.0,
+        TO.1,
+        show(&q[0]),
+        show(&q[1])
+    ))
 }
 
 /// FFmpeg's export of the same frames with today's encoder arguments at `kbps`.
@@ -231,8 +322,9 @@ pub fn export_meas(preset: &str, out: &Path) -> Res<Meas> {
     } else {
         let ff = work_dir()
             .join(format!("export_ffmpeg_matched.{}", if preset.starts_with("ProRes") { "mov" } else { "mp4" }));
-        let r =
-            ffmpeg_at(rgba, &today, kbps, &ff).ok().map(|fm| (size_mb(&ff), vmaf_of(&ff, &reference601), fm.wall_ms));
+        let r = ffmpeg_at(rgba.clone(), &today, kbps, &ff)
+            .ok()
+            .map(|fm| (size_mb(&ff), vmaf_of(&ff, &reference601), fm.wall_ms));
         let _ = std::fs::remove_file(&ff);
         r
     };
@@ -242,6 +334,12 @@ pub fn export_meas(preset: &str, out: &Path) -> Res<Meas> {
     m.note = format!("fps; {mb:.1} MB, {}; {}", vm(ours), probe_note(out));
     if let Some((fmb, fv, _)) = matched {
         m.note.push_str(&format!("; FFmpeg today at the same bitrate ({kbps} kb/s): {fmb:.1} MB, {}", vm(fv)));
+    }
+    if !preset.starts_with("ProRes") {
+        match scaled_note(&settings, &today, &rgba, &textures) {
+            Ok(n) => m.note.push_str(&format!("; {n}")),
+            Err(err) => m.note.push_str(&format!("; scaled export failed: {err}")),
+        }
     }
     m.note.push_str("; frame producer not counted");
     Ok(m)
@@ -284,79 +382,12 @@ fn gif_first(path: &Path) -> Res<Vec<u8>> {
     Ok(d.stdout)
 }
 
-/// An RGBA picture scaled to `to` by Lanczos-3 in linear light (sRGB decoded, filtered,
-/// encoded again): a second reference for a scaled GIF.
-fn scale_linear(rgba: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
-    fn lin(v: u8) -> f32 {
-        let c = v as f32 / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    }
-    fn enc(l: f32) -> u8 {
-        let l = l.clamp(0.0, 1.0);
-        let c = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-        (c * 255.0).round() as u8
-    }
-    fn lanczos(x: f32) -> f32 {
-        if x.abs() < 1e-6 {
-            return 1.0;
-        }
-        if x.abs() >= 3.0 {
-            return 0.0;
-        }
-        let px = std::f32::consts::PI * x;
-        3.0 * px.sin() * (px / 3.0).sin() / (px * px)
-    }
-    // per output position: the source taps and their weights
-    fn taps(n_in: usize, n_out: usize) -> Vec<Vec<(usize, f32)>> {
-        let k = n_in as f32 / n_out as f32;
-        let support = 3.0 * k.max(1.0);
-        (0..n_out)
-            .map(|o| {
-                let c = (o as f32 + 0.5) * k - 0.5;
-                let (lo, hi) = ((c - support).floor() as i64, (c + support).ceil() as i64);
-                let mut t: Vec<(usize, f32)> = (lo..=hi)
-                    .map(|i| (i.clamp(0, n_in as i64 - 1) as usize, lanczos((i as f32 - c) / k.max(1.0))))
-                    .filter(|(_, w)| *w != 0.0)
-                    .collect();
-                let sum: f32 = t.iter().map(|(_, w)| w).sum();
-                t.iter_mut().for_each(|(_, w)| *w /= sum);
-                t
-            })
-            .collect()
-    }
-    let ((w0, h0), (w1, h1)) = (from, to);
-    let table: Vec<f32> = (0..=255u8).map(lin).collect();
-    let src: Vec<f32> = rgba.iter().map(|v| table[*v as usize]).collect();
-    let (tx, ty) = (taps(w0, w1), taps(h0, h1));
-    let mut mid = vec![0f32; w1 * h0 * 4];
-    for y in 0..h0 {
-        for (x, t) in tx.iter().enumerate() {
-            for c in 0..4 {
-                mid[(y * w1 + x) * 4 + c] = t.iter().map(|(i, w)| src[(y * w0 + i) * 4 + c] * w).sum();
-            }
-        }
-    }
-    let mut out = vec![0u8; w1 * h1 * 4];
-    for (y, t) in ty.iter().enumerate() {
-        for x in 0..w1 {
-            for c in 0..4 {
-                let v: f32 = t.iter().map(|(i, w)| mid[(i * w1 + x) * 4 + c] * w).sum();
-                out[(y * w1 + x) * 4 + c] = if c == 3 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 } else { enc(v) };
-            }
-        }
-    }
-    out
-}
-
 /// Lightair's GIF of the generated frames: 15 fps, 960 wide (what FFmpeg's row makes).
 ///
-/// Quality is judged two ways: the scaled GIF's first frame against the source scaled by Lanczos
-/// in gamma-encoded RGB, as FFmpeg's row is judged (the first SSIM in the note, what the verdict
-/// compares; against a Lanczos reference scaled in linear light too, for information); and, for
-/// the palette and dither alone, a GIF at the source's own size (no scaling) from Lightair and
-/// from today's FFmpeg graph, each against the source frame. The export's pass scales down by
-/// averaging over each output pixel's footprint in gamma-encoded values, which is what the scaled
-/// numbers measure besides the palette.
+/// Quality as FFmpeg's row is judged (`paths::video::gif_quality`): the scaled GIF's first
+/// frame against the source scaled by Lanczos-3 in linear light (and, printed beside it, by
+/// FFmpeg's Lanczos in gamma-encoded RGB), and a GIF at the source's own size against the source
+/// frame, where only the palette and dither count.
 pub fn gif_meas(out: &Path) -> Res<Meas> {
     setup();
     let (rgba, textures) = frames()?;
@@ -369,89 +400,16 @@ pub fn gif_meas(out: &Path) -> Res<Meas> {
     let mut m = encode(&settings, size, 15, &half, count, out)?;
     let first = &rgba[..(W * H * 4) as usize];
     let gif0 = gif_first(out)?;
-    // the scaled GIF against the source scaled in linear light, and in gamma-encoded RGB
-    let linear = scale_linear(first, (W as usize, H as usize), (sw, sh));
-    let first_arc = Arc::new(first.to_vec());
-    let (_, gamma) = run_ff(
-        av(&[
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-s",
-            &format!("{W}x{H}"),
-            "-i",
-            "-",
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale={sw}:{sh}:flags=lanczos"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ]),
-        proc::Options {
-            keep_stdout: true,
-            feed: Some(Box::new(move |w: &mut dyn Write| {
-                let _ = w.write_all(&first_arc);
-            })),
-        },
-    )
-    .map_err(e)?;
-    // palette and dither alone: both at the source's size, against the source frame
+    let refs = gif_references(first, (W as usize, H as usize), (sw, sh)).map_err(e)?;
+    // palette and dither alone: at the source's size
     let full = out.with_file_name("export_lightair_fullsize.gif");
     encode(&settings, (W, H), 15, &half, count, &full)?;
-    let ours_full = gif_first(&full)?;
-    let ff_full = out.with_file_name("export_ffmpeg_fullsize.gif");
-    let frames30 = rgba.clone();
-    run_ff(
-        av(&[
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-s",
-            &format!("{W}x{H}"),
-            "-r",
-            "30",
-            "-i",
-            "-",
-            "-filter_complex",
-            "[0:v]fps=15,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
-            "-loop",
-            "0",
-            &s(&ff_full),
-        ]),
-        proc::Options {
-            keep_stdout: false,
-            feed: Some(Box::new(move |w: &mut dyn Write| {
-                let _ = w.write_all(&frames30);
-            })),
-        },
-    )
-    .map_err(e)?;
-    let theirs_full = gif_first(&ff_full)?;
-    let (fw, fh) = (W as usize, H as usize);
+    let full0 = gif_first(&full)?;
     m.note = format!(
-        "{:.2} MB; first frame PSNR {:.1} dB, SSIM {:.3} against the source scaled by Lanczos in gamma-encoded \
-         RGB, as FFmpeg's row is judged ({:.3} against it scaled by Lanczos in linear light); at the source's size \
-         (palette and dither alone) Lightair SSIM {:.3}, PSNR {:.1} dB ({:.2} MB) against today's FFmpeg graph \
-         {:.3}, {:.1} dB ({:.2} MB)",
+        "{:.2} MB; {}",
         size_mb(out),
-        crate::metrics::psnr(&gif0, &gamma.stdout),
-        crate::metrics::ssim_rgba(&gif0, &gamma.stdout, sw, sh),
-        crate::metrics::ssim_rgba(&gif0, &linear, sw, sh),
-        crate::metrics::ssim_rgba(&ours_full, first, fw, fh),
-        crate::metrics::psnr(&ours_full, first),
-        size_mb(&full),
-        crate::metrics::ssim_rgba(&theirs_full, first, fw, fh),
-        crate::metrics::psnr(&theirs_full, first),
-        size_mb(&ff_full),
+        gif_quality(&gif0, &refs, &full0, first, (W as usize, H as usize), size_mb(&full))
     );
     let _ = std::fs::remove_file(full);
-    let _ = std::fs::remove_file(ff_full);
     Ok(m)
 }
