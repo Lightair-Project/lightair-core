@@ -12,6 +12,9 @@
 //! 3. `pkg-config` (a developer's Homebrew or distribution package), statically when a static
 //!    library exists.
 //!
+//! `LIGHTAIR_REQUIRE_CODECS=1` makes a missing library a build error instead (for release and
+//! CI builds, so a build can't ship without the codec).
+//!
 //! When none of them finds a library (or the target is not the host and nothing was given), the
 //! crate still compiles: `lightair_vpx::AVAILABLE` is `false` and every constructor returns
 //! `Error::Unavailable`.
@@ -27,14 +30,27 @@ const SHA256: &str = "79c99e7038c281e63f4540c51c264efd6ab1a8a005a9221d6e1f77109e
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(vpx_linked)");
     println!("cargo:rerun-if-changed=build.rs");
-    for var in ["LIGHTAIR_VPX_LIB_DIR", "LIGHTAIR_VPX_LIB_NAME", "LIGHTAIR_VPX_SOURCE", "PKG_CONFIG_PATH"] {
+    for var in [
+        "LIGHTAIR_VPX_LIB_DIR",
+        "LIGHTAIR_VPX_LIB_NAME",
+        "LIGHTAIR_VPX_SOURCE",
+        "PKG_CONFIG_PATH",
+        "LIGHTAIR_REQUIRE_CODECS",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let linked = from_lib_dir() || from_source() || from_pkg_config();
     if linked {
         println!("cargo:rustc-cfg=vpx_linked");
+    } else if env::var("LIGHTAIR_REQUIRE_CODECS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        panic!(
+            "lightair-vpx: the library was not found and LIGHTAIR_REQUIRE_CODECS is set; a build that must ship this codec \
+             needs LIGHTAIR_VPX_LIB_DIR, LIGHTAIR_VPX_SOURCE=build or a package on pkg-config's path"
+        );
     } else {
-        println!("cargo:warning=lightair-vpx: libvpx not found; VP8/VP9 will be unavailable (see lightair-docs plans/ffmpeg-free-codecs.md)");
+        println!(
+            "cargo:warning=lightair-vpx: libvpx not found; VP8/VP9 will be unavailable (see lightair-docs plans/ffmpeg-free-codecs.md)"
+        );
     }
 }
 

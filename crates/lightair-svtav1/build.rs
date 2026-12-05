@@ -13,6 +13,9 @@
 //! 3. `pkg-config` (a developer's Homebrew or distribution package), statically when a static
 //!    library exists, otherwise against the shared one (fine to develop with, not to ship).
 //!
+//! `LIGHTAIR_REQUIRE_CODECS=1` makes a missing library a build error instead (for release and
+//! CI builds, so a build can't ship without the codec).
+//!
 //! When none of them finds a library (or the target is not the host and nothing was given), the
 //! crate still compiles: `lightair_svtav1::AVAILABLE` is `false` and every constructor returns
 //! `Error::Unavailable`.
@@ -28,12 +31,23 @@ const SHA256: &str = "802e9bb2b14f66e8c638f54857ccb84d3536144b0ae18b9f568bbf2314
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(svtav1_linked)");
     println!("cargo:rerun-if-changed=build.rs");
-    for var in ["LIGHTAIR_SVTAV1_LIB_DIR", "LIGHTAIR_SVTAV1_LIB_NAME", "LIGHTAIR_SVTAV1_SOURCE", "PKG_CONFIG_PATH"] {
+    for var in [
+        "LIGHTAIR_SVTAV1_LIB_DIR",
+        "LIGHTAIR_SVTAV1_LIB_NAME",
+        "LIGHTAIR_SVTAV1_SOURCE",
+        "PKG_CONFIG_PATH",
+        "LIGHTAIR_REQUIRE_CODECS",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let linked = from_lib_dir() || from_source() || from_pkg_config();
     if linked {
         println!("cargo:rustc-cfg=svtav1_linked");
+    } else if env::var("LIGHTAIR_REQUIRE_CODECS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        panic!(
+            "lightair-svtav1: the library was not found and LIGHTAIR_REQUIRE_CODECS is set; a build that must ship this codec \
+             needs LIGHTAIR_SVTAV1_LIB_DIR, LIGHTAIR_SVTAV1_SOURCE=build or a package on pkg-config's path"
+        );
     } else {
         println!(
             "cargo:warning=lightair-svtav1: SVT-AV1 not found; AV1 software encoding will be unavailable (see lightair-docs plans/ffmpeg-free-codecs.md)"
