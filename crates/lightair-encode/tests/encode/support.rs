@@ -147,15 +147,15 @@ pub fn moov(file: &[u8]) -> &[u8] {
     found.expect("a moov")
 }
 
-/// Where FFmpeg is, for the one check no Lightair decoder can make (FFV1).
-pub fn ffmpeg() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
-    if cfg!(target_os = "macos") {
-        dirs.push("/opt/homebrew/bin".into());
-        dirs.push("/usr/local/bin".into());
-    }
+/// `ffmpeg` on the PATH, for the comparison job's check no Lightair decoder can make (FFV1's
+/// pictures back); a test that needs it fails without.
+#[cfg(feature = "ffmpeg-oracle")]
+pub fn ffmpeg() -> PathBuf {
     let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
+        .expect("ffmpeg on the PATH (ffmpeg-oracle tests compare with it)")
 }
 
 /// A deterministic noisy wave (a slow sine plus pseudo-random bits), interleaved, as integers

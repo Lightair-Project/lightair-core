@@ -1,10 +1,7 @@
 //! FFV1, the lossless archive's encoder, into Matroska: what Lightair reads of it (the codec, its
-//! configuration record, every picture a keyframe), and its pictures back bit for bit, decoded by
-//! FFmpeg as Lightair has no FFV1 decoder (that part skipped without FFmpeg). (VP9 and AV1 from
-//! the software encoders are decoded back in lightair-media's own tests, `soft_video.rs`.)
-
-use std::path::Path;
-use std::process::Command;
+//! configuration record, every picture a keyframe), and (with `ffmpeg-oracle`) its pictures back
+//! bit for bit, decoded by FFmpeg as Lightair has no FFV1 decoder. (VP9 and AV1 from the software
+//! encoders are decoded back in lightair-media's own tests, `soft_video.rs`.)
 
 use lightair_encode::software::ffv1;
 use lightair_encode::{Color, Container, NalLayout, Packet as EncPacket, Recorder, TrackFormat, TrackSpec};
@@ -50,8 +47,9 @@ fn frame_ns(i: usize) -> i64 {
 }
 
 /// FFmpeg's decode of a file's video as raw `pix_fmt` bytes.
-fn ffmpeg_raw(ffmpeg: &Path, path: &Path, pix_fmt: &str) -> Vec<u8> {
-    let out = Command::new(ffmpeg)
+#[cfg(feature = "ffmpeg-oracle")]
+fn ffmpeg_raw(path: &std::path::Path, pix_fmt: &str) -> Vec<u8> {
+    let out = std::process::Command::new(support::ffmpeg())
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
@@ -112,12 +110,14 @@ fn ffv1_in_matroska_is_lossless_in_ycbcr_deep_ycbcr_and_rgba() {
         let packets = read_all(&mut *d);
         assert!(packets.len() == 4 && packets.iter().all(|p| p.keyframe), "{what}: four intra pictures");
 
-        let Some(ffmpeg) = support::ffmpeg() else {
-            eprintln!("FFmpeg isn't installed: FFV1's decode not checked");
-            continue;
-        };
-        let decoded = ffmpeg_raw(&ffmpeg, &path, pix_fmt);
-        assert_eq!(decoded.len(), raw.len(), "{what}: four whole pictures");
-        assert!(decoded == raw, "{what}: every sample back exactly");
+        // every sample back exactly, by FFmpeg's decoder (the comparison job's)
+        #[cfg(feature = "ffmpeg-oracle")]
+        {
+            let decoded = ffmpeg_raw(&path, pix_fmt);
+            assert_eq!(decoded.len(), raw.len(), "{what}: four whole pictures");
+            assert!(decoded == raw, "{what}: every sample back exactly");
+        }
+        #[cfg(not(feature = "ffmpeg-oracle"))]
+        let _ = (&raw, pix_fmt);
     }
 }

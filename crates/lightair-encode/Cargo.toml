@@ -12,6 +12,9 @@ publish.workspace = true
 # a C++ build to every target, and a shipped build of it needs its own H.264 patent licence
 # (the royalty cover comes only with the maker's own prebuilt binaries).
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
+# The FFmpeg comparison tests (`ffmpeg` on the PATH decodes FFV1, which Lightair has no decoder
+# for); off by default, so `cargo test` never needs FFmpeg. Enables nothing in the crate itself.
+ffmpeg-oracle = []
 
 [dependencies]
 thiserror.workspace = true
