@@ -72,9 +72,14 @@ fn each_container_holds_its_codec_size_every_frame_in_order_its_colour_and_its_s
         let info = v.video.clone().unwrap();
         assert_eq!(v.codec, codec, "{what}");
         assert_eq!((info.width, info.height), (128, 96), "{what}");
-        // the lossless archive keeps the drawn RGB itself: BT.709 colours, no matrix, full range
-        let colour =
-            if codec == Codec::Ffv1 { Colour { matrix: 0, full_range: true, ..Colour::BT709 } } else { Colour::BT709 };
+        // the canvas's own colour: BT.709 primaries and matrix, limited range, and the sRGB transfer
+        // (13, not BT.709's 1: players would show it lighter than the canvas); the lossless archive
+        // keeps the drawn RGB itself: same primaries and transfer, no matrix, full range
+        let colour = if codec == Codec::Ffv1 {
+            Colour { primaries: 1, transfer: 13, matrix: 0, full_range: true }
+        } else {
+            Colour { primaries: 1, transfer: 13, matrix: 1, full_range: false }
+        };
         assert_eq!(info.colour, colour, "{what}: its colour tag");
         let packets = read_all(&mut *d);
         assert_eq!(packets.iter().filter(|p| p.track == v.index).count(), 30, "{what}: a second at 30 fps");

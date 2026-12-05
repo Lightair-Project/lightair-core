@@ -110,8 +110,9 @@ pub fn at_ms(i: u64, step: f64) -> u64 {
     (i as f64 * step - 1e-6).ceil().max(0.0) as u64
 }
 
-/// The colour every export is tagged with: the canvas's, BT.709 (limited range).
-pub const EXPORT_COLOR: Color = Color::BT709;
+/// The colour every export is tagged with: the canvas's, sRGB-encoded with BT.709 primaries and
+/// matrix (limited range), so players show it as the canvas draws it.
+pub const EXPORT_COLOR: Color = Color::SRGB;
 
 /// Where an export's time went, in seconds: logged when it ends (`LIGHTAIR_EXPORT_PROFILE=1`
 /// prints it too), what to look at when an export is slow.

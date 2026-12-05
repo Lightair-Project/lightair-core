@@ -105,6 +105,11 @@ pub struct Color {
 impl Color {
     /// HD video: BT.709 primaries, transfer and matrix, limited range.
     pub const BT709: Color = Color { primaries: 1, transfer: 1, matrix: 1, full_range: false };
+    /// What Lightair's canvases are: sRGB-encoded colour (BT.709 primaries, the sRGB curve),
+    /// BT.709 matrix, limited range. Tagged so, players show it as it was drawn; tagged BT.709's
+    /// transfer, colour-managed players (QuickTime, Safari, Quick Look) decode the same codes with
+    /// another curve and the midtones come out lighter (grey 128 shown as 139).
+    pub const SRGB: Color = Color { primaries: 1, transfer: 13, matrix: 1, full_range: false };
     /// HDR10: BT.2020 primaries, PQ, BT.2020 non-constant luminance, limited range.
     pub const BT2100_PQ: Color = Color { primaries: 9, transfer: 16, matrix: 9, full_range: false };
     /// HLG: BT.2020 primaries, HLG, BT.2020 non-constant luminance, limited range.
