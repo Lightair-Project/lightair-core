@@ -117,7 +117,7 @@ pub fn message(step: u8) -> &'static str {
         1 => "The phone is warm: the preview runs at half speed to keep it cool.",
         2 => "The phone is still warm: keeping things light.",
         3 => "The phone is hot: costly effects are off.",
-        4 => "The phone is hot: streaming at 30 frames a second until it cools.",
+        4 => "The phone is hot: streaming at half the frame rate until it cools.",
         5 => "The phone is hot: streaming at a lower quality until it cools.",
         6 => "The phone is very hot: the preview is slowed right down.",
         _ => "The phone is too hot: recording stopped to keep the stream going.",
