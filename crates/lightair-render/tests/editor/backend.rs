@@ -1,5 +1,5 @@
 //! Made-up media, read through a backend of the tests' own (`media::set_backend`), so nothing
-//! here needs FFmpeg or a file. A "file" says what it is by its name:
+//! here needs a file. A "file" says what it is by its name:
 //!
 //! Sound:
 //! - `<level>.dc`: four seconds of that constant level.

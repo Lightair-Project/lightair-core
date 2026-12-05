@@ -1,5 +1,5 @@
 //! The export panel's ready-made settings and settings saved in older projects (DNxHR and MP3
-//! exports are no longer made: FFmpeg-freedom decisions D3 and D5).
+//! exports are no longer made: settings saved for them make the nearest format that is).
 
 use lightair_render::exporter::{AudioCodec, Container, ExportSettings, PRESETS, VideoCodec};
 

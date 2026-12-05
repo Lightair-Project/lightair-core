@@ -1,11 +1,10 @@
 //! A sequence's background behind a fitted picture (Lightair Editor's ED-18): a colour, a
-//! backdrop, the picture itself blurred. Needs FFmpeg and a GPU.
+//! backdrop, the picture itself blurred; a clip drawn as a bubble. Needs a GPU.
 
-use std::process::Command;
-
-use lightair_render::media;
 use lightair_render::seqrender::SequenceRenderer;
 use lightair_render::sequence::{Background, Media, Project, SeqRef, Sequence};
+
+use crate::support::{rgb, solid};
 
 fn px(img: &[u8], w: u32, x: u32, y: u32) -> [i32; 3] {
     let i = ((y * w + x) * 4) as usize;
@@ -20,30 +19,8 @@ fn near(a: [i32; 3], b: u32, by: i32) -> bool {
 #[test]
 fn a_fitted_picture_has_its_fill_behind_it() {
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
     // a landscape picture in a portrait sequence: bars above and below
-    let src = dir.path().join("src.mp4");
-    assert!(
-        Command::new(ff)
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=0xE0603A:s=320x180:r=30:d=2",
-                "-pix_fmt",
-                "yuv420p"
-            ])
-            .arg(&src)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(src) = solid(dir.path(), "src.mp4", (320, 180), rgb(0xE0603A), 2) else { return };
     let (w, h) = (180u32, 320u32);
     let mut seq_project = Project::new("", (w, h), 30);
     let mut seq = seq_project.first_mut();
@@ -99,29 +76,7 @@ fn a_fitted_picture_has_its_fill_behind_it() {
 #[test]
 fn a_clip_is_drawn_as_a_bubble() {
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let src = dir.path().join("cam.mp4");
-    assert!(
-        Command::new(ff)
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=0xE0603A:s=200x200:r=30:d=2",
-                "-pix_fmt",
-                "yuv420p"
-            ])
-            .arg(&src)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(src) = solid(dir.path(), "cam.mp4", (200, 200), rgb(0xE0603A), 2) else { return };
     let (w, h) = (200u32, 200u32);
     let mut seq_project = Project::new("", (w, h), 30);
     let mut seq = seq_project.first_mut();

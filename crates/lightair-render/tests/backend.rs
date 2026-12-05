@@ -1,6 +1,6 @@
-//! Media read through another backend than FFmpeg's (`media::set_backend`), as a phone reads
-//! them through its platform's decoders: a made-up one here, whose "files" are solid colours,
-//! so this runs without FFmpeg. Its own test program: the backend is the process's.
+//! Media read through another backend than Lightair's own reader (`media::set_backend`), as a
+//! phone reads them through its platform's decoders: a made-up one here, whose "files" are solid
+//! colours, so no file is read. Its own test program: the backend is the process's.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -75,7 +75,7 @@ fn media_come_through_the_backend_set() {
     let red = Path::new("/nowhere/ff0000.solid");
     let blue = Path::new("/nowhere/0000ff.solid");
 
-    // what a file holds, a frame, its sound: no FFmpeg, no file
+    // what a file holds, a frame, its sound: no file
     let m = Media::from_file(red).unwrap();
     assert_eq!((m.width, m.height, m.duration_ms), (320, 180, 2_000));
     assert_eq!(&media::frame_at(blue, 500, (4, 2)).unwrap()[..4], &[0, 0, 255, 255]);

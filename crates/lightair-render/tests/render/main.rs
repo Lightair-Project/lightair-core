@@ -9,7 +9,25 @@ mod gpu_target;
 mod mix;
 mod scene;
 mod sequence;
+mod support;
 mod surface;
+
+/// Reading back what was made: Lightair's own demuxers and decoders (`tests/export/support.rs`).
+#[path = "../export/support.rs"]
+mod readback;
+
+/// FFmpeg, for the comparison job's tests (`ffmpeg-oracle`): an independent loudness meter.
+#[cfg(feature = "ffmpeg-oracle")]
+mod oracle {
+    /// `ffmpeg` on the PATH (the comparison job installs it); a test that needs it fails without.
+    pub fn ffmpeg() -> std::path::PathBuf {
+        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join(exe))
+            .find(|p| p.is_file())
+            .expect("ffmpeg on the PATH (ffmpeg-oracle tests compare with it)")
+    }
+}
 
 /// The sound cache (cleaned voices, effects, proxies, ducking and loudness files) for this run:
 /// one folder for every test, emptied when the run starts and kept until it ends. The cache is

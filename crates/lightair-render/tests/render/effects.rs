@@ -1,10 +1,10 @@
-//! The effect catalog's shader effects and hidden areas on a clip. Needs FFmpeg and a GPU.
+//! The effect catalog's shader effects and hidden areas on a clip; cropped and mirrored clips;
+//! colour look-up tables. Needs a GPU.
 
-use std::process::Command;
-
-use lightair_render::media;
 use lightair_render::seqrender::SequenceRenderer;
 use lightair_render::sequence::{ClipEffect, Media, Project, SeqRef, Sequence};
+
+use crate::support::{BLUE, RED, halves, moving_card, solid};
 
 fn differ(a: &[u8], b: &[u8]) -> usize {
     a.chunks(4)
@@ -16,19 +16,7 @@ fn differ(a: &[u8], b: &[u8]) -> usize {
 #[test]
 fn every_effect_changes_the_picture_and_hidden_areas_pixelate() {
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let src = dir.path().join("src.mp4");
-    assert!(
-        Command::new(ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-pix_fmt", "yuv420p"])
-            .arg(&src)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(src) = moving_card(dir.path(), "src.mp4", (320, 180), 30, 2) else { return };
     let mut seq_project = Project::new("", (320, 180), 30);
     let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&src).unwrap());
@@ -96,33 +84,8 @@ fn every_effect_changes_the_picture_and_hidden_areas_pixelate() {
 #[test]
 fn cropped_and_mirrored() {
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else { return };
     // left half red, right half blue
-    let src = dir.path().join("halves.mp4");
-    assert!(
-        Command::new(ff)
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=red:s=160x180:r=30:d=1",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=blue:s=160x180:r=30:d=1",
-                "-filter_complex",
-                "[0][1]hstack",
-                "-pix_fmt",
-                "yuv420p"
-            ])
-            .arg(&src)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(src) = halves(dir.path(), "halves.mp4", (320, 180), RED, BLUE, 1) else { return };
     let mut seq_project = Project::new("", (320, 180), 30);
     let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&src).unwrap());
@@ -151,16 +114,7 @@ fn cropped_and_mirrored() {
 #[test]
 fn a_lut_grades_the_picture() {
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else { return };
-    let src = dir.path().join("red.mp4");
-    assert!(
-        Command::new(ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=1", "-pix_fmt", "yuv420p"])
-            .arg(&src)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(src) = solid(dir.path(), "red.mp4", (160, 90), RED, 1) else { return };
     // a 2³ table that turns every colour round (red → cyan)
     let mut cube = String::from("TITLE \"Invert\"\nLUT_3D_SIZE 2\n");
     for b in 0..2 {

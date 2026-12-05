@@ -1,31 +1,20 @@
-//! A studio_take through an edit: cut, sped up, zoomed, with the pointer, into an MP4 of the right
-//! length and size. Needs FFmpeg (skipped without it) and a GPU.
+//! A studio_take through an edit: cut, sped up, zoomed, with the pointer, drawn frame by frame at
+//! the result's length and size. Needs a GPU.
 
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use lightair_render::edit::{Edit, Focus, Zoom};
 use lightair_render::export::{Renderer, Source};
-use lightair_render::media::{self, Codec};
 use lightair_store::input_log::{Entry, Record, Writer};
 
+use crate::support::{moving_card, tone};
+
 fn make_studio_take(dir: &Path) -> bool {
-    let Ok(ff) = media::ffmpeg() else { return false };
-    let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
-    if !ok(Command::new(&ff)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x200:rate=30:duration=6"])
-        .args(["-pix_fmt", "yuv420p"])
-        .arg(dir.join("screen.mp4")))
-    {
+    if moving_card(dir, "screen.mp4", (320, 200), 30, 6).is_none() {
         return false;
     }
-    if !ok(Command::new(&ff)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
-        .arg(dir.join("Audio - Mic.wav")))
-    {
-        return false;
-    }
+    tone(dir, "Audio - Mic.wav", 440.0, 6.0);
     let mut w = Writer::create(&dir.join("input.bin"), true).unwrap();
     let ms = Duration::from_millis;
     w.write(&[
@@ -46,10 +35,9 @@ fn make_studio_take(dir: &Path) -> bool {
 }
 
 #[test]
-fn a_take_exports_through_its_edit() {
+fn a_take_is_drawn_through_its_edit() {
     let dir = tempfile::tempdir().unwrap();
     if !make_studio_take(dir.path()) {
-        eprintln!("FFmpeg isn't installed; skipping");
         return;
     }
     let source = Source::of_studio_take(dir.path()).expect("a take");
@@ -74,40 +62,23 @@ fn a_take_exports_through_its_edit() {
     assert!(r.screen_point((2.0, 2.0), 200).is_none());
     let still = r.frame_at(1_800).unwrap();
     assert_eq!(still.len(), 640 * 360 * 4);
-    let out = dir.path().join("Edited.mp4");
-    let mut last = 0.0;
-    r.export(&out, 30.0, Codec::H264, |p| {
-        last = p;
+    // the whole result, frame by frame: 3.5 s at 30 fps, each at the edit's size, in time order
+    let mut times = Vec::new();
+    r.frames(0, 30.0, |t, rgba| {
+        assert_eq!(rgba.len(), 640 * 360 * 4, "at {t} ms");
+        times.push(t);
         true
     })
     .unwrap();
-    assert!((last - 1.0).abs() < 1e-6);
-    // to look at it: LIGHTAIR_RENDER_OUT=<folder>
-    if let Some(keep) = std::env::var_os("LIGHTAIR_RENDER_OUT") {
-        let _ = std::fs::copy(&out, Path::new(&keep).join("Edited.mp4"));
-    }
-    let p = media::probe(&out).unwrap();
-    assert_eq!((p.width, p.height), (640, 360));
-    assert!((p.duration_ms as i64 - 3_500).abs() < 150, "{} ms", p.duration_ms);
-
-    // with subtitles: a text track beside the video
-    let srt = dir.path().join("captions.srt");
-    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
-    r.subtitles = Some(srt);
-    let subbed = dir.path().join("Captioned.mp4");
-    r.export(&subbed, 30.0, Codec::H264, |_| true).unwrap();
-    let ffprobe = media::ffmpeg().unwrap().with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
-    let streams = Command::new(ffprobe)
-        .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
-        .arg(&subbed)
-        .output()
-        .unwrap();
-    let kinds = String::from_utf8_lossy(&streams.stdout).to_string();
-    assert!(kinds.contains("video") && kinds.contains("audio") && kinds.contains("subtitle"), "{kinds}");
-    // a GIF
-    r.subtitles = None;
-    let gif = dir.path().join("Clip.gif");
-    r.export(&gif, 15.0, Codec::Gif, |_| true).unwrap();
-    let g = media::probe(&gif).unwrap();
-    assert_eq!((g.width, g.height), (640, 360));
+    assert_eq!(times.len(), 105, "{times:?}");
+    assert!(times.windows(2).all(|w| w[0] < w[1]) && *times.last().unwrap() < 3_500, "{times:?}");
+    // at 15 fps, from the middle: the second half's frames only
+    let mut n = 0;
+    r.frames(1_750, 15.0, |t, _| {
+        assert!(t >= 1_700, "{t} ms");
+        n += 1;
+        true
+    })
+    .unwrap();
+    assert!((26..=27).contains(&n), "{n} frames");
 }

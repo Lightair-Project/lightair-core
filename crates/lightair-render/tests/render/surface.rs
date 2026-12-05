@@ -1,9 +1,10 @@
-//! macOS: the player's frames drawn into IOSurfaces (no read back). Needs FFmpeg and a GPU.
+//! macOS: the player's frames drawn into IOSurfaces (no read back). Needs a GPU.
 #![cfg(target_os = "macos")]
 
-use lightair_render::media;
 use lightair_render::seqrender::{SequenceRenderer, Shown};
 use lightair_render::sequence::{Media, Project};
+
+use crate::support::{BLUE, RED, solid};
 
 /// The luma (Y) at the middle of an NV12 frame.
 fn luma(f: &lightair_render::surface::Frame) -> u8 {
@@ -24,29 +25,10 @@ fn luma(f: &lightair_render::surface::Frame) -> u8 {
 #[test]
 fn previews_come_as_surfaces_with_the_picture_in_them() {
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else { return };
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
-    for (name, colour) in [("red.mp4", "red"), ("blue.mp4", "blue")] {
-        let p = dir.path().join(name);
-        assert!(
-            std::process::Command::new(&ff)
-                .args([
-                    "-v",
-                    "error",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("color=c={colour}:s=320x180:r=30:d=1"),
-                    "-pix_fmt",
-                    "yuv420p"
-                ])
-                .arg(&p)
-                .status()
-                .unwrap()
-                .success()
-        );
+    for (name, colour) in [("red.mp4", RED), ("blue.mp4", BLUE)] {
+        let Some(p) = solid(dir.path(), name, (320, 180), colour, 1) else { return };
         let m = seq.add_media(Media::from_file(&p).unwrap());
         seq.append(m).unwrap();
     }

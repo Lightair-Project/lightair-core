@@ -2,8 +2,7 @@
 //! documents, keys and speed ramps, subtitles, compound clips, multicam, the sound (faders,
 //! effects, ducking, loudness) and the picture (blend modes, keys, masks, grading, adjustment
 //! layers, track effects, 3D tilt), and motion tracking. One test program, its media made up by a
-//! backend of its own (`backend.rs`): no FFmpeg, no files. Picture tests skip themselves without
-//! a GPU.
+//! backend of its own (`backend.rs`): no files. Picture tests skip themselves without a GPU.
 
 mod backend;
 

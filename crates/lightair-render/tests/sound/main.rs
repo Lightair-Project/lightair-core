@@ -1,7 +1,7 @@
 //! The sound path through its public surface: the mix (clips placed to the sample, faded, sped,
 //! ducked), what is delivered (rates, loudness, mono, the speech input), the resampler and
 //! reversed sound. Its media are made up by a backend of this program's own (`backend.rs`): no
-//! FFmpeg, no files, and nothing compares with another decoder: every number a test expects is
+//! files, and nothing compares with another decoder: every number a test expects is
 //! worked out in the test from what the sound is.
 
 mod backend;

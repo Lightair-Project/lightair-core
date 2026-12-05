@@ -1,29 +1,13 @@
-//! The Rust mix (`mix::Mix`) against FFmpeg's graph (`sound::stream`) on the same sequence:
-//! clips placed, at their volumes, faded, music ducked under a voice. Needs FFmpeg (skipped
-//! without it).
+//! The mix (`mix::Mix`) of real files on a sequence: clips placed, at their volumes, faded, music
+//! ducked under a voice, against the loudness worked out from what the files hold; and a file's
+//! sound read in ranges joins into the whole of it.
 
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use lightair_render::media;
+use lightair_render::media::Backend;
 use lightair_render::mix::Mix;
+use lightair_render::native::NativeBackend;
 use lightair_render::sequence::{Clip, Media, Project, Track, TrackKind};
 
-const RATE: u32 = 48_000;
-
-fn tone(dir: &Path, name: &str, hz: u32, secs: u32) -> Option<PathBuf> {
-    let ff = media::ffmpeg().ok()?;
-    let out = dir.join(name);
-    let input = format!("sine=frequency={hz}:duration={secs}:sample_rate={RATE}");
-    Command::new(ff)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &input])
-        .arg(&out)
-        .status()
-        .ok()?
-        .success()
-        .then_some(out)
-}
+use crate::support::{RATE, tone};
 
 /// Root mean square of each 100 ms of the left channel.
 fn loudness(stereo: &[f32]) -> Vec<f32> {
@@ -35,13 +19,11 @@ fn loudness(stereo: &[f32]) -> Vec<f32> {
 }
 
 #[test]
-fn the_rust_mix_matches_ffmpegs() {
+fn the_mix_is_as_loud_as_its_clips_faded_and_ducked() {
     let dir = tempfile::tempdir().unwrap();
-    let (Some(voice), Some(music)) = (tone(dir.path(), "voice.wav", 440, 3), tone(dir.path(), "music.wav", 220, 5))
-    else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
+    // two tones at an eighth of full scale: a voice of 3 s from 1 s, faded in and out over half
+    // a second, and music of 5 s at 0.8, ducked under it
+    let (voice, music) = (tone(dir.path(), "voice.wav", 440.0, 3.0), tone(dir.path(), "music.wav", 220.0, 5.0));
     let mut s_project = Project::new("", (320, 180), 30);
     let mut s = s_project.first_mut();
     s.tracks.clear();
@@ -65,40 +47,74 @@ fn the_rust_mix_matches_ffmpegs() {
         edit(&mut c);
         s.tracks.push(Track { clips: vec![c], ..Track::empty(TrackKind::Audio) });
     }
-
-    let mut ff = lightair_render::sound::stream(s.view(), 0, RATE).unwrap().unwrap();
-    let mut bytes = Vec::new();
-    ff.stdout.take().unwrap().read_to_end(&mut bytes).unwrap();
-    ff.wait().unwrap();
-    let theirs: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let duck = lightair_render::duck::curve(s.view()).expect("the music ducks under the voice");
     let ours = Mix::new(s.view(), RATE).unwrap().unwrap().render(0, 5 * RATE as usize);
 
-    let (a, b) = (loudness(&theirs), loudness(&ours));
-    // the same loudness, 100 ms by 100 ms: the music alone, faded voice, ducked, and after
-    for (i, (x, y)) in a.iter().zip(&b).enumerate().take(48) {
-        assert!((x - y).abs() < 0.03 + 0.1 * x.max(*y), "at {} ms: FFmpeg {x:.3}, Rust {y:.3}", i * 100);
+    // what each 100 ms should be: the two tones' energies added (they don't beat: 220 and 440 Hz
+    // over whole periods), the music's through the ducking curve, the voice's through its fades
+    let sine_rms = 0.125 / std::f32::consts::SQRT_2;
+    let voice_gain = |ms: f64| {
+        let t = ms - 1_000.0;
+        if !(0.0..3_000.0).contains(&t) { 0.0 } else { (t / 500.0).min((3_000.0 - t) / 500.0).min(1.0) as f32 }
+    };
+    let expected: Vec<f32> = (0..50)
+        .map(|w| {
+            let energy: f32 = (0..100)
+                .map(|k| {
+                    let ms = (w * 100 + k) as f64 + 0.5;
+                    let m = 0.8 * duck.gain_at(ms);
+                    (m * m + voice_gain(ms).powi(2)) * sine_rms * sine_rms
+                })
+                .sum::<f32>()
+                / 100.0;
+            energy.sqrt()
+        })
+        .collect();
+    let got = loudness(&ours);
+    // the same loudness, 100 ms by 100 ms: the music alone, the faded voice, ducked, and after
+    for (i, (want, x)) in expected.iter().zip(&got).enumerate().take(48) {
+        assert!((want - x).abs() < 0.005 + 0.05 * want, "at {} ms: {x:.4}, not {want:.4}", i * 100);
     }
-    // ducking really happens in both
-    assert!(b[25] < b[5] * 0.8 + 0.25, "{} vs {}", b[25], b[5]);
+    // ducking really happens
+    assert!(duck.gain_at(2_500.0) < 0.5, "{}", duck.gain_at(2_500.0));
 }
 
-/// FFmpeg's ranged reads (what the mix reads long sources in) join into the whole track, an AAC
-/// one too: no seam where a read starts.
+/// A file's sound read in ranges (what the mix reads long sources in) joins into the whole
+/// track, an AAC one too (on macOS, where AudioToolbox makes it): no seam where a read starts.
 #[test]
-fn ffmpegs_ranged_reads_join_into_the_whole_track() {
-    use lightair_render::media::Backend;
+fn ranged_reads_join_into_the_whole_track() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(file) = tone(dir.path(), "long.m4a", 440, 25) else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let whole = media::Ffmpeg.audio(&file, None, RATE, 2).unwrap();
-    let n = 10 * RATE as u64;
-    let mut joined = Vec::new();
-    for i in 0..3 {
-        joined.extend(media::Ffmpeg.audio_range(&file, None, RATE, 2, i * n, n as usize).unwrap());
+    let mut files = vec![tone(dir.path(), "long.wav", 440.0, 25.0)];
+    #[cfg(target_os = "macos")]
+    files.push(aac(dir.path(), "long.m4a", &crate::support::both(&crate::support::sine(440.0, 0.125, 25.0, |_| 1.0))));
+    for file in files {
+        let whole = NativeBackend.audio(&file, None, RATE, 2).unwrap();
+        let n = 10 * RATE as u64;
+        let mut joined = Vec::new();
+        for i in 0..3 {
+            joined.extend(NativeBackend.audio_range(&file, None, RATE, 2, i * n, n as usize).unwrap());
+        }
+        assert_eq!(joined.len(), whole.len(), "{}", file.display());
+        let worst = joined.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(worst < 1e-3, "{}: {worst}", file.display());
     }
-    assert_eq!(joined.len(), whole.len());
-    let worst = joined.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    assert!(worst < 1e-3, "{worst}");
+}
+
+/// `stereo` (at [`RATE`]) as AAC in an M4A.
+#[cfg(target_os = "macos")]
+fn aac(dir: &std::path::Path, name: &str, stereo: &[f32]) -> std::path::PathBuf {
+    use lightair_encode::apple::{AudioEncoder, AudioSettings};
+    use lightair_encode::{Container, Recorder, RecorderOptions, TrackFormat, TrackSpec};
+    let mut enc = AudioEncoder::new(AudioSettings::aac(128)).unwrap();
+    let mut packets = enc.encode(stereo, 0).unwrap();
+    packets.extend(enc.flush().unwrap());
+    let path = dir.join(name);
+    let spec = TrackSpec::new(TrackFormat::Audio(enc.format().clone()));
+    let mut rec = Recorder::create(&path, Container::M4a, vec![spec], RecorderOptions::default()).unwrap();
+    for p in &packets {
+        rec.write(0, p.packet()).unwrap();
+    }
+    rec.set_audio_length(0, (stereo.len() / 2) as u64);
+    rec.finish().unwrap();
+    path
 }

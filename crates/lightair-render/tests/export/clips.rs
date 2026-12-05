@@ -5,7 +5,7 @@
 use lightair_encode::apple::{AudioEncoder, AudioSettings};
 use lightair_encode::{Container, Recorder, RecorderOptions, TrackFormat, TrackSpec};
 use lightair_media::{Codec, Rotation, TrackKind};
-use lightair_render::proxy::{make_proxy_native, reverse};
+use lightair_render::proxy::{make_proxy, reverse};
 
 use crate::support::{self, number, numbered_clip, open, pictures, read_all, sound, track, turned, vp9_mp4};
 
@@ -25,7 +25,7 @@ fn a_proxy_is_fitted_in_1080p_upright_with_a_keyframe_at_least_every_half_second
         return;
     }
     let proxy = dir.path().join("proxy.mp4");
-    make_proxy_native(&source, &proxy, 1_033, |_| true).unwrap();
+    make_proxy(&source, &proxy, 1_033, |_| true).unwrap();
 
     let mut d = open(&proxy);
     let v = track(&*d, TrackKind::Video).unwrap();

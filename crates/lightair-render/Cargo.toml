@@ -22,6 +22,9 @@ stills = ["lightair-media/stills"]
 # Exports, proxies and reversed clips made by Lightair's own encoders (lightair-encode). Off by
 # default: the phone apps export through their platform's writer.
 export = ["dep:lightair-encode"]
+# The FFmpeg comparison tests (`ffmpeg` on the PATH: an independent loudness meter); off by
+# default, so `cargo test` never needs FFmpeg. Enables nothing in the crate itself.
+ffmpeg-oracle = []
 
 [dependencies]
 lightair-encode = { path = "../lightair-encode", optional = true }

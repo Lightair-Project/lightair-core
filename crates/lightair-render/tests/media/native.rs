@@ -1,6 +1,6 @@
 //! What `NativeBackend` answers about a file and gives from it, as the Editor asks: what it
-//! holds, the size it is shown at, one frame, thumbnails, sound; and `Chain`, which asks
-//! Lightair's own reader first and FFmpeg when that refuses.
+//! holds, the size it is shown at, one frame, thumbnails, sound; and why a file it can't read
+//! isn't read.
 
 use std::path::Path;
 
@@ -8,7 +8,7 @@ use lightair_encode::stills::png::{self, Effort};
 use lightair_encode::{AudioCodec, AudioFormat};
 use lightair_encode::{Container, Packet, Recorder, RecorderOptions, TrackFormat, TrackSpec};
 use lightair_render::media::{Backend, MediaError};
-use lightair_render::native::{Chain, NativeBackend};
+use lightair_render::native::NativeBackend;
 
 use crate::support::{self, H, W, clip, gpu, which};
 
@@ -160,33 +160,12 @@ fn thumbnails_are_the_frames_at_every_step_or_the_sync_samples_before_them() {
 }
 
 #[test]
-fn the_chain_answers_from_lightairs_reader_and_leaves_to_ffmpeg_what_it_refuses() {
+fn a_format_lightair_doesnt_read_fails_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(mine) = clip(dir.path(), "mine.mp4", 10, 10, (30, 1)) else { return };
-    let chain = Chain::default();
-    // a file it reads: the same answer as its own reader's, FFmpeg not asked
-    assert_eq!(chain.contents(&mine).unwrap(), NativeBackend.contents(&mine).unwrap());
-
-    // a format Lightair doesn't read (AVI), made by FFmpeg when there is one
-    let Ok(ffmpeg) = lightair_render::media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping the fallback");
-        let avi = dir.path().join("x.avi");
-        std::fs::write(&avi, b"RIFF\x24\0\0\0AVI ").unwrap();
-        assert!(matches!(NativeBackend.contents(&avi), Err(MediaError::Failed(_) | MediaError::Unreadable(_))));
-        return;
-    };
+    // an AVI's header (a format Lightair doesn't read)
     let avi = dir.path().join("old.avi");
-    let made = std::process::Command::new(ffmpeg)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x48:r=10:d=1", "-c:v", "mpeg4"])
-        .arg(&avi)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !made {
-        eprintln!("FFmpeg can't make an AVI here; skipping the fallback");
-        return;
-    }
-    assert!(NativeBackend.contents(&avi).is_err(), "Lightair's own reader refuses AVI");
-    let c = chain.contents(&avi).expect("FFmpeg answers instead");
-    assert_eq!((c.video, c.width, c.height), (true, 64, 48));
+    std::fs::write(&avi, b"RIFF\x24\0\0\0AVI LIST").unwrap();
+    let e = NativeBackend.contents(&avi).expect_err("AVI isn't read");
+    assert!(matches!(e, MediaError::Failed(_) | MediaError::Unreadable(_)), "{e:?}");
+    eprintln!("{e}");
 }

@@ -42,7 +42,7 @@ pub fn numbered_clip(dir: &Path, frames: usize) -> Option<PathBuf> {
     clips::clip(dir, "numbered.mp4", frames, 10, (30, 1))
 }
 
-/// Exports `range` with Lightair's own encoders only (no FFmpeg behind them): where it went.
+/// Exports `range` with Lightair's own encoders: where it went.
 pub fn export(r: &mut SequenceRenderer, dir: &Path, name: &str, s: &ExportSettings, range: (u64, u64)) -> PathBuf {
     lightair_render::sound::prepare(r.seq()).unwrap();
     let out = dir.join(name);

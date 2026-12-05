@@ -1,27 +1,24 @@
-//! A sequence of several tracks rendered and exported. Needs FFmpeg (skipped without it) and a
-//! GPU.
+//! A sequence of several tracks rendered and exported; its sound mixed; proxies, filmstrips,
+//! takes and their scenes, a file's several sound tracks, zooms, portrait video. Needs a GPU.
 
-use std::path::Path;
-use std::process::Command;
-
-use lightair_render::media::{self, Codec};
+use lightair_render::exporter::ExportSettings;
+use lightair_render::media;
+use lightair_render::mix::Mix;
 use lightair_render::seqrender::SequenceRenderer;
 use lightair_render::sequence::{
     Content, Filter, Keyframe, Media, Project, SeqRef, Sequence, TextStyle, TrackKind, Transform, Transition,
     TransitionKind,
 };
 
-fn lavfi(dir: &Path, name: &str, input: &str) -> Option<std::path::PathBuf> {
-    let ff = media::ffmpeg().ok()?;
-    let out = dir.join(name);
-    Command::new(ff)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", input])
-        .args(["-pix_fmt", "yuv420p"])
-        .arg(&out)
-        .status()
-        .ok()?
-        .success()
-        .then_some(out)
+use crate::support::{BLUE, RATE, RED, Sound, halves, moving_card, png, sine, solid, tone, video, wav};
+
+const GREY: [u8; 3] = [128, 128, 128];
+const YELLOW: [u8; 3] = [255, 255, 0];
+
+/// The sequence's whole sound, mixed: interleaved stereo at 48 kHz, as long as the sequence.
+fn mixed(seq: SeqRef<'_>) -> Vec<f32> {
+    let frames = (seq.duration_ms() * RATE as u64 / 1000) as usize;
+    Mix::new(seq, RATE).unwrap().expect("it has sound").render(0, frames)
 }
 
 fn px(img: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
@@ -32,23 +29,12 @@ fn px(img: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
 #[test]
 fn tracks_stack_clips_follow_each_other_and_the_export_sounds() {
     let dir = tempfile::tempdir().unwrap();
-    let (Some(red), Some(blue)) = (
-        lavfi(dir.path(), "red.mp4", "color=c=red:s=320x180:r=30:d=3"),
-        lavfi(dir.path(), "blue.mp4", "color=c=blue:s=320x180:r=30:d=3"),
-    ) else {
-        eprintln!("FFmpeg isn't installed; skipping");
+    let (Some(red), Some(blue)) =
+        (solid(dir.path(), "red.mp4", (320, 180), RED, 3), solid(dir.path(), "blue.mp4", (320, 180), BLUE, 3))
+    else {
         return;
     };
-    let ff = media::ffmpeg().unwrap();
-    let tone = dir.path().join("tone.wav");
-    assert!(
-        Command::new(ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5"])
-            .arg(&tone)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let tone = tone(dir.path(), "tone.wav", 440.0, 5.0);
 
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
@@ -82,23 +68,28 @@ fn tracks_stack_clips_follow_each_other_and_the_export_sounds() {
     let later = r.frame(3_500);
     assert!(at(&later, 20, 20)[2] > 200, "then the blue clip on the main track");
 
-    let out = dir.path().join("Sequence.mp4");
-    r.export(&out, Codec::H264, |_| true).unwrap();
-    let p = media::probe(&out).unwrap();
-    assert_eq!((p.width, p.height), (640, 360));
-    assert!((p.duration_ms as i64 - 6_000).abs() < 200, "{} ms", p.duration_ms);
-    let c = media::contents(&out).unwrap();
-    assert!(c.audio, "the tone is in it");
+    if !cfg!(any(target_os = "macos", windows)) {
+        eprintln!("no H.264 encoder on this platform; the export isn't checked");
+        return;
+    }
+    crate::sound_cache();
+    let out =
+        r.export_with(&dir.path().join("Sequence.mp4"), &ExportSettings::default(), (0, 6_000), |_| true).unwrap();
+    let d = crate::readback::open(&out);
+    let v = crate::readback::track(&*d, lightair_media::TrackKind::Video).expect("pictures");
+    let info = v.video.as_ref().unwrap();
+    assert_eq!((info.width, info.height), (640, 360));
+    let ms = v.timebase.rescale(v.duration.unwrap(), lightair_media::Timebase::per_second(1_000));
+    assert!((ms - 6_000).abs() < 200, "{ms} ms");
+    assert!(crate::readback::track(&*d, lightair_media::TrackKind::Audio).is_some(), "the tone is in it");
 }
 
 #[test]
 fn text_filters_keyframes_and_a_crossfade() {
     let dir = tempfile::tempdir().unwrap();
-    let (Some(red), Some(blue)) = (
-        lavfi(dir.path(), "red.mp4", "color=c=red:s=320x180:r=30:d=2"),
-        lavfi(dir.path(), "blue.mp4", "color=c=blue:s=320x180:r=30:d=2"),
-    ) else {
-        eprintln!("FFmpeg isn't installed; skipping");
+    let (Some(red), Some(blue)) =
+        (solid(dir.path(), "red.mp4", (320, 180), RED, 2), solid(dir.path(), "blue.mp4", (320, 180), BLUE, 2))
+    else {
         return;
     };
     let mut seq_project = Project::new("", (640, 360), 30);
@@ -152,19 +143,7 @@ fn text_filters_keyframes_and_a_crossfade() {
 #[test]
 fn captions_hear_the_sequences_sound() {
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let tone = dir.path().join("tone.wav");
-    assert!(
-        Command::new(ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
-            .arg(&tone)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let tone = tone(dir.path(), "tone.wav", 440.0, 2.0);
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
     let silent = seq.clone();
@@ -201,33 +180,11 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
     use lightair_render::sound;
     let dir = tempfile::tempdir().unwrap();
     crate::sound_cache();
-    let Some(video) = lavfi(dir.path(), "v.mp4", "color=c=red:s=320x180:r=30:d=4") else {
-        eprintln!("FFmpeg isn't installed; skipping");
+    // a picture with a tone in it
+    let sound = Sound { name: None, mono: sine(440.0, 0.125, 4.0, |_| 1.0) };
+    let Some(toned) = video(&dir.path().join("toned.mkv"), (320, 180), 30, 120, |_, _, _| RED, &[sound]) else {
         return;
     };
-    // the same picture with a tone in it
-    let ff = media::ffmpeg().unwrap();
-    let toned = dir.path().join("toned.mp4");
-    assert!(
-        Command::new(&ff)
-            .args(["-v", "error", "-y", "-i"])
-            .arg(&video)
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:duration=4:sample_rate=48000",
-                "-shortest",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac"
-            ])
-            .arg(&toned)
-            .status()
-            .unwrap()
-            .success()
-    );
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
     let m = seq.add_media(Media::from_file(&toned).unwrap());
@@ -247,32 +204,28 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
     c.fade_in_ms = 1_000;
     c.volume_keys = vec![VolumeKey { at_ms: 2_000, volume: 1.0 }, VolumeKey { at_ms: 3_000, volume: 0.2 }];
 
-    let mut child = sound::stream(seq.view(), 0, 48_000).unwrap().expect("it has sound");
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut bytes).unwrap();
-    child.wait().unwrap();
-    let mixed: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let mixed = mixed(seq.view());
     assert!(loudest(&mixed, 0, 100) < level * 0.2, "silent at first");
     assert!(loudest(&mixed, 400, 500) < level * 0.6, "fading in");
     assert!(loudest(&mixed, 1_200, 1_900) > level * 0.9, "full");
     assert!(loudest(&mixed, 3_200, 3_800) < level * 0.3, "turned down");
 
-    // from a later point
-    let mut child = sound::stream(seq.view(), 1_500, 48_000).unwrap().unwrap();
-    let mut later = Vec::new();
-    std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut later).unwrap();
-    child.wait().unwrap();
-    assert!((later.len() as i64 / 8 - 48 * 2_500).abs() < 48 * 150, "{} frames", later.len() / 8);
+    // from a later point: the same sound from there on
+    let later = Mix::new(seq.view(), RATE).unwrap().unwrap().render(1_500, 48 * 2_500);
+    let from = 48 * 1_500 * 2;
+    let worst = later.iter().zip(&mixed[from..]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(later.len() == mixed.len() - from && worst < 1e-4, "{} frames, {worst} apart", later.len() / 2);
 
     // a cleaned voice is made once, as long as the original, and then mixed instead
     seq.clip_mut(sound_clip).unwrap().voice = Some(VoiceClean::default());
-    assert_eq!(sound::sounds_to_make(seq.view()).len(), 1);
+    let jobs = sound::sounds_to_make(seq.view());
+    assert_eq!(jobs.len(), 1);
+    // (the cache is set once a run: whichever test set it first)
+    let made = jobs[0].out();
+    assert!(made.starts_with(sound::cache()), "{}", made.display());
     sound::prepare(seq.view()).unwrap();
     assert!(sound::sounds_to_make(seq.view()).is_empty());
-    let (inputs, _) = sound::mix_of(seq.view());
-    // (the cache is set once a run: whichever test set it first)
-    assert!(inputs[0].starts_with(sound::cache()), "{inputs:?}");
-    let cleaned = sound::decode(&inputs[0], 48_000, 2).unwrap();
+    let cleaned = sound::decode(&made, 48_000, 2).unwrap();
     assert!((cleaned.len() as i64 - full.len() as i64).abs() < 48 * 2 * 30, "{} vs {}", cleaned.len(), full.len());
     // waveforms
     let p = sound::peaks(&toned).unwrap();
@@ -283,10 +236,11 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
 fn proxies_and_filmstrips() {
     let dir = tempfile::tempdir().unwrap();
     crate::sound_cache();
-    let Some(big) = lavfi(dir.path(), "big.mp4", "testsrc2=s=2560x1440:r=30:d=3") else {
-        eprintln!("FFmpeg isn't installed; skipping");
+    if !cfg!(any(target_os = "macos", windows)) {
+        eprintln!("no HEVC encoder for proxies on this platform; skipping");
         return;
-    };
+    }
+    let Some(big) = moving_card(dir.path(), "big.mp4", (2560, 1440), 10, 3) else { return };
     let mut seq_project = Project::new("", (1920, 1080), 30);
     let m = seq_project.add_media(Media::from_file(&big).unwrap());
     assert!(seq_project.proxies_missing().is_empty(), "only media on the timeline");
@@ -295,7 +249,7 @@ fn proxies_and_filmstrips() {
     assert_eq!(missing.len(), 1);
     let medium = &missing[0];
     let mut steps = 0;
-    media::make_proxy(&medium.path, &medium.proxy_path(), medium.duration_ms, |_| {
+    lightair_render::proxy::make_proxy(&medium.path, &medium.proxy_path(), medium.duration_ms, |_| {
         steps += 1;
         true
     })
@@ -341,34 +295,9 @@ fn proxies_and_filmstrips() {
 
 #[test]
 fn music_ducks_under_voices() {
-    use lightair_render::sound;
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let tone = |name: &str, f: u32, d: u32| {
-        let p = dir.path().join(name);
-        assert!(
-            Command::new(&ff)
-                .args([
-                    "-v",
-                    "error",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("sine=frequency={f}:duration={d}:sample_rate=48000")
-                ])
-                .arg(&p)
-                .status()
-                .unwrap()
-                .success()
-        );
-        p
-    };
     crate::sound_cache();
-    let (voice, music) = (tone("voice.wav", 300, 2), tone("music.wav", 800, 6));
+    let (voice, music) = (tone(dir.path(), "voice.wav", 300.0, 2.0), tone(dir.path(), "music.wav", 800.0, 6.0));
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
     let v = seq.add_media(Media::from_file(&voice).unwrap());
@@ -377,16 +306,9 @@ fn music_ducks_under_voices() {
     let bed = seq.place(m, 0, None).unwrap();
     let media = seq.media.clone();
     let level = |seq: &Sequence, a: u64, b: u64| {
-        let mut child = sound::stream(SeqRef::new(&media, seq), 0, 48_000).unwrap().unwrap();
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut bytes).unwrap();
-        child.wait().unwrap();
-        let s: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        assert!(
-            (s.len() as i64 / 2 - 48 * 6_000).abs() < 48 * 100,
-            "the music carries on to its end: {} frames",
-            s.len() / 2
-        );
+        let s = mixed(SeqRef::new(&media, seq));
+        assert_eq!(s.len() / 2, 48 * 6_000, "as long as the music");
+        assert!(s[2 * 48 * 5_900..].iter().any(|v| v.abs() > 0.01), "the music carries on to its end",);
         // the music's own frequency, by its energy against the voice: a band-pass by ear is too
         // much here, so its loudness while it's alone and while the voice sounds is compared
         let f = |ms: u64| (ms * 48) as usize * 2;
@@ -409,10 +331,7 @@ fn music_ducks_under_voices() {
 #[test]
 fn scrubbing_back_gives_the_frames_a_fresh_read_does() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(src) = lavfi(dir.path(), "count.mp4", "testsrc2=s=320x180:r=30:d=4") else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
+    let Some(src) = moving_card(dir.path(), "count.mp4", (320, 180), 30, 4) else { return };
     let fresh = |ms: u64| media::Stream::new(&src, (320, 180), 30.0).frame(ms).unwrap().to_vec();
     let mut s = media::Stream::new(&src, (320, 180), 30.0);
     s.frame(3_000).unwrap();
@@ -428,23 +347,13 @@ fn a_take_comes_as_its_parts() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("Take.lightair-take");
     std::fs::create_dir_all(&folder).unwrap();
-    let (Some(_), Some(_)) = (
-        lavfi(&folder, "screen.mp4", "color=c=red:s=640x360:r=30:d=2"),
-        lavfi(&folder, "camera.mp4", "color=c=blue:s=320x180:r=30:d=2"),
-    ) else {
-        eprintln!("FFmpeg isn't installed; skipping");
+    let (Some(_), Some(_)) =
+        (solid(&folder, "screen.mp4", (640, 360), RED, 2), solid(&folder, "camera.mp4", (320, 180), BLUE, 2))
+    else {
         return;
     };
-    let ff = media::ffmpeg().unwrap();
     for name in ["Audio - Mic.wav", "Audio - Desktop audio.wav"] {
-        assert!(
-            Command::new(&ff)
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
-                .arg(folder.join(name))
-                .status()
-                .unwrap()
-                .success()
-        );
+        tone(&folder, name, 440.0, 2.0);
     }
     std::fs::write(
         folder.join("take.json"),
@@ -477,27 +386,9 @@ fn a_takes_scene_comes_back_as_layers_where_they_were() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("Take.lightair-take");
     std::fs::create_dir_all(folder.join("layers")).unwrap();
-    let Some(_) = lavfi(&folder, "camera.mp4", "color=c=blue:s=640x360:r=30:d=2") else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let ff = media::ffmpeg().unwrap();
-    assert!(
-        Command::new(&ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=yellow:s=200x200", "-frames:v", "1"])
-            .arg(folder.join("layers/0-logo.png"))
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new(&ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
-            .arg(folder.join("Audio - Mic.wav"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(_) = solid(&folder, "camera.mp4", (640, 360), BLUE, 2) else { return };
+    png(&folder.join("layers/0-logo.png"), 200, 200, YELLOW);
+    tone(&folder, "Audio - Mic.wav", 440.0, 2.0);
     let camera = lightair_model::Id::new();
     std::fs::write(
         folder.join("take.json"),
@@ -561,19 +452,8 @@ fn what_was_behind_a_takes_screen_stays_behind_it() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("Studio take.lightair-take");
     std::fs::create_dir_all(folder.join("layers")).unwrap();
-    let Some(_) = lavfi(&folder, "screen.mp4", "color=c=blue:s=640x360:r=30:d=2") else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let ff = media::ffmpeg().unwrap();
-    assert!(
-        Command::new(&ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=yellow:s=200x200", "-frames:v", "1"])
-            .arg(folder.join("layers/0-logo.png"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(_) = solid(&folder, "screen.mp4", (640, 360), BLUE, 2) else { return };
+    png(&folder.join("layers/0-logo.png"), 200, 200, YELLOW);
     let screen = lightair_model::Id::new();
     std::fs::write(
         folder.join("take.json"),
@@ -608,25 +488,15 @@ fn what_was_behind_a_takes_screen_stays_behind_it() {
 fn every_audio_track_of_a_file_is_a_clip_of_its_own() {
     use lightair_render::sound;
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping");
+    // a picture and three sounds: quiet, middling, loud; the first two named
+    let sounds = [
+        Sound { name: Some("Mic"), mono: sine(300.0, 0.125 * 0.1, 2.0, |_| 1.0) },
+        Sound { name: Some("Desktop audio"), mono: sine(500.0, 0.125 * 0.4, 2.0, |_| 1.0) },
+        Sound { name: None, mono: sine(700.0, 0.125 * 0.9, 2.0, |_| 1.0) },
+    ];
+    let Some(file) = video(&dir.path().join("three.mkv"), (320, 180), 30, 60, |_, _, _| GREY, &sounds) else {
         return;
     };
-    // a picture and three sounds: quiet, middling, loud; the first two named
-    let file = dir.path().join("three.mp4");
-    assert!(
-        Command::new(&ff)
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=2"])
-            .args(["-f", "lavfi", "-i", "sine=frequency=300:duration=2,volume=0.1"])
-            .args(["-f", "lavfi", "-i", "sine=frequency=500:duration=2,volume=0.4"])
-            .args(["-f", "lavfi", "-i", "sine=frequency=700:duration=2,volume=0.9"])
-            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-pix_fmt", "yuv420p", "-c:a", "aac"])
-            .args(["-metadata:s:a:0", "handler_name=Mic", "-metadata:s:a:1", "handler_name=Desktop audio"])
-            .arg(&file)
-            .status()
-            .unwrap()
-            .success()
-    );
     let m = Media::from_file(&file).unwrap();
     assert_eq!(m.tracks, ["Mic", "Desktop audio", "Track 3"]);
     let mut seq_project = Project::new("", (320, 180), 30);
@@ -652,11 +522,7 @@ fn every_audio_track_of_a_file_is_a_clip_of_its_own() {
     // each plays its own track: alone, each is as loud as its track
     let media = seq.media.clone();
     let level = |seq: &Sequence| {
-        let mut child = sound::stream(SeqRef::new(&media, seq), 0, 48_000).unwrap().unwrap();
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut bytes).unwrap();
-        child.wait().unwrap();
-        let s: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let s = mixed(SeqRef::new(&media, seq));
         s[48 * 2 * 500..48 * 2 * 1500].iter().step_by(2).fold(0f32, |m, v| m.max(v.abs()))
     };
     let mut levels = Vec::new();
@@ -681,28 +547,13 @@ fn a_clips_waveform_is_what_it_plays() {
     use lightair_render::sequence::Clip;
     use lightair_render::sound;
     let dir = tempfile::tempdir().unwrap();
-    let Ok(ff) = media::ffmpeg() else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
     // a studio_take's two stems: a quiet voice for the first second, loud desktop sound the next
-    let make = |name: &str, filter: &str| {
-        let p = dir.path().join(name);
-        assert!(
-            Command::new(&ff)
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i", filter])
-                .arg(&p)
-                .status()
-                .unwrap()
-                .success()
-        );
-        p
-    };
-    let mic = make("Audio - Mic.wav", "sine=frequency=300:duration=2,volume='if(lt(t,1),0.8,0.05)':eval=frame");
-    let desktop =
-        make("Audio - Desktop audio.wav", "sine=frequency=700:duration=2,volume='if(lt(t,1),0,1)':eval=frame");
+    let mic_sound = sine(300.0, 0.125, 2.0, |t| if t < 1.0 { 0.8 } else { 0.05 });
+    let desktop_sound = sine(700.0, 0.125, 2.0, |t| if t < 1.0 { 0.0 } else { 1.0 });
+    let mic = wav(dir.path(), "Audio - Mic.wav", &mic_sound);
+    let desktop = wav(dir.path(), "Audio - Desktop audio.wav", &desktop_sound);
     // an old-style studio_take clip: one picture playing both stems
-    let video = lavfi(dir.path(), "camera.mp4", "color=c=gray:s=320x180:r=30:d=2").unwrap();
+    let Some(video) = solid(dir.path(), "camera.mp4", (320, 180), GREY, 2) else { return };
     let mut m = Media::from_file(&video).unwrap();
     m.audio = vec![mic.clone(), desktop.clone()];
     let mut seq_project = Project::new("", (320, 180), 30);
@@ -720,19 +571,8 @@ fn a_clips_waveform_is_what_it_plays() {
     assert!(at(&both, 1.5) > 0.1, "the two together aren't: {}", at(&both, 1.5));
     assert!(at(&both, 0.5) > 0.09, "and loud in the first second: {}", at(&both, 0.5));
     // as the mix itself is
-    let mixed = dir.path().join("mix.wav");
-    assert!(
-        Command::new(&ff)
-            .args(["-v", "error", "-y", "-i"])
-            .arg(&mic)
-            .arg("-i")
-            .arg(&desktop)
-            .args(["-filter_complex", "amix=inputs=2:normalize=0"])
-            .arg(&mixed)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let sum: Vec<f32> = mic_sound.iter().zip(&desktop_sound).map(|(a, b)| a + b).collect();
+    let mixed = wav(dir.path(), "mix.wav", &sum);
     let pmix = sound::peaks(&mixed).unwrap();
     for s in [0.5, 1.5] {
         assert!((at(&pmix, s) - at(&both, s)).abs() < 0.03, "at {s} s: {} vs {}", at(&pmix, s), at(&both, s));
@@ -745,10 +585,7 @@ fn a_takes_zooms_from_the_zoom_track_show() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("Take.lightair-take");
     std::fs::create_dir_all(&folder).unwrap();
-    let Some(_) = lavfi(&folder, "screen.mp4", "testsrc2=size=640x360:rate=30:duration=3") else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
+    let Some(_) = moving_card(&folder, "screen.mp4", (640, 360), 30, 3) else { return };
     std::fs::write(
         folder.join("take.json"),
         r#"{"duration_ms":3000,"video":[{"name":"Screen","file":"screen.mp4"}],"audio":[]}"#,
@@ -796,12 +633,7 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
     use lightair_render::sequence::{ShapeKind, ShapeStyle};
     let dir = tempfile::tempdir().unwrap();
     // left half red, right half blue
-    let Some(file) =
-        lavfi(dir.path(), "halves.mp4", "color=c=red:s=320x180:d=3[a];color=c=blue:s=320x180:d=3[b];[a][b]hstack")
-    else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
+    let Some(file) = halves(dir.path(), "halves.mp4", (640, 180), RED, BLUE, 3) else { return };
     let mut seq_project = Project::new("", (640, 180), 30);
     let mut seq = seq_project.first_mut();
     let id = seq.add_media(Media::from_file(&file).unwrap());
@@ -848,10 +680,7 @@ fn a_takes_own_zooms_move_onto_the_zoom_track() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("Take.lightair-take");
     std::fs::create_dir_all(&folder).unwrap();
-    let Some(_) = lavfi(&folder, "screen.mp4", "testsrc2=size=640x360:rate=30:duration=3") else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
+    let Some(_) = moving_card(&folder, "screen.mp4", (640, 360), 30, 3) else { return };
     std::fs::write(
         folder.join("take.json"),
         r#"{"duration_ms":3000,"video":[{"name":"Screen","file":"screen.mp4"}],"audio":[]}"#,
@@ -877,24 +706,8 @@ fn a_phones_portrait_video_is_shown_upright() {
     // stored on its side (640×360: red left, blue right) with a quarter turn to show it by, as a
     // phone records portrait video
     let dir = tempfile::tempdir().unwrap();
-    let Some(stored) =
-        lavfi(dir.path(), "stored.mp4", "color=c=red:s=320x360:d=1[a];color=c=blue:s=320x360:d=1[b];[a][b]hstack")
-    else {
-        eprintln!("FFmpeg isn't installed; skipping");
-        return;
-    };
-    let portrait = dir.path().join("portrait.mp4");
-    let ff = media::ffmpeg().unwrap();
-    assert!(
-        Command::new(ff)
-            .args(["-v", "error", "-y", "-display_rotation:v:0", "90", "-i"])
-            .arg(&stored)
-            .args(["-c", "copy"])
-            .arg(&portrait)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let Some(stored) = halves(dir.path(), "stored.mp4", (640, 360), RED, BLUE, 1) else { return };
+    let portrait = crate::readback::turned(&stored, 90, "portrait.mp4");
     // its size as shown
     let m = Media::from_file(&portrait).unwrap();
     assert_eq!((m.width, m.height), (360, 640));
