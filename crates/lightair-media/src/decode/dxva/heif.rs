@@ -413,7 +413,9 @@ pub fn parse(file: &[u8]) -> Result<HeifImage> {
                 rows: lay.rows,
                 tile_size,
                 size,
-                premultiplied: refs_of(b"prem", id).contains(&primary),
+                // `prem` runs from the colour item to the alpha item; files that put it the other
+                // way round are read the same
+                premultiplied: refs_of(b"prem", primary).contains(&id) || refs_of(b"prem", id).contains(&primary),
             });
         }
     }
