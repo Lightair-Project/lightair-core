@@ -232,6 +232,60 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
     assert!((p.len() as i64 - 400).abs() < 5 && p[200] > 0.05, "{}", p.len());
 }
 
+/// A voice-like sound with noise under it: a 150 Hz tone with harmonics, switched on and off
+/// like syllables, over a steady hiss from a fixed generator. Mono at [`RATE`].
+fn noisy_voice(secs: f32) -> Vec<f32> {
+    let mut seed = 0x2545_f491_u32;
+    let mut hiss = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+    };
+    let voice = |t: f32| {
+        let on = if (t * 3.0).fract() < 0.7 { 1.0 } else { 0.0 };
+        let w = t * 150.0 * std::f32::consts::TAU;
+        on * 0.2 * (w.sin() + 0.5 * (2.0 * w).sin() + 0.25 * (3.0 * w).sin())
+    };
+    (0..(secs * RATE as f32) as usize).map(|i| voice(i as f32 / RATE as f32) + 0.05 * hiss()).collect()
+}
+
+#[test]
+fn a_cleaned_voice_is_what_the_mix_plays_instead_of_the_original() {
+    use lightair_render::sequence::VoiceClean;
+    use lightair_render::sound;
+    let dir = tempfile::tempdir().unwrap();
+    crate::sound_cache();
+    let original = wav(dir.path(), "voice.wav", &noisy_voice(3.0));
+    let mut seq_project = Project::new("", (640, 360), 30);
+    let mut seq = seq_project.first_mut();
+    let m = seq.add_media(Media::from_file(&original).unwrap());
+    let clip = seq.append(m).unwrap();
+
+    let before = mixed(seq.view());
+    let plain = sound::decode(&original, 48_000, 2).unwrap();
+    let worst = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert_eq!(before.len(), plain.len());
+    assert!(worst(&before, &plain) < 1e-3, "without clean-up the mix plays the file as it is");
+
+    seq.clip_mut(clip).unwrap().voice = Some(VoiceClean { amount: 1.0, ..VoiceClean::default() });
+    let jobs = sound::sounds_to_make(seq.view());
+    assert_eq!(jobs.len(), 1);
+    let made = jobs[0].out();
+    sound::prepare(seq.view()).unwrap();
+    let cleaned = sound::decode(&made, 48_000, 2).unwrap();
+    assert_eq!(cleaned.len(), plain.len(), "as long as the original");
+    // the clean-up did something audible, or the comparison below would prove nothing
+    let from = 48_000 * 2 / 2;
+    let to = 48_000 * 2 * 5 / 2;
+    assert!(worst(&cleaned[from..to], &plain[from..to]) > 0.01, "the cleaned file differs from the original");
+
+    let after = mixed(seq.view());
+    assert_eq!(after.len(), cleaned.len());
+    let (near_cleaned, near_original) =
+        (worst(&after[from..to], &cleaned[from..to]), worst(&after[from..to], &plain[from..to]));
+    assert!(near_cleaned < 1e-3, "the mix plays the cleaned file: {near_cleaned} apart");
+    assert!(near_original > 0.01, "and not the original: {near_original} apart");
+}
+
 #[test]
 fn proxies_and_filmstrips() {
     let dir = tempfile::tempdir().unwrap();
