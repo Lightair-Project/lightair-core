@@ -967,9 +967,10 @@ impl Nvenc {
         let out_depth = if plan.ten_bit { 10 } else { 8 };
         let in_depth = if plan.input_ten_bit { 10 } else { 8 };
         let v = plan.vui;
-        // a live stream's CBR is padded up to its rate (what platforms expect); recordings and
-        // exports aren't
-        let filler = plan.purpose == tuning::Use::Live && plan.rate.is_cbr();
+        // a stream's CBR is padded up to its rate (what platforms expect), B-frames or not (the
+        // desktop streams with them over RTMP: the plan's purpose is then Recording); recordings
+        // (VBR) and exports aren't
+        let filler = plan.purpose != tuning::Use::Export && plan.rate.is_cbr();
         // SAFETY: the union member written is the one for the codec being configured
         unsafe {
             match plan.codec {
