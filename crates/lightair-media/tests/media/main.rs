@@ -10,6 +10,7 @@ mod audio_files;
 mod clips;
 mod damage;
 mod decoders;
+mod dxva;
 mod headers;
 mod mkv;
 mod mp4;

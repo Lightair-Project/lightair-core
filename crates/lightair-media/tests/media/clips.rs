@@ -83,11 +83,15 @@ pub struct Spec {
     pub alpha: bool,
     /// Look-ahead and hidden reference frames (VP9), or a hierarchy of frames (AV1).
     pub reorder: bool,
+    /// SVT-AV1's film-grain strength (0: none).
+    pub film_grain: u32,
+    /// Pseudo-random luma noise of up to this many steps (8-bit), for streams with grain.
+    pub noise: u16,
 }
 
 impl Spec {
     pub fn new(frames: usize, gop: u32) -> Spec {
-        Spec { w: 160, h: 96, frames, gop, depth: 8, alpha: false, reorder: true }
+        Spec { w: 160, h: 96, frames, gop, depth: 8, alpha: false, reorder: true, film_grain: 0, noise: 0 }
     }
 }
 
@@ -177,9 +181,10 @@ pub fn av1(dir: &Path, name: &str, s: &Spec) -> Option<Clip> {
         return None;
     }
     let got: Packets = Arc::default();
-    let options = av1::Options { speed: 10, threads: 1, ..Default::default() };
+    let options = av1::Options { speed: 10, threads: 1, film_grain: s.film_grain, ..Default::default() };
     let enc = av1::Encoder::new(settings(VideoCodec::Av1, s), options, sink(&got)).ok()?;
-    let source: Vec<Picture> = (0..s.frames).map(|i| picture(i, s.w, s.h, s.depth, false)).collect();
+    let source: Vec<Picture> =
+        (0..s.frames).map(|i| picture(i, s.w, s.h, s.depth, false)).map(|p| noisy(p, s.noise)).collect();
     for (i, p) in source.iter().enumerate() {
         let pts = i as i64 * FRAME_NS;
         if s.depth > 8 {
@@ -290,4 +295,20 @@ pub fn which(img: &CpuImage, depth: u8) -> usize {
 pub fn mean_diff(a: &[u16], b: &[u16]) -> f64 {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(&x, &y)| (x as f64 - y as f64).abs()).sum::<f64>() / a.len() as f64
+}
+
+/// The picture with `amount` steps of pseudo-random noise on its luma (none when 0).
+fn noisy(mut p: Picture, amount: u16) -> Picture {
+    if amount == 0 {
+        return p;
+    }
+    let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ p.y[0] as u64;
+    for v in p.y.iter_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let n = (seed >> 33) as u16 % (2 * amount + 1);
+        *v = (*v + n).saturating_sub(amount).min(255);
+    }
+    p
 }
