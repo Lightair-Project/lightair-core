@@ -441,6 +441,8 @@ struct Client {
     our_ssrc: u32,
     /// Sound and pictures lined up by sender reports.
     aligned_by_reports: bool,
+    /// When the tracks were lined up: the pictures' time 0.
+    lined_at: Instant,
     ended: bool,
 }
 
@@ -463,6 +465,7 @@ impl Client {
             last_report: Instant::now(),
             our_ssrc: seed ^ 0x5a5a_1234,
             aligned_by_reports: false,
+            lined_at: Instant::now(),
             ended: false,
         }
     }
@@ -829,6 +832,7 @@ impl Client {
     /// Time 0 of each track: the same instant for all, by sender reports, else `RTP-Info`, else
     /// each track's first unit.
     fn line_up(&mut self) {
+        self.lined_at = Instant::now();
         let firsts: Vec<Option<i64>> = self.tracks.iter().map(|t| t.dep.out.front().map(|u| u.ts)).collect();
         if self.tracks.iter().all(|t| t.sr.is_some()) && firsts.iter().all(Option::is_some) {
             // the earliest first unit's wall-clock time is 0
@@ -947,12 +951,41 @@ impl Client {
         Ok(())
     }
 
+    /// A track that had no unit when the tracks were lined up (sound that starts after the first
+    /// picture) takes its time 0 from its first unit: by `RTP-Info` when every track has one,
+    /// else by sender reports onto a track that has a base, else by the unit's arrival, as if its
+    /// first unit were due that long after the pictures began.
+    fn base_late_tracks(&mut self) {
+        for i in 0..self.tracks.len() {
+            if self.tracks[i].base.is_some() {
+                continue;
+            }
+            let Some(first) = self.tracks[i].dep.out.front().map(|u| u.ts) else { continue };
+            let clock = self.tracks[i].media.clock.max(1) as i128;
+            let reference = self.tracks.iter().find(|r| r.base.is_some() && r.sr.is_some());
+            let all_info = self.tracks.iter().all(|t| t.rtptime.is_some());
+            let base = if all_info && self.tracks.iter().any(|t| t.base.is_some()) {
+                let rtptime = self.tracks[i].rtptime.expect("all");
+                first + (rtptime.wrapping_sub(first as u32) as i32) as i64
+            } else if let (Some(r), Some((ntp, rtp))) = (reference, self.tracks[i].sr) {
+                let (rntp, rrtp) = r.sr.expect("found with one");
+                let rclock = r.media.clock.max(1) as i128;
+                let zero = rntp + (r.base.expect("found with one") - rrtp) as i128 * 1_000_000_000 / rclock;
+                rtp + ((zero - ntp) * clock / 1_000_000_000) as i64
+            } else {
+                let elapsed = self.lined_at.elapsed().as_nanos() as i128;
+                first - (elapsed * clock / 1_000_000_000) as i64
+            };
+            self.tracks[i].base = Some(base);
+        }
+    }
+
     /// The units each track has put together, as packets on the queue.
     fn drain(&mut self) {
         self.check_alignment();
+        self.base_late_tracks();
         for t in &mut self.tracks {
             let (Some(index), Some(base)) = (t.index, t.base) else {
-                t.dep.out.clear();
                 continue;
             };
             while let Some(u) = t.dep.out.pop_front() {
