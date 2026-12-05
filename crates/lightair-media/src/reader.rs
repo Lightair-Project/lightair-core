@@ -897,9 +897,10 @@ impl Paced {
 /// Frames for a clock: a live source's media played in real time from when it was (re)started,
 /// at a speed, looping or not.
 ///
-/// Looping is seamless: a second before the end, a second cursor starts decoding the start, and
-/// the next round's first frame is ready when it's due. The two cursors take turns, each
-/// keeping its decoder.
+/// Looping is seamless: a second before the end, a second cursor is made on a thread of its
+/// own and starts decoding the start, so the next round's first frame is ready when it's due.
+/// The cursor of the round just ended is let go at once (a decoder and its pictures kept idle
+/// for the rest of the round would double what a looping source holds).
 pub struct RealTime {
     video: Video,
     /// The clock's time (ns) at which the media's start is shown.
@@ -911,8 +912,10 @@ pub struct RealTime {
     round: i64,
     /// The cursor for the next round, decoding its start (looping, near the end).
     next: Option<Video>,
-    /// The last round's cursor, idle until it's the next round's.
-    spare: Option<Video>,
+    /// The next round's cursor being made (opened and started) on a thread of its own.
+    making: Option<mpsc::Receiver<Option<Video>>>,
+    /// The round the next cursor was last tried for (once each).
+    tried: Option<i64>,
 }
 
 /// How long before a looping file's end the next round starts decoding.
@@ -935,7 +938,8 @@ impl RealTime {
             duration_ns,
             round: 0,
             next: None,
-            spare: None,
+            making: None,
+            tried: None,
         }
     }
 
@@ -959,6 +963,16 @@ impl RealTime {
 
     pub fn set_looping(&mut self, looping: bool) {
         self.looping = looping;
+    }
+
+    /// Takes the next round's cursor once it's been made.
+    fn collect_next(&mut self) {
+        if let Some(rx) = &self.making
+            && let Ok(made) = rx.try_recv()
+        {
+            self.making = None;
+            self.next = made;
+        }
     }
 
     /// The media's length the clock loops over (0: not known).
@@ -1015,6 +1029,7 @@ impl RealTime {
             let round = self.played_ns(clock_ns).div_euclid(self.duration_ns);
             if round != self.round {
                 // the next round: from the cursor that has been decoding its start (else a seek)
+                self.collect_next();
                 if round == self.round + 1
                     && let Some(next) = self.next.take()
                 {
@@ -1023,20 +1038,35 @@ impl RealTime {
                     if let Some(w) = last.worker.as_mut() {
                         w.latest = None;
                     }
-                    self.spare = Some(last);
+                    drop(last);
                 }
-                if let Some(next) = self.next.take() {
-                    self.spare = Some(next);
-                }
+                self.next = None;
+                self.making = None;
                 self.round = round;
             }
-            if self.next.is_none() && self.duration_ns - t <= LOOP_LEAD_NS.min(self.duration_ns / 2) {
-                let mut next = self.spare.take().unwrap_or_else(|| self.video.twin());
-                match next.prepare_ns(0) {
-                    Ok(()) => self.next = Some(next),
-                    Err(e) => tracing::debug!("the next round can't start decoding early: {e}"),
+            if self.next.is_none()
+                && self.making.is_none()
+                && self.tried != Some(round)
+                && self.duration_ns - t <= LOOP_LEAD_NS.min(self.duration_ns / 2)
+            {
+                self.tried = Some(round);
+                let mut next = self.video.twin();
+                let (tx, rx) = mpsc::channel();
+                let spawned = std::thread::Builder::new().name("lightair-media loop".into()).spawn(move || {
+                    let made = match next.prepare_ns(0) {
+                        Ok(()) => Some(next),
+                        Err(e) => {
+                            tracing::debug!("the next round can't start decoding early: {e}");
+                            None
+                        }
+                    };
+                    let _ = tx.send(made);
+                });
+                if spawned.is_ok() {
+                    self.making = Some(rx);
                 }
             }
+            self.collect_next();
         }
         self.video.frame_at_ns(t)
     }

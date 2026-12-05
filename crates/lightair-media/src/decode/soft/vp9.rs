@@ -12,6 +12,7 @@
 //! colour's is fitted to it, the rare case).
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use lightair_vpx::{Codec as VpxCodec, Decoder, DecoderConfig, Picture};
@@ -40,10 +41,15 @@ pub fn decoder_with_threads(
         return Err(Error::NoDecoder(track.codec.name()));
     }
     let mut config = DecoderConfig::new(codec);
-    if let Some(t) = threads {
-        config.threads = t;
-    }
     let colour = track.video.as_ref().map(|v| v.colour).unwrap_or_default();
+    match threads {
+        Some(t) => config.threads = t,
+        None => {
+            if let Some(v) = &track.video {
+                config.threads = config.threads.min(threads_for(v.width as u64 * v.height as u64));
+            }
+        }
+    }
     Ok(Box::new(VpxDecoder {
         name: if codec == VpxCodec::Vp8 { "libvpx VP8" } else { "libvpx VP9" },
         config,
@@ -52,7 +58,21 @@ pub fn decoder_with_threads(
         track_colour: colour,
         keep_depth: options.keep_depth,
         out: VecDeque::new(),
+        pool: PlanePool::default(),
     }))
+}
+
+/// Worker threads worth having for a picture of `pixels`: libvpx's thread hand-offs cost more
+/// than they save on a picture up to 1080p (a 1080p60 stream with alpha took about 60 % more
+/// CPU on 14 threads than on one, and each thread holds its own buffers), and they pay off
+/// from there on.
+fn threads_for(pixels: u64) -> u32 {
+    match pixels {
+        0..=2_300_000 => 1,
+        2_300_001..=4_200_000 => 2,
+        4_200_001..=9_000_000 => 4,
+        _ => 8,
+    }
 }
 
 fn new_decoder(config: DecoderConfig) -> Result<Decoder> {
@@ -68,6 +88,8 @@ struct VpxDecoder {
     track_colour: Colour,
     keep_depth: bool,
     out: VecDeque<VideoFrame>,
+    /// Plane buffers of pictures that have been let go, written again by the next pictures.
+    pool: PlanePool,
 }
 
 impl VideoDecoder for VpxDecoder {
@@ -94,7 +116,7 @@ impl VideoDecoder for VpxDecoder {
             _ => None,
         };
         while let Some(picture) = self.colour_decoder.next_picture() {
-            let image = convert(&picture, alpha.as_ref(), self.track_colour, self.keep_depth);
+            let image = convert(&picture, alpha.as_ref(), self.track_colour, self.keep_depth, &self.pool);
             self.out.push_back(VideoFrame { pts: packet.pts, duration: packet.duration, image });
         }
         Ok(())
@@ -138,7 +160,13 @@ fn colour_of(picture: &Picture<'_>, track: Colour) -> Colour {
 
 /// Copies a libvpx picture into Lightair's, with the alpha picture's luma as a fourth plane when
 /// there is one.
-fn convert(picture: &Picture<'_>, alpha: Option<&Picture<'_>>, track: Colour, keep_depth: bool) -> Image {
+fn convert(
+    picture: &Picture<'_>,
+    alpha: Option<&Picture<'_>>,
+    track: Colour,
+    keep_depth: bool,
+    pool: &PlanePool,
+) -> Image {
     let (w, h) = (picture.width() as usize, picture.height() as usize);
     let src_depth = picture.bit_depth();
     let out_depth = if keep_depth { src_depth } else { 8 };
@@ -147,7 +175,7 @@ fn convert(picture: &Picture<'_>, alpha: Option<&Picture<'_>>, track: Colour, ke
     let mut planes: Vec<Plane> = (0..3)
         .map(|p| {
             if out_depth == src_depth {
-                return copy_plane(picture, p);
+                return copy_plane(picture, p, pool);
             }
             let (samples, cols, rows) = read(picture, p);
             pack(&samples, cols, rows, src_depth, out_depth)
@@ -155,7 +183,7 @@ fn convert(picture: &Picture<'_>, alpha: Option<&Picture<'_>>, track: Colour, ke
         .collect();
     let format = match alpha {
         Some(alpha) => {
-            planes.push(alpha_plane(alpha, w, h, out_depth));
+            planes.push(alpha_plane(alpha, w, h, out_depth, pool));
             PixelFormat::YuvaPlanar { depth: out_depth, chroma_shift: shift }
         }
         None => PixelFormat::Yuv { depth: out_depth, chroma_shift: shift },
@@ -165,6 +193,56 @@ fn convert(picture: &Picture<'_>, alpha: Option<&Picture<'_>>, track: Colour, ke
         colour,
         width: w as u32,
         height: h as u32,
+    }
+}
+
+/// The buffers behind a decoder's planes. A 1080p60 stream makes about 300 MB of planes a
+/// second; allocating each afresh left the allocator's free lists holding dozens of megabytes,
+/// so a plane's buffer goes back here when its last picture is let go.
+#[derive(Clone, Default)]
+struct PlanePool(Arc<Mutex<Vec<Vec<u8>>>>);
+
+/// The most idle buffers kept (a picture has up to four planes, and a few are in flight).
+const POOL_KEEPS: usize = 24;
+
+impl PlanePool {
+    /// An empty buffer with room for `len` bytes.
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut idle = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match idle.iter().position(|b| b.capacity() == len) {
+            Some(i) => {
+                let mut b = idle.swap_remove(i);
+                b.clear();
+                b
+            }
+            None => Vec::with_capacity(len),
+        }
+    }
+
+    /// `buffer` as plane data that comes back to the pool when it's let go.
+    fn share(&self, buffer: Vec<u8>) -> Bytes {
+        Bytes::from_owner(Pooled { data: buffer, pool: self.0.clone() })
+    }
+}
+
+struct Pooled {
+    data: Vec<u8>,
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsRef<[u8]> for Pooled {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let data = std::mem::take(&mut self.data);
+        let mut idle = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < POOL_KEEPS {
+            idle.push(data);
+        }
     }
 }
 
@@ -186,16 +264,16 @@ fn read(picture: &Picture<'_>, plane: usize) -> (Vec<u16>, usize, usize) {
 }
 
 /// A plane's rows copied as they are into a tightly packed plane (no change of depth).
-fn copy_plane(picture: &Picture<'_>, index: usize) -> Plane {
+fn copy_plane(picture: &Picture<'_>, index: usize, pool: &PlanePool) -> Plane {
     let (data, stride) = picture.plane(index);
     let (sx, sy) = if index == 0 { (0, 0) } else { picture.chroma_shift() };
     let row_bytes = (picture.width() as usize).div_ceil(1 << sx) * picture.sample_bytes();
     let rows = (picture.height() as usize).div_ceil(1 << sy);
-    let mut out = Vec::with_capacity(row_bytes * rows);
+    let mut out = pool.take(row_bytes * rows);
     for r in 0..rows {
         out.extend_from_slice(&data[r * stride..r * stride + row_bytes]);
     }
-    Plane { data: Bytes::from(out), stride: row_bytes }
+    Plane { data: pool.share(out), stride: row_bytes }
 }
 
 /// Samples to a plane of `out_depth` bits (one byte each, or two little-endian), rescaling when
@@ -218,12 +296,12 @@ fn pack(samples: &[u16], cols: usize, rows: usize, src_depth: u8, out_depth: u8)
 /// The alpha picture's luma as a plane of the colour's size (`w`×`h`) and depth `out_depth`:
 /// copied as it is when it matches (the usual case), else fitted (a missing row or column
 /// opaque, the samples rescaled by the full-range ratio).
-fn alpha_plane(alpha: &Picture<'_>, w: usize, h: usize, out_depth: u8) -> Plane {
+fn alpha_plane(alpha: &Picture<'_>, w: usize, h: usize, out_depth: u8, pool: &PlanePool) -> Plane {
     let (aw, ah) = (alpha.width() as usize, alpha.height() as usize);
     let depth = alpha.bit_depth();
     let out_bytes = if out_depth > 8 { 2 } else { 1 };
     if (aw, ah) == (w, h) && depth == out_depth && alpha.sample_bytes() == out_bytes {
-        return copy_plane(alpha, 0);
+        return copy_plane(alpha, 0, pool);
     }
     let (data, stride) = alpha.plane(0);
     let wide = alpha.sample_bytes() == 2;
