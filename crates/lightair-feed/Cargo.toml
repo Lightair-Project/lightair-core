@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The FFmpeg comparison tests (`ffmpeg` and `ffprobe` on the PATH: FFmpeg's encoders make
+# material, its decoder reads the transport stream, its RTMP server takes a publish); off by
+# default, so `cargo test` never needs FFmpeg. Enables nothing in the crate itself.
+ffmpeg-oracle = []
+
 [dependencies]
 tracing.workspace = true
 parking_lot = "0.12"
@@ -27,3 +33,11 @@ libc = "0.2"
 
 [dev-dependencies]
 srt-protocol = "0.4.4"
+# what arrived, read back and decoded by Lightair's own reader
+lightair-media = { path = "../lightair-media" }
+
+# the tests' material: Apple's encoders, fed from CoreVideo pixel buffers
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+lightair-encode = { path = "../lightair-encode" }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }

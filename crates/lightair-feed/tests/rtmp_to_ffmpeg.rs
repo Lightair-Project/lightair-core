@@ -1,12 +1,14 @@
-//! The RTMP output into ffmpeg's own RTMP server: the publish handshake, H.264 and AAC
-//! in FLV tags, and a file ffprobe reads back with both streams.
+//! The RTMP output into FFmpeg's own RTMP server: the publish handshake, H.264 and AAC in FLV
+//! tags, and a file ffprobe reads back with both streams. The comparison job's (`ffmpeg-oracle`).
+#![cfg(feature = "ffmpeg-oracle")]
 
 mod common;
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{ffmpeg, material, probe, scratch};
+use common::oracle::{material, probe, tool};
+use common::scratch;
 use lightair_feed::ts::split_nals;
 use lightair_feed::{NalFormat, RtmpSender, RtmpTarget, VideoCodec};
 
@@ -23,15 +25,11 @@ fn the_sequence_header_follows_parameter_sets_that_come_after_connecting() {
 }
 
 fn publish(late_config: bool) {
-    if !ffmpeg() {
-        eprintln!("no ffmpeg: skipped");
-        return;
-    }
-    let (video, audio) = material(VideoCodec::H264, "rtmp");
+    let common::Material { units: video, sounds: audio, .. } = material(VideoCodec::H264, "rtmp");
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let out = scratch(if late_config { "rtmp-received-late.flv" } else { "rtmp-received.flv" });
     let _ = std::fs::remove_file(&out);
-    let mut server = Command::new("ffmpeg")
+    let mut server = Command::new(tool("ffmpeg"))
         .args([
             "-hide_banner",
             "-loglevel",

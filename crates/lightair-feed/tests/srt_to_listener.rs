@@ -1,7 +1,7 @@
 //! The feed over real SRT: an srt-tokio listener stands in for the desktop's Phone camera layer
 //! (it checks the stream id and the passphrase, as the desktop will), the feed sends two seconds
-//! of ffmpeg's H.264 and AAC at the pace a camera would, and ffprobe counts what arrived. A
-//! wrong passphrase doesn't get in. Skipped where ffmpeg isn't installed.
+//! of H.264 and AAC from Apple's encoders (macOS) at the pace a camera would, and Lightair's
+//! reader counts what arrived. A wrong passphrase doesn't get in.
 
 mod common;
 
@@ -9,7 +9,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{ffmpeg, material, probe, scratch};
+use common::{read_ts, scratch};
 use futures::StreamExt;
 use lightair_feed::{AudioConfig, Feed, NalFormat, SrtTarget, VideoCodec};
 use srt_protocol::options::KeySize;
@@ -78,11 +78,7 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
 
 #[test]
 fn a_camera_feed_reaches_the_desktop_over_srt() {
-    if !ffmpeg() {
-        eprintln!("ffmpeg isn't installed: skipped");
-        return;
-    }
-    let (units, sounds) = material(VideoCodec::H264, "srt");
+    let Some(common::Material { units, parameter_sets, sounds }) = common::material(VideoCodec::H264) else { return };
     let port = free_port();
     let got = Arc::new(Received::default());
     listen(port, got.clone());
@@ -90,6 +86,7 @@ fn a_camera_feed_reaches_the_desktop_over_srt() {
     let feed =
         Feed::srt(target(port, PASSPHRASE), VideoCodec::H264, Some(AudioConfig { sample_rate: 48000, channels: 2 }))
             .unwrap();
+    feed.parameter_sets(parameter_sets);
     wait("the connection", || feed.stats().connected);
     assert!(feed.take_keyframe_request(), "a new connection asks for a keyframe");
     assert_eq!(got.ids.lock().unwrap().as_slice(), ["#!::r=cam-1,m=publish"]);
@@ -120,9 +117,9 @@ fn a_camera_feed_reaches_the_desktop_over_srt() {
 
     let out = scratch("received.ts");
     std::fs::write(&out, got.bytes.lock().unwrap().as_slice()).unwrap();
-    let probe = probe(&out);
-    assert!(probe.lines().any(|l| l == format!("h264,{}", units.len())), "{probe}");
-    assert!(probe.lines().any(|l| l.starts_with("aac,")), "{probe}");
+    let (video, audio) = read_ts(&out);
+    assert_eq!(video, Some((lightair_media::Codec::H264, units.len())), "every picture arrived");
+    assert!(audio.as_ref().is_some_and(|(c, n)| *c == lightair_media::Codec::Aac && *n > 0), "{audio:?}");
 }
 
 #[test]
