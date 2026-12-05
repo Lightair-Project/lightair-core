@@ -6,20 +6,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use windows::Win32::Foundation::{HANDLE, HMODULE};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HMODULE};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11Query, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_Y210,
     DXGI_FORMAT_Y216, DXGI_FORMAT_Y410, DXGI_FORMAT_Y416, DXGI_FORMAT_YUY2, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIResource1,
+};
 use windows::core::{BOOL, Interface, PCWSTR};
 
 use super::{Pool, TextureRef};
@@ -81,7 +87,7 @@ fn wrap(device: ID3D11Device, engine: bool) -> Result<Device> {
 }
 
 /// The device to decode on: the engine's when it was given and decodes video, else one of the
-/// decoders' own on the default adapter (made once).
+/// decoders' own (made once) on the adapter the compositor draws on.
 pub fn device() -> Result<Arc<Device>> {
     let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
     if let Some(d) = engine {
@@ -94,11 +100,24 @@ pub fn device() -> Result<Arc<Device>> {
     if let Some(d) = own.as_ref() {
         return Ok(d.clone());
     }
+    let device = match compositors_adapter() {
+        Some(device) => device,
+        None => make_device(None).map_err(platform("Direct3D 11 wouldn't make a device for decoding"))?,
+    };
+    let d = Arc::new(wrap(device, false)?);
+    *own = Some(d.clone());
+    Ok(d)
+}
+
+/// A device that can decode video on `adapter` (`None`: the default adapter).
+fn make_device(adapter: Option<&IDXGIAdapter1>) -> windows::core::Result<ID3D11Device> {
     let mut device = None;
+    let adapter: Option<IDXGIAdapter> = adapter.map(|a| a.cast()).transpose()?;
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter.as_ref(),
+            // an explicit adapter needs the unknown driver type
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
             HMODULE::default(),
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
@@ -107,12 +126,46 @@ pub fn device() -> Result<Arc<Device>> {
             None,
             None,
         )
+    }?;
+    device.ok_or_else(|| windows::core::Error::from(E_FAIL))
+}
+
+/// A decoding device on the adapter lightair-render's compositor picks: wgpu's high-performance
+/// choice, the first hardware adapter in DXGI's order without unified memory (a discrete GPU),
+/// else the first hardware adapter. A decoded picture opens on the compositor's device only from
+/// the same adapter, and on a laptop with two GPUs the default adapter is the integrated one.
+fn compositors_adapter() -> Option<ID3D11Device> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut first = None;
+    for i in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else { break };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let Ok(device) = make_device(Some(&adapter)) else { continue };
+        let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+        let uma = unsafe {
+            device.CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS2,
+                &mut options as *mut _ as *mut _,
+                std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+            )
+        }
+        .is_ok()
+            && options.UnifiedMemoryArchitecture.as_bool();
+        let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
+        if !uma {
+            tracing::debug!(adapter = name, "decoding on the compositor's adapter (discrete)");
+            return Some(device);
+        }
+        if first.is_none() {
+            first = Some((device, name));
+        }
     }
-    .map_err(platform("Direct3D 11 wouldn't make a device for decoding"))?;
-    let device = device.ok_or_else(|| Error::NoDecoder("no Direct3D 11 device".into()))?;
-    let d = Arc::new(wrap(device, false)?);
-    *own = Some(d.clone());
-    Ok(d)
+    let (device, name) = first?;
+    tracing::debug!(adapter = name, "decoding on the compositor's adapter");
+    Some(device)
 }
 
 impl Device {
