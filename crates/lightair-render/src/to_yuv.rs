@@ -8,7 +8,10 @@
 //! 16-bit float textures kept for the next frame: Lanczos-3 in linear light (the canvas's sRGB
 //! curve decoded, filtered, encoded again) on premultiplied colour, the kernel widened by the step
 //! when shrinking so it antialiases, and its overshoot past the samples under its middle lobe
-//! taken off, so edges keep no halo and fine detail isn't darkened. Upscales the same way.
+//! taken off, so edges keep no halo and fine detail isn't darkened. Upscales the same way. The
+//! passes are compute passes (to_yuv_scale.wgsl): each axis's weights worked out once per pair of
+//! sizes, each source sample decoded once per tile; steps too large for a tile (over about 50)
+//! take the fragment pass, which works it all out per tap. Both give the same bits.
 //!
 //! The planes are any textures of the right formats: an encoder's own pixel buffers (macOS,
 //! [`crate::to_yuv::Converter::convert`] into Metal textures over their IOSurfaces), an
@@ -201,6 +204,9 @@ struct ScaleUniforms {
     size: [f32; 4],
     mode: [f32; 4],
     ring: [f32; 4],
+    /// The compute passes': (outputs a workgroup of the across pass makes, the weight table's
+    /// stride, 0, 0).
+    tile: [f32; 4],
 }
 
 impl ScaleUniforms {
@@ -218,6 +224,22 @@ impl ScaleUniforms {
 /// step at 2:1 and 1.5:1, against at most 1 with them taken off).
 const LOBES: f32 = 3.0;
 const ANTI_RINGING: f32 = 1.0;
+
+/// Source samples a row of a tile of the across pass holds (`LINE` in to_yuv_scale.wgsl).
+const LINE: f32 = 320.0;
+
+/// Outputs a workgroup of the across pass makes (at most its 128 threads), so the samples under
+/// them, with a sample's margin either side, fit a row of its tile; `None` when not even one
+/// does (a step over about 50: the fragment pass makes those).
+fn tile_outputs(k: f32) -> Option<u32> {
+    let reach = 2.0 * LOBES * k.max(1.0) + 6.0;
+    (1..=128u32).rev().find(|&t| (t - 1) as f32 * k + reach <= LINE)
+}
+
+/// Weights a destination sample's row of the weight table holds: every tap the kernel reaches.
+fn stride(k: f32) -> u32 {
+    (2.0 * LOBES * k.max(1.0)).ceil() as u32 + 3
+}
 
 /// The size a frame is scaled to for `place`: its rectangle in whole pixels.
 fn drawn(place: &Place) -> (u32, u32) {
@@ -250,6 +272,8 @@ pub struct Converter {
     uniforms: wgpu::Buffer,
     scale_layout: wgpu::BindGroupLayout,
     scale_pipeline: wgpu::RenderPipeline,
+    /// The compute passes, where the device runs them (not on OpenGL ES without compute).
+    compute: Option<Compute>,
     /// The scaler's uniforms: across, down.
     scale_uniforms: [wgpu::Buffer; 2],
     /// The scaler's textures: between the axes, and the frame scaled (kept while the sizes stay).
@@ -257,6 +281,149 @@ pub struct Converter {
 }
 
 const SCALED: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The scaler's compute passes: each axis's weights into a table, the across and down passes.
+struct Compute {
+    taps_layout: wgpu::BindGroupLayout,
+    taps_pipeline: wgpu::ComputePipeline,
+    pass_layout: wgpu::BindGroupLayout,
+    across_pipeline: wgpu::ComputePipeline,
+    down_pipeline: wgpu::ComputePipeline,
+    /// The weight tables, across and down, with the sizes they're for (source, destination).
+    tables: [Option<((u32, u32), wgpu::Buffer)>; 2],
+}
+
+impl Compute {
+    /// The passes, or `None` when `device` can't run them (no compute shaders, or too little
+    /// workgroup memory or too few threads a workgroup for the across pass).
+    fn new(device: &wgpu::Device) -> Option<Compute> {
+        let limits = device.limits();
+        if limits.max_compute_workgroup_storage_size < 2 * LINE as u32 * 16
+            || limits.max_compute_invocations_per_workgroup < 128
+            || limits.max_compute_workgroup_size_x < 128
+            || limits.max_storage_buffers_per_shader_stage < 1
+            || limits.max_storage_textures_per_shader_stage < 1
+        {
+            return None;
+        }
+        let scale_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lightair-to-yuv-scale"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("to_yuv_scale.wgsl").into()),
+        });
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: compute,
+            ty,
+            count: None,
+        };
+        let buffer = |ty: wgpu::BufferBindingType| wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let taps_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lightair-to-yuv-taps"),
+            entries: &[
+                entry(0, buffer(wgpu::BufferBindingType::Uniform)),
+                entry(4, buffer(wgpu::BufferBindingType::Storage { read_only: false })),
+            ],
+        });
+        let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lightair-to-yuv-scale-pass"),
+            entries: &[
+                entry(0, buffer(wgpu::BufferBindingType::Uniform)),
+                entry(
+                    1,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(2, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
+                entry(
+                    3,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: SCALED,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                ),
+            ],
+        });
+        let compute_pipeline = |layout: &wgpu::BindGroupLayout, entry_point: &str| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lightair-to-yuv-scale"),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("lightair-to-yuv-scale"),
+                layout: Some(&layout),
+                module: &scale_module,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    // a workgroup writes every sample of its memory it reads; zeroing it first
+                    // (the default) cost more than the whole pass
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: None,
+            })
+        };
+        Some(Compute {
+            taps_pipeline: compute_pipeline(&taps_layout, "cs_taps"),
+            across_pipeline: compute_pipeline(&pass_layout, "cs_across"),
+            down_pipeline: compute_pipeline(&pass_layout, "cs_down"),
+            taps_layout,
+            pass_layout,
+            tables: [None, None],
+        })
+    }
+
+    /// The weight table of axis `down` for `sizes` (source, destination), made when they change:
+    /// its pass recorded into `encoder` ahead of the pass reading it, from the axis's `uniforms`.
+    fn table(
+        &mut self,
+        device: &wgpu::Device,
+        uniforms: &wgpu::Buffer,
+        encoder: &mut wgpu::CommandEncoder,
+        sizes: (u32, u32),
+        down: bool,
+        k: f32,
+    ) -> wgpu::Buffer {
+        if let Some((s, t)) = &self.tables[down as usize]
+            && *s == sizes
+        {
+            return t.clone();
+        }
+        let table = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lightair-to-yuv-taps"),
+            size: sizes.1 as u64 * stride(k) as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lightair-to-yuv-taps"),
+            layout: &self.taps_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: table.as_entire_binding() },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("lightair-to-yuv-taps"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.taps_pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(sizes.1.div_ceil(64), 1, 1);
+        drop(pass);
+        self.tables[down as usize] = Some((sizes, table.clone()));
+        table
+    }
+}
 
 impl Converter {
     pub fn new(device: &wgpu::Device) -> Converter {
@@ -386,6 +553,7 @@ impl Converter {
             uniforms,
             scale_layout,
             scale_pipeline,
+            compute: Compute::new(device),
             scale_uniforms: [scale_uniform(), scale_uniform()],
             scaled: [None, None],
         }
@@ -405,7 +573,13 @@ impl Converter {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SCALED,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | if self.compute.is_some() {
+                    wgpu::TextureUsages::STORAGE_BINDING
+                } else {
+                    wgpu::TextureUsages::empty()
+                },
             view_formats: &[],
         });
         self.scaled[slot] = Some(t.clone());
@@ -416,7 +590,7 @@ impl Converter {
     /// transfer on the way in and encoding it on the way out as asked.
     #[allow(clippy::too_many_arguments)]
     fn scale_pass(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         from: &wgpu::Texture,
@@ -426,42 +600,76 @@ impl Converter {
         encode: bool,
     ) {
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
+        let sizes = if down { (from.height(), to.height()) } else { (from.width(), to.width()) };
+        let k = sizes.0 as f32 / sizes.1 as f32;
+        // across: in tiles where a tile's samples fit; huge steps, and devices without compute,
+        // take the fragment pass
+        let per = self.compute.as_ref().and_then(|_| if down { Some(0) } else { tile_outputs(k) });
         let u = ScaleUniforms {
             size: [from.width() as f32, from.height() as f32, to.width() as f32, to.height() as f32],
             mode: [flag(down), flag(decode), flag(encode), LOBES],
             ring: [ANTI_RINGING, 0.0, 0.0, 0.0],
+            tile: [per.unwrap_or(0) as f32, stride(k) as f32, 0.0, 0.0],
         };
-        let buffer = &self.scale_uniforms[down as usize];
-        queue.write_buffer(buffer, 0, u.bytes());
+        let buffer = self.scale_uniforms[down as usize].clone();
+        queue.write_buffer(&buffer, 0, u.bytes());
         let view = from.create_view(&Default::default());
+        let out = to.create_view(&Default::default());
+        let (Some(per), Some(compute)) = (per, self.compute.as_mut()) else {
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lightair-to-yuv-scale"),
+                layout: &self.scale_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lightair-to-yuv-scale"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.scale_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+            return;
+        };
+        let table = compute.table(&self.device, &buffer, encoder, sizes, down, k);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lightair-to-yuv-scale"),
-            layout: &self.scale_layout,
+            label: Some("lightair-to-yuv-scale-pass"),
+            layout: &compute.pass_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: table.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&out) },
             ],
         });
-        let out = to.create_view(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("lightair-to-yuv-scale"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &out,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
             timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
         });
-        pass.set_pipeline(&self.scale_pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
+        if down {
+            // two outputs a thread across, 8×8 threads
+            pass.set_pipeline(&compute.down_pipeline);
+            pass.dispatch_workgroups(to.width().div_ceil(16), to.height().div_ceil(8), 1);
+        } else {
+            // `per` outputs of two rows a workgroup
+            pass.set_pipeline(&compute.across_pipeline);
+            pass.dispatch_workgroups(to.width().div_ceil(per), to.height().div_ceil(2), 1);
+        }
     }
 
     /// `frame` scaled to the size `place` draws it at, or `None` when it's that size already.
