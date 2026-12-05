@@ -40,6 +40,9 @@ const CHUNK: usize = 4096;
 /// A message that waited longer than this to go out is dropped: the network is slower than the
 /// stream (1.5 s queued counts as congestion; the bitrate steps down meanwhile).
 const MAX_WAIT: Duration = Duration::from_secs(2);
+/// Sound given before the first picture is held until it comes, at most this long (in its own
+/// time): a stream with no pictures then starts from its sound.
+const HOLD_SOUND_US: u64 = 1_000_000;
 
 /// Where to publish: `rtmp(s)://host[:port]/app[/instance]` and the stream key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,6 +506,24 @@ enum Out {
     Audio { track: u8, data: Vec<u8>, pts_ms: u32, queued_at: Instant },
 }
 
+/// The stream's time origin, shared by every track: the earlier of the first picture's decode
+/// time and the first sound's time, so no message's time is before it (FLV times are unsigned;
+/// one before the origin would be clamped to it, and several pictures on one time come in a
+/// burst). Sound that comes before the first picture waits for it, since the picture's decode
+/// time may be the earlier.
+#[derive(Default)]
+struct Clock {
+    base: Option<u64>,
+    /// Sound given before the origin was known: (track, data, time in µs).
+    held: Vec<(u8, Vec<u8>, u64)>,
+}
+
+impl Clock {
+    fn ms(&self, us: u64) -> u32 {
+        (us.saturating_sub(self.base.unwrap_or(us)) / 1000) as u32
+    }
+}
+
 /// What became of a message handed to the queue.
 enum Pushed {
     Queued,
@@ -568,7 +589,7 @@ pub struct RtmpSender {
     tx: SyncSender<Out>,
     codecs: Vec<RtmpVideo>,
     counters: Arc<Counters>,
-    base: Mutex<Option<u64>>,
+    clock: Mutex<Clock>,
     /// Per picture track: a picture didn't fit in the queue, so the ones after it are left out
     /// until a keyframe.
     skip: Vec<AtomicBool>,
@@ -619,7 +640,7 @@ impl RtmpSender {
             .spawn(move || run(url, target.key, target.bind, layout, rx, c))
             .map_err(|e| e.to_string())?;
         let skip = (0..tracks).map(|_| AtomicBool::new(false)).collect();
-        Ok(RtmpSender { tx, codecs, counters, base: Mutex::new(None), skip })
+        Ok(RtmpSender { tx, codecs, counters, clock: Mutex::new(Clock::default()), skip })
     }
 
     /// The H.264 SPS and PPS (each without a start code or length). Nothing for HEVC: give its
@@ -680,9 +701,18 @@ impl RtmpSender {
         configs[track] = Some(aac_config(sample_rate, channels));
     }
 
-    fn ms(&self, us: u64) -> u32 {
-        let base = *self.base.lock().get_or_insert(us);
-        (us.saturating_sub(base) / 1000) as u32
+    /// Queues the held sound whose time is before `until` (all of it with `None`), in the
+    /// order it came.
+    fn release_sound(&self, clock: &mut Clock, until: Option<u64>) {
+        let held = std::mem::take(&mut clock.held);
+        for (track, data, us) in held {
+            if until.is_some_and(|t| us >= t) {
+                clock.held.push((track, data, us));
+                continue;
+            }
+            let pts_ms = clock.ms(us);
+            self.push(Out::Audio { track, data, pts_ms, queued_at: Instant::now() });
+        }
     }
 
     /// One access unit (length-prefixed or Annex B), timestamps in microseconds.
@@ -713,9 +743,15 @@ impl RtmpSender {
             avcc.extend((nal.len() as u32).to_be_bytes());
             avcc.extend(nal);
         }
-        // the decode time first: the first one seen is the stream's origin, and it is the earlier
-        let dts_ms = self.ms(dts_us);
-        let pts_ms = self.ms(pts_us);
+        let mut clock = self.clock.lock();
+        if clock.base.is_none() {
+            // the first picture: the origin is its decode time, or the held sound's if earlier;
+            // the sound from before it goes first
+            let first_sound = clock.held.first().map(|h| h.2);
+            clock.base = Some(first_sound.map_or(dts_us, |s| s.min(dts_us)));
+            self.release_sound(&mut clock, Some(dts_us));
+        }
+        let (dts_ms, pts_ms) = (clock.ms(dts_us), clock.ms(pts_us.max(dts_us)));
         let queued = self.push(Out::Video {
             track: track as u8,
             data: avcc,
@@ -724,6 +760,11 @@ impl RtmpSender {
             keyframe,
             queued_at: Instant::now(),
         });
+        // sound held from before the first picture that comes after its decode time
+        if !clock.held.is_empty() {
+            self.release_sound(&mut clock, None);
+        }
+        drop(clock);
         match queued {
             Pushed::Full => skip.store(true, Ordering::Relaxed),
             Pushed::Queued if keyframe => skip.store(false, Ordering::Relaxed),
@@ -740,8 +781,25 @@ impl RtmpSender {
     /// [`RtmpSender::audio`] for sound track `track` (see [`RtmpSender::track_audio_config`]).
     pub fn track_audio(&self, track: usize, data: &[u8], pts_us: u64) {
         let Ok(track) = u8::try_from(track) else { return };
-        let pts_ms = self.ms(pts_us);
-        self.push(Out::Audio { track, data: data.to_vec(), pts_ms, queued_at: Instant::now() });
+        let mut clock = self.clock.lock();
+        match clock.base {
+            // before the stream's origin (sound that lags the first picture): nothing to play it
+            // with, and its time can't be sent
+            Some(base) if pts_us < base => {}
+            Some(_) => {
+                let pts_ms = clock.ms(pts_us);
+                self.push(Out::Audio { track, data: data.to_vec(), pts_ms, queued_at: Instant::now() });
+            }
+            None => {
+                clock.held.push((track, data.to_vec(), pts_us));
+                // no picture yet after a while: the sound starts the stream
+                let first = clock.held[0].2;
+                if pts_us.saturating_sub(first) >= HOLD_SOUND_US {
+                    clock.base = Some(clock.held.iter().map(|h| h.2).min().unwrap_or(first));
+                    self.release_sound(&mut clock, None);
+                }
+            }
+        }
     }
 
     fn push(&self, m: Out) -> Pushed {
