@@ -348,7 +348,31 @@ impl Stream {
             self.at = None;
             self.recent.clear();
         }
-        let dec = self.dec.as_mut()?;
+        self.read_to(ms);
+        // Past the last picture (a clip longer than its video, say a sound that runs on): the
+        // last picture stays up. Read again from further back until it's reached.
+        let mut back = 1_000;
+        while self.recent.is_empty() && self.at.is_none() && ms > 0 {
+            let from = ms.saturating_sub(back);
+            let sought = self.dec.as_mut().is_some_and(|d| d.seek(from));
+            if !sought {
+                self.dec = Decoder::open(&self.path, from, self.fps, self.size).ok();
+            }
+            if self.dec.is_none() {
+                break;
+            }
+            self.read_to(ms);
+            if from == 0 {
+                break;
+            }
+            back *= 4;
+        }
+        self.recent.back().map(|(_, f)| f)
+    }
+
+    /// Reads pictures until the one for `ms` is the latest (or the file ends).
+    fn read_to(&mut self, ms: u64) {
+        let Some(dec) = self.dec.as_mut() else { return };
         while self.at.is_none() || dec.next_ms() <= ms {
             let t = dec.next_ms();
             let Some(f) = dec.next_picture() else { break };
@@ -359,7 +383,6 @@ impl Stream {
             }
             self.at = Some(t);
         }
-        self.recent.back().map(|(_, f)| f)
     }
 }
 
