@@ -1251,7 +1251,11 @@ impl Writer for Mp4Writer {
         } else {
             self.put(&moov)?;
         }
-        self.file.sync_data()?;
+        // a file copied once more for fast start is made durable as the copy (this one goes)
+        let copied = self.options.fast_start && room.is_none();
+        if !copied {
+            self.file.sync_data()?;
+        }
         // the recording-time headers become free space: the new index is the file's
         let moofs = std::mem::take(&mut self.moofs);
         for at in std::iter::once(self.init_moov_at).chain(moofs) {
@@ -1259,10 +1263,10 @@ impl Writer for Mp4Writer {
             self.file.write_all(b"free")?;
         }
         self.file.seek(SeekFrom::Start(self.pos))?;
-        self.file.sync_all()?;
-        if self.options.fast_start && room.is_none() {
+        if copied {
             return self.fast_start(chapters.as_ref());
         }
+        self.file.sync_all()?;
         Ok(self.pos)
     }
 }

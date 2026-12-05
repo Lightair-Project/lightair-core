@@ -476,7 +476,10 @@ mod vt_planes {
 enum VideoOut {
     #[cfg(target_os = "macos")]
     Toolbox {
-        encoder: Arc<lightair_encode::apple::VideoEncoder>,
+        /// Made on the feeder's thread while the first frames are drawn (a session takes about
+        /// 50 ms to start): here from the first picture on.
+        encoder: Option<Arc<lightair_encode::apple::VideoEncoder>>,
+        ready: Option<std::sync::mpsc::Receiver<Result<Arc<lightair_encode::apple::VideoEncoder>, String>>>,
         planes: vt_planes::Cache,
         passes: Vec<(Pass, wgpu::TextureFormat)>,
         /// Pictures converted on the GPU, to the feeder: it hands each to the encoder once the GPU
@@ -577,7 +580,12 @@ impl Job {
         let mut enc = g.device.create_command_encoder(&Default::default());
         match video {
             #[cfg(target_os = "macos")]
-            VideoOut::Toolbox { encoder, planes, passes, feed, .. } => {
+            VideoOut::Toolbox { encoder, ready, planes, passes, feed, .. } => {
+                if encoder.is_none() {
+                    let made = ready.take().ok_or("the video encoder wouldn't start")?.recv();
+                    *encoder = Some(made.map_err(|_| "the video encoder wouldn't start".to_string())??);
+                }
+                let encoder = encoder.as_ref().expect("made");
                 let pool = encoder.pixel_buffer_pool().ok_or("the encoder has no pixel buffers")?;
                 let buffer = vt_planes::buffer(&pool).ok_or("the encoder gave no pixel buffer")?;
                 let formats: Vec<wgpu::TextureFormat> = passes.iter().map(|(_, f)| *f).collect();
@@ -712,15 +720,20 @@ impl Job {
         // the pictures still inside the encoders
         match self.video.take() {
             #[cfg(target_os = "macos")]
-            Some(VideoOut::Toolbox { encoder, mut feed, mut feeder, .. }) => {
+            Some(VideoOut::Toolbox { mut encoder, mut ready, mut feed, mut feeder, .. }) => {
+                // (no picture came: the encoder as it was made)
+                if encoder.is_none() {
+                    encoder = ready.take().and_then(|r| r.recv().ok()).and_then(Result::ok);
+                }
                 // the feeder hands over what it has, then stops
                 drop(feed.take());
                 if let Some(fed) = feeder.take().and_then(|f| f.join().ok()) {
                     self.times.gpu_wait += fed.gpu_wait;
                     self.times.encode += fed.encode;
                 }
-                encoder.flush();
-                drop(encoder);
+                if let Some(e) = encoder {
+                    e.flush();
+                }
             }
             #[cfg(windows)]
             Some(VideoOut::Hardware(hw)) => hw.finish()?,
@@ -992,20 +1005,42 @@ struct Fed {
     encode: f64,
 }
 
-/// macOS: the encoder's feeder: on its own thread, each converted picture in order, handed to
-/// the encoder once the GPU has finished it (the encoder's call blocks while it's busy, so the
-/// export's thread goes on drawing meanwhile). A failure goes into the file's error.
+/// The encoder made on the feeder's thread, or why it couldn't be.
+#[cfg(target_os = "macos")]
+type Made = std::sync::mpsc::Receiver<Result<Arc<lightair_encode::apple::VideoEncoder>, String>>;
+
+/// macOS: the encoder's feeder: on its own thread, the encoder made (sent back once it's ready),
+/// then each converted picture in order handed to it once the GPU has finished it (the encoder's
+/// call blocks while it's busy, so the export's thread goes on drawing meanwhile). A failure goes
+/// into the file's error.
 #[cfg(target_os = "macos")]
 fn start_feeder(
     device: wgpu::Device,
-    encoder: Arc<lightair_encode::apple::VideoEncoder>,
+    settings: lightair_encode::encoder::VideoSettings,
     muxer: Shared,
-) -> Result<(std::sync::mpsc::SyncSender<Pending>, std::thread::JoinHandle<Fed>), String> {
+) -> Result<(std::sync::mpsc::SyncSender<Pending>, Made, std::thread::JoinHandle<Fed>), String> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Pending>(FEED_DEPTH);
+    let (made_tx, made) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::Builder::new()
         .name("lightair-export-feeder".into())
         .spawn(move || {
             let mut fed = Fed::default();
+            let encoder = lightair_encode::apple::VideoEncoder::new(settings, sink_into(&muxer))
+                .map_err(|e| e.to_string())
+                .and_then(|e| match e.pixel_buffer_pool() {
+                    Some(_) => Ok(Arc::new(e)),
+                    None => Err("the video encoder has no pixel buffer pool".to_string()),
+                });
+            let encoder = match encoder {
+                Ok(e) => {
+                    let _ = made_tx.send(Ok(e.clone()));
+                    e
+                }
+                Err(e) => {
+                    let _ = made_tx.send(Err(e));
+                    return fed;
+                }
+            };
             let mut failed = false;
             for p in rx {
                 if failed {
@@ -1028,7 +1063,7 @@ fn start_feeder(
             fed
         })
         .map_err(|e| e.to_string())?;
-    Ok((tx, thread))
+    Ok((tx, made, thread))
 }
 
 /// Frames a GIF holds before its palette is made.
@@ -1622,15 +1657,10 @@ impl Writer {
                         coding = coding.with_alpha(alpha_mode == Some(AlphaMode::Straight));
                     }
                     let m = muxer.as_ref().expect("a video container");
-                    let encoder =
-                        lightair_encode::apple::VideoEncoder::new(v, sink_into(m)).map_err(|e| e.to_string())?;
-                    if encoder.pixel_buffer_pool().is_none() {
-                        return Err("the video encoder has no pixel buffer pool".into());
-                    }
-                    let encoder = Arc::new(encoder);
-                    let (feed, feeder) = start_feeder(gpu.device.clone(), encoder.clone(), m.clone())?;
+                    let (feed, ready, feeder) = start_feeder(gpu.device.clone(), v, m.clone())?;
                     VideoOut::Toolbox {
-                        encoder,
+                        encoder: None,
+                        ready: Some(ready),
                         planes: vt_planes::Cache::new(),
                         passes,
                         feed: Some(feed),
