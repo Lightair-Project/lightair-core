@@ -2289,7 +2289,7 @@ impl Control {
                 for o in self.hot.outputs.read().iter() {
                     if let Some(e) = self.hot.video_encoder(o.video_encoder()) {
                         *e.held.lock() = Default::default();
-                        e.keyframe_wanted.store(true, Ordering::Release);
+                        e.want_keyframe(&*self.host);
                     }
                 }
             }
@@ -2500,11 +2500,26 @@ impl Control {
         // can, else the first
         let limit = if self.device.multi_camera { 2 } else { 1 };
         let mut wanted: Vec<(CamKey, Facing, Option<String>)> = Vec::new();
+        let mut left_out: Option<String> = None;
         for s in sources.iter().filter(|s| s.kind == templates::CAMERA) {
             let key = cam_key(s);
-            if wanted.len() < limit && !wanted.iter().any(|w| w.0 == key) {
-                wanted.push((key, key.0, device_of(s)));
+            if wanted.iter().any(|w| w.0 == key) {
+                continue;
             }
+            if wanted.len() < limit {
+                wanted.push((key, key.0, device_of(s)));
+            } else if left_out.is_none() {
+                left_out = Some(s.name.clone());
+            }
+        }
+        // a camera layer past the phone's limit draws nothing, and the layer under it shows
+        // through: say so instead of failing silently
+        match left_out {
+            Some(name) => {
+                let many = if limit == 1 { "one camera" } else { "two cameras" };
+                self.issue("camera-limit", format!("This phone shows {many} at a time: {name} stays empty."));
+            }
+            None => self.clear_issue("camera-limit"),
         }
         // the ones no longer wanted stop first (a phone running one at a time needs it free);
         // their last frames stay for the scene going out
@@ -3527,7 +3542,7 @@ impl Control {
             if !nals.is_empty() {
                 o.parameter_sets(&nals);
             }
-            e.keyframe_wanted.store(true, Ordering::Release);
+            e.want_keyframe(&*self.host);
         }
         self.apply_bitrate();
         Ok(())
@@ -3700,7 +3715,7 @@ impl Control {
             let (target, keyframe, message) = o.watch(now);
             changed |= target.is_some();
             if keyframe && let Some(e) = self.hot.video_encoder(o.video_encoder()) {
-                e.keyframe_wanted.store(true, Ordering::Release);
+                e.want_keyframe(&*self.host);
             }
             if let Some(m) = message {
                 let id = format!("output-{}", o.dest.id);

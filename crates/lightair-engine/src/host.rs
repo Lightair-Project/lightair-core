@@ -124,6 +124,11 @@ pub trait Host: Send + Sync {
     fn start_recording(&self, recording: u32, request: RecordingRequest) -> Result<(), HostError>;
     fn stop_recording(&self, recording: u32);
     fn keep_screen_on(&self, on: bool);
+    /// The next frame this encoder sends should be a keyframe. Only an encoder that draws into
+    /// its own surface (Android's `NativeWindow`) needs it: the engine marks frames it hands over
+    /// itself. Called when a destination connects or joins, when the app comes back, and when a
+    /// destination asks for one.
+    fn request_keyframe(&self, _encoder: u32) {}
 }
 
 #[derive(Debug, Clone, PartialEq)]

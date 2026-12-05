@@ -111,6 +111,15 @@ impl VideoEncoder {
         self
     }
 
+    /// Its next frame is a keyframe. An encoder drawing into its own surface gets no frames
+    /// through `queue`, so the host is asked instead.
+    pub fn want_keyframe(&self, host: &dyn crate::host::Host) {
+        self.keyframe_wanted.store(true, Ordering::Release);
+        if matches!(self.target, EncoderTarget::NativeWindow(_)) {
+            host.request_keyframe(self.id);
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }

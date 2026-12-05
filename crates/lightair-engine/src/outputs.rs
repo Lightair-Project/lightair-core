@@ -240,17 +240,17 @@ pub fn plan_in(dests: &[Destination], formats: &[Format], max: u32, recording: u
         .then(|| "This phone streams one format at a time: give every destination the same format.".to_string());
     let message = too_many_formats.or_else(|| {
         (n > room).then(|| {
-        let what = if n == 1 { "one stream".to_string() } else { format!("{n} different stream settings") };
-        let can = match room {
-            0 => "no stream while it records".to_string(),
-            1 => "one at a time".to_string(),
-            r => format!("{r} at once"),
-        };
-        let beside = if recording > 0 { " beside the recording" } else { "" };
-        format!(
-            "This phone can't encode {what}{beside}: it can do {can}. Give destinations the same quality to share one."
-        )
-    })
+            let what = if n == 1 { "one stream".to_string() } else { format!("{n} different stream settings") };
+            let can = match room {
+                0 => "no stream while it records".to_string(),
+                1 => "one at a time".to_string(),
+                r => format!("{r} at once"),
+            };
+            let beside = if recording > 0 { " beside the recording" } else { "" };
+            // sharing helps only when there are several encodes and room for at least one
+            let share = if n > 1 && room > 0 { " Give destinations the same quality to share one." } else { "" };
+            format!("This phone can't encode {what}{beside}: it can do {can}.{share}")
+        })
     });
     StreamPlan { allowed: message.is_none(), encodes, message }
 }
@@ -741,7 +741,7 @@ impl Output {
         // a delayed destination's due packets, even when nothing new comes
         self.release(now);
         let st = self.sink.lock().status();
-        let keyframe = self.sink.lock().take_keyframe_request();
+        let mut keyframe = self.sink.lock().take_keyframe_request();
         let mut w = self.watch.lock();
         let chosen = self.dest.video_kbps.max(1);
         let dt = now.duration_since(w.sent.0).as_secs_f64().max(0.001);
@@ -777,6 +777,9 @@ impl Output {
             }
         } else {
             if !w.ever_connected || w.lost_at.is_some() {
+                // a connection starts at a keyframe: an encoder that already sent its first one
+                // before the server answered would leave seconds of sound with no picture
+                keyframe = true;
                 if w.ever_connected {
                     w.reconnects += 1;
                 }
