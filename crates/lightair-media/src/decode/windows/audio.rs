@@ -2,8 +2,9 @@
 //! AudioSpecificConfig), AC-3 and E-AC-3. Output is 32-bit float (16-bit PCM converted when a
 //! decoder gives only that), at the rate and channel count the decoder reports.
 //!
-//! Times count on from each packet's time in samples at the output rate, like the other audio
-//! decoders: a packet within a millisecond of where the last run ended continues it.
+//! Times are the decoder's own output times (the packets' times carried through its delay) in
+//! samples at the output rate, like the other audio decoders: a run within a millisecond of
+//! where the last one ended continues it.
 
 use std::collections::VecDeque;
 
@@ -152,7 +153,17 @@ impl MfAudioDecoder {
         if frames == 0 {
             return Ok(());
         }
-        let pts = self.next.unwrap_or(0);
+        // the decoder's own time for the run (it carries the packets' times through its delay),
+        // counted on from the last run when within a millisecond of it
+        let stamped = unsafe { sample.GetSampleTime() }
+            .ok()
+            .map(|t| Timebase::per_second(10_000_000).rescale(t, Timebase::per_second(self.rate)));
+        let pts = match (self.next, stamped) {
+            (Some(n), Some(t)) if (n - t).abs() <= self.rate as i64 / 1000 => n,
+            (_, Some(t)) => t,
+            (Some(n), None) => n,
+            (None, None) => 0,
+        };
         self.next = Some(pts + frames as i64);
         self.ready.push_back(AudioFrame { pts, rate: self.rate, channels, samples });
         Ok(())
@@ -167,16 +178,6 @@ impl AudioDecoder for MfAudioDecoder {
     fn send(&mut self, packet: &Packet) -> Result<()> {
         if packet.data.is_empty() {
             return Ok(());
-        }
-        let at = self.timebase.rescale(packet.pts, Timebase::per_second(self.rate));
-        match self.next {
-            // within a millisecond: the same run, counted on
-            Some(n) if (n - at).abs() <= self.rate as i64 / 1000 => {}
-            _ => {
-                // what the decoder still holds belongs to the old run
-                self.drain()?;
-                self.next = Some(at);
-            }
         }
         let hns = self.timebase.rescale(packet.pts, Timebase::per_second(10_000_000));
         let sample = memory_sample(&packet.data, hns, 0)?;
