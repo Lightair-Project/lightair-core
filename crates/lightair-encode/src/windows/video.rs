@@ -254,6 +254,9 @@ const MAX_QUEUE: usize = 8;
 /// More input textures when B-frames are allowed: an encoder that takes BGRA itself holds its
 /// lookahead's pictures in them until they come out (Quick Sync with two B-frames).
 const REORDER_SLOTS: u32 = 4;
+/// Input textures for Intel's HEVC encoder (Media Foundation), which keeps up to 11 pictures
+/// inside before the first comes out (UHD 630, 1080p60).
+const INTEL_HEVC_SLOTS: u32 = 12;
 
 pub struct VideoEncoder {
     shared: Arc<Shared>,
@@ -309,7 +312,12 @@ impl VideoEncoder {
         let manager = manager.ok_or(Error::Unsupported("no device manager".into()))?;
         unsafe { manager.ResetDevice(&device, token) }
             .map_err(platform("Media Foundation wouldn't take the Direct3D 11 device"))?;
-        let slots = options.pool_size + if settings.allow_reordering { REORDER_SLOTS } else { 0 };
+        let mut slots = options.pool_size + if settings.allow_reordering { REORDER_SLOTS } else { 0 };
+        // Intel's HEVC encoder holds up to 11 pictures before its first comes out
+        let intel = super::vendor::Adapter::of(&device).is_some_and(|a| a.vendor_id == tuning::INTEL);
+        if intel && matches!(settings.codec, VideoCodec::Hevc { .. }) {
+            slots = slots.max(INTEL_HEVC_SLOTS);
+        }
         let pool = Pool::new(&device, &settings, slots)?;
         let fence = Fence::new(&device)?;
         let shared = Arc::new(Shared {
@@ -1134,7 +1142,13 @@ fn configure(
     // quality over speed for a file (an encoder that has no such knob ignores these): the
     // encoder's quality-versus-speed trade towards quality, and its multi-pass mode (what the
     // drivers offer as look-ahead) when the encode isn't live
-    if !live {
+    // Intel's HEVC encoder in real time: its fastest setting, the only one that keeps up with
+    // 1080p60 on Gen 9.5 graphics (UHD 630: half the pictures skipped at 60, all kept at 0)
+    let intel_hevc = info.vendor == Some(Vendor::Intel) && matches!(settings.codec, VideoCodec::Hevc { .. });
+    if intel_hevc && settings.realtime {
+        let taken = set_u32(&codec, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
+        tracing::debug!(encoder = %info.name, taken, "fastest quality-versus-speed setting");
+    } else if !live {
         let q = settings.quality.map_or(80, |q| (q.clamp(0.0, 1.0) * 100.0).round() as u32).max(70);
         let taken = set_u32(&codec, &CODECAPI_AVEncCommonQualityVsSpeed, if settings.realtime { 60 } else { q });
         let multipass = !settings.realtime && set_u32(&codec, &CODECAPI_AVEncCommonMultipassMode, 2);
