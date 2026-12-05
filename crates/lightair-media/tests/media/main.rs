@@ -4,7 +4,10 @@
 
 mod support;
 
+#[cfg(target_os = "macos")]
+mod apple_video;
 mod audio_files;
+mod clips;
 mod damage;
 mod decoders;
 mod headers;
@@ -15,6 +18,9 @@ mod probe;
 mod reader;
 mod recordings;
 mod sniff;
+mod soft_video;
 mod stills;
 mod time;
 mod ts;
+#[cfg(target_os = "macos")]
+mod vt;
