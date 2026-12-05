@@ -23,7 +23,7 @@ goblin = "0.10"
 spdx = "0.13"
 # the headless run (run.rs)
 lightair-model.workspace = true
-lightair-render.workspace = true
+lightair-render = { workspace = true, features = ["native"] }
 lightair-fonts.workspace = true
 lightair-automation = { path = "../lightair-automation" }
 lightair-script = { path = "../lightair-script" }

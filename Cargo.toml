@@ -20,7 +20,10 @@ lightair-model = { path = "crates/lightair-model" }
 lightair-fonts = { path = "crates/lightair-fonts" }
 lightair-live = { path = "crates/lightair-live" }
 lightair-store = { path = "crates/lightair-store" }
-lightair-render = { path = "crates/lightair-render" }
+# Without its media defaults: a crate here that draws scenes (the engine, the overlays) must not
+# pull libvpx, rav1d and the network inputs into an app that reads media its own way (Lightair
+# Live). The desktop and the Editor depend on lightair-render with its defaults themselves.
+lightair-render = { path = "crates/lightair-render", default-features = false }
 lightair-widgets = { path = "crates/lightair-widgets" }
 
 anyhow = "1"
