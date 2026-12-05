@@ -1,4 +1,4 @@
-//! The export on Lightair's own encoders (docs/plans/ffmpeg-free.md §6.7): the sequence renderer
+//! The export (docs/plans/video-editor.md, Export): the sequence renderer
 //! draws each frame on the GPU into a 16-bit float texture, the export's last pass
 //! ([`crate::to_yuv`]) converts it straight into what the encoder takes, and the sink encodes and
 //! writes with `lightair-encode`; the sound comes from the Rust mix ([`SoundOut`]: resampled,
@@ -20,8 +20,8 @@
 //!   Keyframes are put at the sequence's cuts. Subtitles go in as `tx3g`, `S_TEXT` or WebVTT.
 //!
 //! What it can't make here (a codec this build or this computer lacks: no hardware HEVC encoder,
-//! ProRes on Windows) it says before the first frame ([`Failure::started`] false), so the caller
-//! can fall back to FFmpeg's export.
+//! ProRes on Windows) it says before the first frame, with the reason ([`Failure::started`]
+//! false: nothing was written).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -44,8 +44,8 @@ use crate::to_yuv::{Coding, Converter, Pass, Place, Readback};
 #[path = "export_win.rs"]
 mod win;
 
-/// Why the native export stopped, and whether it had started writing (an error before the first
-/// frame leaves room to try FFmpeg's).
+/// Why an export stopped, and whether it had started writing (false: it stopped before the first
+/// frame, and nothing was written).
 #[derive(Debug)]
 pub struct Failure {
     pub started: bool,
@@ -73,10 +73,10 @@ pub fn rate_of(fps: f64) -> (u32, u32) {
     ((fps * 1000.0).round().max(1.0) as u32, 1000)
 }
 
-/// The quality 0..100 of an export as the GPU's encoder's 0..1 on Windows, on the scale FFmpeg's
-/// export gave NVENC (`-cq` 36 − 0.2q for H.264, 38 − 0.2q for HEVC, of 51) and SVT-AV1 (CRF
-/// 50 − 0.3q of 63) for AV1: the encoders' constant-quality level is (1 − quality) × 51 (63 for
-/// NVENC's AV1).
+/// The quality 0..100 of an export as the GPU's encoder's 0..1 on Windows: a constant-quality
+/// level of 36 − 0.2q for H.264 and 38 − 0.2q for HEVC (of 51), 50 − 0.3q for AV1 (of 63), so a
+/// project's quality makes the same files as before; the encoders' level is (1 − quality) × 51
+/// (63 for NVENC's AV1).
 #[cfg(windows)]
 fn gpu_quality_of(codec: VCodec, rate: Rate) -> Option<f32> {
     let Rate::Quality(q) = rate else { return None };
@@ -89,10 +89,10 @@ fn gpu_quality_of(codec: VCodec, rate: Rate) -> Option<f32> {
     Some(k.clamp(0.0, 1.0))
 }
 
-/// The quality 0..100 of an export as the encoder's 0..1, on the scale FFmpeg's export gave each
-/// encoder (so a project's quality makes the same files): VideoToolbox's `-q:v 30 + 0.65q`;
-/// VP9's CRF 48 − 0.3q (libvpx's cq level is (1 − quality) × 63); AV1's CRF 50 − 0.3q (SVT-AV1's is
-/// 10 + (1 − quality) × 45).
+/// The quality 0..100 of an export as the encoder's 0..1, on one scale for every encoder (so a
+/// project's quality makes the same files as before): VideoToolbox's quality 30 + 0.65q (of
+/// 100); VP9's CRF 48 − 0.3q (libvpx's cq level is (1 − quality) × 63); AV1's CRF 50 − 0.3q
+/// (SVT-AV1's is 10 + (1 − quality) × 45).
 fn quality_of(codec: VCodec, rate: Rate) -> Option<f32> {
     let Rate::Quality(q) = rate else { return None };
     let q = q.min(100) as f32;
@@ -1251,7 +1251,7 @@ fn passes_of(input: InputFormat) -> (Vec<(Pass, wgpu::TextureFormat)>, Coding) {
     }
 }
 
-/// Whether this build can make `s` itself (anything else falls back to FFmpeg's export).
+/// Whether this build and platform can make `s` (an error says what it can't).
 pub fn supported(s: &ExportSettings) -> Result<(), String> {
     let c = s.container;
     if c.has_video() {
@@ -1584,7 +1584,7 @@ impl Writer {
         // the encoder, and how its pictures are coded
         let mut coding = Coding::ycbcr(EXPORT_COLOR, 8, 8, (2, 2));
         // Windows: the GPU's own encoder for H.264, HEVC and AV1 (AV1 in software when the GPU
-        // has no AV1 encoder; H.264 and HEVC fall back to FFmpeg's export)
+        // has no AV1 encoder; H.264 and HEVC need the GPU's)
         #[allow(unused_mut)]
         let mut gpu_video: Option<(VideoOut, Coding)> = None;
         #[cfg(windows)]
@@ -1842,5 +1842,6 @@ impl Writer {
     }
 }
 
-/// SVT-AV1's preset for exports (0 slowest to 13 fastest): 8, as FFmpeg's export used.
+/// SVT-AV1's preset for exports (0 slowest to 13 fastest): 8, over 100 frames a second at 1080p
+/// on an M4 Pro.
 pub const AV1_SPEED: u8 = 8;
