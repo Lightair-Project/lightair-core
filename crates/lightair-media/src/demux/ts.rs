@@ -1494,7 +1494,13 @@ impl Demuxer for TsDemuxer {
         let video = t.kind == TrackKind::Video;
         let pid = t.id as u16;
         let first_abs = self.streams.iter().filter_map(|s| s.first_ts).min().unwrap_or(0);
-        let target = ts.saturating_add(self.origin);
+        // inside the file's span: the target is also where the scan unwraps the 33-bit timestamps
+        // from, and one far outside it (a reader's "from the start", i64::MIN / 2) carried every
+        // later timestamp out of range
+        let mut target = ts.saturating_add(self.origin).max(first_abs);
+        if let Some(d) = self.duration_ticks {
+            target = target.min(first_abs.saturating_add(d));
+        }
         let len = self.w.len().ok_or_else(|| invalid("a transport stream of unknown length can't be searched"))?;
         let dur = self.duration_ticks.unwrap_or(0).max(1);
         let span = len.saturating_sub(self.first_pos).max(1);
@@ -1547,7 +1553,7 @@ impl Demuxer for TsDemuxer {
                 None if start <= self.first_pos => {
                     // before the first sync sample in the file: take that one
                     let ScanResult::Done(first, _) =
-                        self.scan_sync(self.first_pos, track, video, i64::MIN, SeekMode::SyncAfter)?;
+                        self.scan_sync(self.first_pos, track, video, first_abs, SeekMode::SyncAfter)?;
                     return match first {
                         Some((pos, pts)) => {
                             self.reset_to(pos, Some(pts));
