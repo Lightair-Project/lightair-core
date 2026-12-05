@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+# Its docs have no examples to run, and the tests build it with `export` through a
+# dev-dependency on itself (below), which rustdoc's test build can't follow.
+doctest = false
+
 [features]
 # Lightair's own media reading with every decoder and format (lightair-media's defaults): the
 # desktop and the Editor. An app that reads media its own way (Lightair Live) turns it off and
@@ -45,6 +50,9 @@ tempfile = "3"
 lightair-encode = { path = "../lightair-encode" }
 # the tests run with Lightair's own exports, proxies and reversed clips, as the desktop builds it
 lightair-render = { path = ".", features = ["export"] }
+# whether this build has the software VP9 and AV1 encoders the export tests need
+lightair-vpx = { path = "../lightair-vpx" }
+lightair-svtav1 = { path = "../lightair-svtav1" }
 
 # The Editor's player on macOS: frames drawn into IOSurfaces the window shows as they are. On
 # macOS and iOS: decoded frames taken as IOSurface-backed textures (texture.rs).

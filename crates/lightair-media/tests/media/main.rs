@@ -12,6 +12,7 @@ mod damage;
 mod decoders;
 mod dxva;
 mod headers;
+mod heif;
 mod mkv;
 mod mp4;
 mod ogg;

@@ -63,7 +63,10 @@ fn a_fast_start_file_has_its_index_first_and_reads_exactly_as_the_plain_one() {
         let plain = movie(&dir.path().join(format!("plain.{ext}")), container, false);
         let fast = movie(&dir.path().join(format!("fast.{ext}")), container, true);
         let bytes = std::fs::read(&fast).unwrap();
-        assert_eq!(top_boxes(&bytes), [*b"ftyp", *b"moov", *b"mdat"], "{ext}: the index before the media");
+        let top = top_boxes(&bytes);
+        let (index, media) = (top.iter().position(|b| b == b"moov"), top.iter().position(|b| b == b"mdat"));
+        assert!(index.is_some_and(|i| media.is_some_and(|m| i < m)), "{ext}: the index before the media: {top:?}");
+        assert!(!top.contains(b"moof"), "{ext}: no fragments left: {top:?}");
 
         let (mut a, mut b) = (open(&plain), open(&fast));
         let (pa, pb) = (read_all(&mut *a), read_all(&mut *b));

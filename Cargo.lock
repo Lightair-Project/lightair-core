@@ -2239,6 +2239,8 @@ dependencies = [
  "lightair-model",
  "lightair-render",
  "lightair-store",
+ "lightair-svtav1",
+ "lightair-vpx",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-video",

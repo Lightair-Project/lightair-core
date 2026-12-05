@@ -239,3 +239,19 @@ fn markers_are_chapters_in_matroska_and_left_out_of_webm() {
         }
     }
 }
+
+#[test]
+#[ignore = "bug: the segment's Duration leaves out Opus's CodecDelay, so a reader that takes the delay off \
+            (as Matroska's timeline says) ends the sound 6.5 ms early: 47 664 frames read back for 48 000"]
+fn opus_in_webm_is_as_long_as_its_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opus.webm");
+    // a second of sound: 312 frames of pre-skip and the input fill 51 packets of 960
+    let packets: Vec<(Vec<u8>, u64)> = (0..51).map(|i| (vec![i as u8; 9], 960)).collect();
+    let format = AudioFormat::new(AudioCodec::Opus, 48000, 2, 128, 312);
+    sound_file(&path, Container::WebM, format, &packets, Some(48_000), support::options());
+    let t = track(&*open(&path), TrackKind::Audio);
+    let len = crate::support::samples_long(&t, 48_000);
+    // to Matroska's 1 ms tick
+    assert!((len - 48_000).abs() <= 48, "{len} frames for a second");
+}
