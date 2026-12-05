@@ -33,6 +33,14 @@ fn ffmpeg_says(args: &[&str], file: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
 }
 
+/// The text of the SubRip cue timed `times`, without the style tags a `tx3g` track's text
+/// style comes out as (`<font face=… size=…>`).
+fn cue_after<'a>(srt: &'a str, times: &str) -> Option<&'a str> {
+    let line = srt[srt.find(&format!("{times}\n"))? + times.len() + 1..].lines().next()?;
+    let line = if line.starts_with("<font") { &line[line.find('>')? + 1..] } else { line };
+    Some(line.strip_suffix("</font>").unwrap_or(line))
+}
+
 fn renderer(p: &Project) -> Option<SequenceRenderer> {
     SequenceRenderer::new(p.first()).map_err(|e| eprintln!("no renderer here ({e}); skipping")).ok()
 }
@@ -62,8 +70,8 @@ fn captions_go_out_in_the_file_and_beside_it_timed_from_the_exported_range() {
 
     let inside = ffmpeg_says(&["-map", "0:s:0", "-f", "srt", "-"], &out);
     assert!(inside.contains("mov_text"), "a subtitle track in the MP4: {inside}");
-    assert!(inside.contains("00:00:00,000 --> 00:00:00,500\nHello there"), "{inside}");
-    assert!(inside.contains("00:00:01,000 --> 00:00:01,800\nSecond line"), "{inside}");
+    assert_eq!(cue_after(&inside, "00:00:00,000 --> 00:00:00,500"), Some("Hello there"), "{inside}");
+    assert_eq!(cue_after(&inside, "00:00:01,000 --> 00:00:01,800"), Some("Second line"), "{inside}");
     let beside = std::fs::read_to_string(out.with_extension("vtt")).unwrap();
     assert!(beside.starts_with("WEBVTT") && beside.contains("00:00:01.000 --> 00:00:01.800\nSecond line"), "{beside}");
 }

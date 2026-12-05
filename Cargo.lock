@@ -1942,6 +1942,7 @@ version = "1.0.0"
 dependencies = [
  "flacenc",
  "gif 0.13.3",
+ "lightair-media",
  "lightair-svtav1",
  "lightair-vpx",
  "objc2-audio-toolbox",
@@ -1954,6 +1955,7 @@ dependencies = [
  "openh264-sys2",
  "parking_lot",
  "png 0.17.16",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "unsafe-libopus",
@@ -2235,6 +2237,7 @@ dependencies = [
  "lightair-isolate",
  "lightair-media",
  "lightair-model",
+ "lightair-render",
  "lightair-store",
  "objc2",
  "objc2-core-foundation",

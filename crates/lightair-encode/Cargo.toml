@@ -24,6 +24,11 @@ flacenc = { version = "0.5", default-features = false }
 openh264 = { version = "0.9.10", optional = true, default-features = false, features = ["source"] }
 openh264-sys2 = { version = "0.9.10", optional = true, default-features = false, features = ["source"] }
 
+[dev-dependencies]
+# the files and streams the tests write, read back and decoded by Lightair's own reader
+lightair-media = { path = "../lightair-media" }
+tempfile = "3"
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 tracing.workspace = true
 parking_lot.workspace = true

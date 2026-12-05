@@ -66,6 +66,11 @@ fn probed(path: &Path) -> Probed {
     p
 }
 
+/// The ready-made settings of this name.
+fn preset(name: &str) -> ExportSettings {
+    PRESETS.iter().find(|(n, _, _)| *n == name).unwrap_or_else(|| panic!("a preset called {name}")).2
+}
+
 #[test]
 fn every_kind_of_export() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,40 +141,42 @@ fn every_kind_of_export() {
     );
     assert!((p.fps - 25.0).abs() < 0.01, "{p:?}");
 
-    // ProRes 422 HQ with 24-bit PCM, at 29.97
-    let p = probed(&export("prores", ExportSettings { fps: Some(29.97), ..PRESETS[4].2 }, all));
-    assert_eq!((p.video.as_str(), p.audio.as_str()), ("prores", "pcm_s24le"), "{p:?}");
+    // ProRes 422 HQ with 24-bit PCM (big-endian, as QuickTime's `in24` is), at 29.97
+    let p = probed(&export("prores", ExportSettings { fps: Some(29.97), ..preset("ProRes 422 HQ") }, all));
+    assert_eq!((p.video.as_str(), p.audio.as_str()), ("prores", "pcm_s24be"), "{p:?}");
     assert!((p.fps - 29.97).abs() < 0.01, "{p:?}");
 
     // VP9 and Opus in WebM; only the second second
-    let p = probed(&export("web", PRESETS[6].2, (1_000, 2_000)));
+    let p = probed(&export("web", preset("Web (WebM)"), (1_000, 2_000)));
     assert_eq!((p.video.as_str(), p.audio.as_str()), ("vp9", "opus"), "{p:?}");
     assert!((p.duration_ms as i64 - 1_000).abs() < 150, "{p:?}");
 
-    // DNxHR in MOV, and FFV1 with FLAC in MKV
-    assert_eq!(probed(&export("dnx", PRESETS[5].2, all)).video, "dnxhd");
-    let p = probed(&export("archive", PRESETS[7].2, (0, 1_000)));
+    // AV1 in MP4 (where DNxHR was), and FFV1 with FLAC in MKV
+    let p = probed(&export("av1", preset("AV1"), (0, 1_000)));
+    assert_eq!((p.video.as_str(), p.width, p.height, p.audio.as_str()), ("av1", 640, 360, "aac"), "{p:?}");
+    let p = probed(&export("archive", preset("Archive (lossless)"), (0, 1_000)));
     assert_eq!((p.video.as_str(), p.audio.as_str()), ("ffv1", "flac"), "{p:?}");
 
     // a GIF: no sound, at most 960 wide
-    let p = probed(&export("anim", ExportSettings { size: Some((1920, 1080)), ..PRESETS[11].2 }, (0, 1_000)));
+    let p = probed(&export("anim", ExportSettings { size: Some((1920, 1080)), ..preset("GIF") }, (0, 1_000)));
     assert_eq!((p.video.as_str(), p.width, p.audio.as_str()), ("gif", 960, ""), "{p:?}");
 
-    // the sound alone: WAV and MP3, no picture
-    let p = probed(&export("sound", PRESETS[13].2, all));
+    // the sound alone: WAV, and settings saved for MP3 (no longer made), which make an M4A
+    let p = probed(&export("sound", preset("Audio (WAV)"), all));
     assert_eq!((p.video.as_str(), p.audio.as_str()), ("", "pcm_s24le"), "{p:?}");
     assert!((p.duration_ms as i64 - 3_000).abs() < 150, "{p:?}");
     let mp3 = export(
         "sound",
-        ExportSettings { container: Container::Mp3, audio: Some(AudioCodec::Mp3), ..PRESETS[14].2 },
+        ExportSettings { container: Container::Mp3, audio: Some(AudioCodec::Mp3), ..preset("Audio (WAV)") },
         (0, 1_500),
     );
+    assert_eq!(mp3.extension().and_then(|e| e.to_str()), Some("m4a"), "{}", mp3.display());
     let p = probed(&mp3);
-    assert_eq!(p.audio, "mp3", "{p:?}");
+    assert_eq!((p.video.as_str(), p.audio.as_str()), ("", "aac"), "{p:?}");
     assert!((p.duration_ms as i64 - 1_500).abs() < 150, "{p:?}");
 
     // PNG frames: a folder of them, one a frame
-    let frames = export("frames", PRESETS[12].2, (0, 500));
+    let frames = export("frames", preset("PNG frames"), (0, 500));
     assert!(frames.is_dir());
     let n = std::fs::read_dir(&frames)
         .unwrap()
