@@ -52,7 +52,8 @@ struct U {
     // spill; luma: low, high, softness
     key_a: vec4<f32>,
     key_b: vec4<f32>,
-    // x: the picture comes premultiplied
+    // x: the picture comes premultiplied; yz: its size in pixels (what a cut-out is measured
+    // in, whatever the texture's own size)
     spare: vec4<f32>,
     // the grade's wheels (each channel's amount) and x: graded, y: through curves
     g_lift: vec4<f32>,
@@ -339,7 +340,8 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         // a cut-out: a rounded box around the crop window, in the picture's pixels, its soft
         // edge and its border the outermost pixels
         if (u.c2.x > 0.5) {
-            let d = rounded_box(uv0 * dims - u.pivot.zw, u.dir_shadow.zw, u.c2.y);
+            let size = select(dims, u.spare.yz, u.spare.y > 0.0);
+            let d = rounded_box(uv0 * size - u.pivot.zw, u.dir_shadow.zw, u.c2.y);
             let edge = max(u.c2.z, 0.75);
             let inside = 1.0 - smoothstep(-edge, 0.0, d);
             if (u.c2.w > 0.0) {
@@ -1386,6 +1388,7 @@ impl Compositor {
                 }
                 u[64..66].copy_from_slice(&[l.blend.index() as f32, if l.mask.is_some() { 1.0 } else { 0.0 }]);
                 u[76] = if l.unpremultiply { 1.0 } else { 0.0 };
+                u[77..79].copy_from_slice(&[l.size.0 as f32, l.size.1 as f32]);
                 if let Some(g) = l.grade.filter(|_| !l.premultiplied) {
                     u[80..83].copy_from_slice(&g.lift.channels());
                     u[84..87].copy_from_slice(&g.gamma.channels());

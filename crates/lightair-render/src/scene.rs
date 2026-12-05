@@ -325,7 +325,11 @@ impl SceneRenderer {
                 draw: d.draw,
                 rotation: d.rotation,
                 opacity: d.opacity,
-                premultiplied: d.shot.premultiplied,
+                // a premultiplied picture (a capture's, a provider's, text) made straight as it's
+                // drawn, so it goes through what every picture layer gets: its shape, filter, the
+                // box a covering picture is cut to, a tilt's edges and a wipe
+                premultiplied: false,
+                unpremultiply: d.shot.premultiplied,
                 filter: d.filter,
                 masks: &[],
                 effects: &d.effects,
@@ -338,7 +342,6 @@ impl SceneRenderer {
                 blend: Default::default(),
                 key: None,
                 mask: None,
-                unpremultiply: false,
                 grade: None,
                 curves: None,
             })
@@ -383,12 +386,21 @@ fn placed(object: Object, l: Layout, source: &Source, shot: Shot, k: f32, folder
     if l.flip_v {
         uv = (uv.0, uv.1 + uv.3, uv.2, -uv.3);
     }
+    // the part of the crop window the box shows (a covering picture's overflow is cut off), in
+    // the picture's pixels: what the shape is cut from
+    let (sw, sh) = match l.fit {
+        Fit::Fill => {
+            let s = (draw.0 / vw).max(f32::MIN_POSITIVE);
+            ((bw / s).min(vw), (bh / s).min(vh))
+        }
+        _ => (vw, vh),
+    };
     let cut = l.shape.map(|s| {
-        let short = vw.min(vh) / 2.0;
+        let short = sw.min(sh) / 2.0;
         let (half, radius) = match s.kind {
             ShapeKind::Circle => ((short, short), short),
-            ShapeKind::Pill => ((vw / 2.0, vh / 2.0), short),
-            ShapeKind::Rounded => ((vw / 2.0, vh / 2.0), s.radius.clamp(0.0, 1.0) * short),
+            ShapeKind::Pill => ((sw / 2.0, sh / 2.0), short),
+            ShapeKind::Rounded => ((sw / 2.0, sh / 2.0), s.radius.clamp(0.0, 1.0) * short),
         };
         // 0xAABBGGRR
         let b = s.border_color;
