@@ -273,6 +273,8 @@ const _: () = assert!(offset_of!(NV_ENC_CONFIG_H264, reserved1) == 224);
 
 const H264_OUTPUT_AUD: u32 = 1 << 6;
 const H264_REPEAT_SPSPPS: u32 = 1 << 12;
+/// `enableFillerDataInsertion`: filler NAL units hold a CBR stream at its rate.
+const H264_FILLER_DATA: u32 = 1 << 17;
 
 /// `NV_ENC_CONFIG_HEVC`: `flags` bit 4 AUD, bit 7 VPS/SPS/PPS before every IDR, bits 9–10 the
 /// chroma format.
@@ -321,6 +323,8 @@ const HEVC_OUTPUT_AUD: u32 = 1 << 4;
 const HEVC_REPEAT_SPSPPS: u32 = 1 << 7;
 const HEVC_CHROMA_SHIFT: u32 = 9;
 const HEVC_CHROMA_MASK: u32 = 0x3 << 9;
+/// `enableFillerDataInsertion`, as H.264's.
+const HEVC_FILLER_DATA: u32 = 1 << 14;
 
 /// `NV_ENC_CONFIG_AV1`: `flags` bit 0 Annex B output, 4 no sequence header, 5 the sequence
 /// header with every key frame, bits 7–8 the chroma format.
@@ -963,12 +967,18 @@ impl Nvenc {
         let out_depth = if plan.ten_bit { 10 } else { 8 };
         let in_depth = if plan.input_ten_bit { 10 } else { 8 };
         let v = plan.vui;
+        // a live stream's CBR is padded up to its rate (what platforms expect); recordings and
+        // exports aren't
+        let filler = plan.purpose == tuning::Use::Live && plan.rate.is_cbr();
         // SAFETY: the union member written is the one for the codec being configured
         unsafe {
             match plan.codec {
                 VideoCodec::H264 => {
                     let h = &mut c.encodeCodecConfig.h264Config;
-                    h.flags = (h.flags | H264_REPEAT_SPSPPS) & !H264_OUTPUT_AUD;
+                    h.flags = (h.flags | H264_REPEAT_SPSPPS) & !H264_OUTPUT_AUD & !H264_FILLER_DATA;
+                    if filler {
+                        h.flags |= H264_FILLER_DATA;
+                    }
                     h.idrPeriod = plan.gop;
                     h.chromaFormatIDC = 1;
                     h.useBFramesAsRef = ref_mode;
@@ -978,8 +988,12 @@ impl Nvenc {
                 }
                 VideoCodec::Hevc { .. } => {
                     let h = &mut c.encodeCodecConfig.hevcConfig;
-                    h.flags = ((h.flags | HEVC_REPEAT_SPSPPS) & !HEVC_OUTPUT_AUD & !HEVC_CHROMA_MASK)
-                        | (1 << HEVC_CHROMA_SHIFT);
+                    h.flags =
+                        ((h.flags | HEVC_REPEAT_SPSPPS) & !HEVC_OUTPUT_AUD & !HEVC_CHROMA_MASK & !HEVC_FILLER_DATA)
+                            | (1 << HEVC_CHROMA_SHIFT);
+                    if filler {
+                        h.flags |= HEVC_FILLER_DATA;
+                    }
                     h.idrPeriod = plan.gop;
                     h.useBFramesAsRef = ref_mode;
                     h.outputBitDepth = out_depth;
