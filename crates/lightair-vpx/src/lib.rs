@@ -13,8 +13,9 @@
 //! constructor returns [`Error::Unavailable`].
 
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::ffi::{CStr, c_int, c_long, c_ulong};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod sys;
 
@@ -125,6 +126,8 @@ fn threads_default() -> u32 {
 pub struct Decoder {
     ctx: Box<sys::Ctx>,
     iter: sys::Iter,
+    /// The buffers libvpx decodes into (VP9; `None` for VP8, which allocates its own).
+    frames: Option<Arc<FramePool>>,
 }
 
 // SAFETY: a libvpx context is used from one thread at a time, which `&mut self` guarantees
@@ -150,7 +153,23 @@ impl Decoder {
         if code != 0 {
             return Err(codec_error(&mut *ctx, "decoder init", code));
         }
-        Ok(Decoder { ctx, iter: std::ptr::null() })
+        // VP9 decodes into buffers of ours, so that a picture's planes can outlive the next
+        // decode without being copied out. (VP8 refuses; it keeps its own.)
+        let frames = (config.codec == Codec::Vp9).then(|| Arc::new(FramePool::default()));
+        let frames = frames.filter(|pool| {
+            // SAFETY: the pool outlives the context: `Decoder` destroys the context first and
+            // drops its `Arc` after, and the callbacks only touch the pool through this pointer
+            let code = unsafe {
+                sys::vpx_codec_set_frame_buffer_functions(
+                    &mut *ctx,
+                    get_frame_buffer,
+                    release_frame_buffer,
+                    Arc::as_ptr(pool) as *mut c_void,
+                )
+            };
+            code == 0
+        });
+        Ok(Decoder { ctx, iter: std::ptr::null(), frames })
     }
 
     /// Decodes one packet (a VP9 superframe is one packet). Pictures it produced are then
@@ -176,7 +195,9 @@ impl Decoder {
             return None;
         }
         // SAFETY: non-null, valid per the above
-        Some(Picture { img: unsafe { &*img } })
+        let img = unsafe { &*img };
+        let slot = self.frames.as_ref().and_then(|pool| pool.slot_of(img.planes[0]).map(|slot| (pool, slot)));
+        Some(Picture { img, slot })
     }
 }
 
@@ -184,12 +205,19 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         // SAFETY: initialised in `new`
         unsafe { sys::vpx_codec_destroy(&mut *self.ctx) };
+        if let Some(pool) = &self.frames {
+            // whatever libvpx still referenced is let go with it; planes kept by the caller
+            // keep their buffers until they drop
+            pool.release_all();
+        }
     }
 }
 
 /// A decoded picture: planar Y, Cb, Cr, borrowed from the decoder.
 pub struct Picture<'a> {
     img: &'a sys::Image,
+    /// The pool and the buffer in it the picture is in.
+    slot: Option<(&'a Arc<FramePool>, usize)>,
 }
 
 impl Picture<'_> {
@@ -241,6 +269,213 @@ impl Picture<'_> {
         // SAFETY: libvpx's image holds `rows` rows of `stride` bytes at this plane's pointer
         (unsafe { std::slice::from_raw_parts(self.img.planes[index], len) }, stride)
     }
+
+    /// Plane `index` as [`Picture::plane`] describes it, kept alive past the decoder's next
+    /// call without a copy: the decoder's buffer stays out of use until the returned plane (and
+    /// any other of this picture's) is dropped. `None` when this decoder's buffers aren't its own
+    /// to lend (VP8); copy the plane then.
+    pub fn retain_plane(&self, index: usize) -> Option<RetainedPlane> {
+        let (pool, slot) = self.slot?;
+        let (data, _) = self.plane(index);
+        let (ptr, len) = (data.as_ptr(), data.len());
+        if !pool.hold(slot, ptr, len) {
+            return None;
+        }
+        Some(RetainedPlane { pool: pool.clone(), slot, ptr, len })
+    }
+}
+
+/// A plane of a picture still in the decoder's own buffer, which it keeps from being written
+/// again while this lives (see [`Picture::retain_plane`]).
+pub struct RetainedPlane {
+    pool: Arc<FramePool>,
+    slot: usize,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: the bytes are only read, and nothing writes the buffer while it's held
+unsafe impl Send for RetainedPlane {}
+unsafe impl Sync for RetainedPlane {}
+
+impl AsRef<[u8]> for RetainedPlane {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `ptr..ptr+len` is inside the buffer of `slot`, which the pool neither frees nor
+        // hands to libvpx again while this holds it
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for RetainedPlane {
+    fn drop(&mut self) {
+        self.pool.unhold(self.slot);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame buffers
+
+/// How many buffers that nothing uses are kept for the next pictures (a steady stream needs one
+/// or two; more would only sit there).
+const IDLE_KEPT: usize = 1;
+
+/// The buffers libvpx decodes VP9 pictures into (its external frame buffer interface). A buffer
+/// is in use while libvpx references it (as the picture it is making, or as a reference for the
+/// next ones) or while a [`RetainedPlane`] borrows it; it is written again only when neither.
+#[derive(Default)]
+struct FramePool {
+    slots: Mutex<Vec<Option<Slot>>>,
+}
+
+struct Slot {
+    data: Box<[u8]>,
+    /// libvpx has been given it and hasn't released it.
+    decoder: bool,
+    /// Planes borrowed from it.
+    holds: usize,
+}
+
+impl Slot {
+    fn idle(&self) -> bool {
+        !self.decoder && self.holds == 0
+    }
+}
+
+impl FramePool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Option<Slot>>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A buffer of at least `min` bytes for libvpx: an idle one that fits (the smallest), else a
+    /// new one (zeroed, as libvpx's contract asks; an idle one is handed on as it is, which is
+    /// also what libvpx's own buffer list does). Returns its index, address and size.
+    fn take(&self, min: usize) -> (usize, *mut u8, usize) {
+        let mut slots = self.lock();
+        let best = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().filter(|s| s.idle() && s.data.len() >= min).map(|s| (i, s.data.len())))
+            .min_by_key(|&(_, len)| len);
+        let index = match best {
+            Some((i, _)) => i,
+            None => {
+                // too small ones are no use (the picture size changed): freed for the new one
+                let slot = Slot { data: vec![0u8; min].into_boxed_slice(), decoder: false, holds: 0 };
+                for s in slots.iter_mut() {
+                    if s.as_ref().is_some_and(|s| s.idle() && s.data.len() < min) {
+                        *s = None;
+                    }
+                }
+                match slots.iter().position(Option::is_none) {
+                    Some(i) => {
+                        slots[i] = Some(slot);
+                        i
+                    }
+                    None => {
+                        slots.push(Some(slot));
+                        slots.len() - 1
+                    }
+                }
+            }
+        };
+        let slot = slots[index].as_mut().expect("just chosen");
+        slot.decoder = true;
+        (index, slot.data.as_mut_ptr(), slot.data.len())
+    }
+
+    /// Frees buffers beyond what's worth keeping idle.
+    fn trim(slots: &mut [Option<Slot>]) {
+        let mut idle = 0;
+        for s in slots.iter_mut() {
+            if s.as_ref().is_some_and(Slot::idle) {
+                idle += 1;
+                if idle > IDLE_KEPT {
+                    *s = None;
+                }
+            }
+        }
+    }
+
+    fn release(&self, index: usize) {
+        let mut slots = self.lock();
+        if let Some(Some(s)) = slots.get_mut(index) {
+            s.decoder = false;
+        }
+        Self::trim(&mut slots);
+    }
+
+    fn release_all(&self) {
+        let mut slots = self.lock();
+        for s in slots.iter_mut().flatten() {
+            s.decoder = false;
+        }
+        Self::trim(&mut slots);
+    }
+
+    /// The buffer `ptr` lies in.
+    fn slot_of(&self, ptr: *const u8) -> Option<usize> {
+        let slots = self.lock();
+        let p = ptr as usize;
+        slots.iter().position(|s| {
+            s.as_ref().is_some_and(|s| {
+                let start = s.data.as_ptr() as usize;
+                p >= start && p < start + s.data.len()
+            })
+        })
+    }
+
+    /// Takes a hold on `slot` for `ptr..ptr+len`, which must lie inside it.
+    fn hold(&self, slot: usize, ptr: *const u8, len: usize) -> bool {
+        let mut slots = self.lock();
+        let Some(Some(s)) = slots.get_mut(slot) else { return false };
+        let start = s.data.as_ptr() as usize;
+        let (p, end) = (ptr as usize, ptr as usize + len);
+        if p < start || end > start + s.data.len() {
+            return false;
+        }
+        s.holds += 1;
+        true
+    }
+
+    fn unhold(&self, slot: usize) {
+        let mut slots = self.lock();
+        if let Some(Some(s)) = slots.get_mut(slot) {
+            s.holds = s.holds.saturating_sub(1);
+        }
+        Self::trim(&mut slots);
+    }
+}
+
+/// libvpx asks for a buffer (`vpx_get_frame_buffer_cb_fn_t`).
+unsafe extern "C" fn get_frame_buffer(
+    pool: *mut c_void,
+    min_size: usize,
+    fb: *mut sys::FrameBuffer,
+) -> std::ffi::c_int {
+    if pool.is_null() || fb.is_null() {
+        return -1;
+    }
+    // SAFETY: `pool` is the pointer given at registration, alive as long as the context is
+    let pool = unsafe { &*(pool as *const FramePool) };
+    let (index, data, size) = pool.take(min_size);
+    // SAFETY: `fb` is libvpx's, valid for the call
+    unsafe {
+        (*fb).data = data;
+        (*fb).size = size;
+        (*fb).priv_ = index as *mut c_void;
+    }
+    0
+}
+
+/// libvpx no longer references a buffer (`vpx_release_frame_buffer_cb_fn_t`).
+unsafe extern "C" fn release_frame_buffer(pool: *mut c_void, fb: *mut sys::FrameBuffer) -> std::ffi::c_int {
+    if pool.is_null() || fb.is_null() {
+        return -1;
+    }
+    // SAFETY: as in `get_frame_buffer`
+    let (pool, index) = unsafe { (&*(pool as *const FramePool), (*fb).priv_ as usize) };
+    pool.release(index);
+    0
 }
 
 // ---------------------------------------------------------------------------------------------

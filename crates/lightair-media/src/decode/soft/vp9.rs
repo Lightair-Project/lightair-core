@@ -7,9 +7,10 @@
 //! **Alpha**: a packet's `alpha` is a second VP9 frame whose luma plane is the alpha channel
 //! (WebM's convention). It's decoded by a second libvpx decoder and the picture comes out as
 //! [`PixelFormat::YuvaPlanar`]: the colour planes as libvpx made them (chroma still subsampled)
-//! and the alpha decoder's luma plane as the fourth, each copied row by row out of libvpx's
-//! buffers and nothing else done to them (an alpha picture of another size or depth than the
-//! colour's is fitted to it, the rare case).
+//! and the alpha decoder's luma plane as the fourth, each lent straight out of libvpx's own
+//! buffers (they stay out of its use until the picture is let go; rows are libvpx's stride apart)
+//! and nothing else done to them (an alpha picture of another size or depth than the colour's is
+//! fitted to it, the rare case). A plane that needs its depth changed, and VP8's, are copied.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -263,9 +264,14 @@ fn read(picture: &Picture<'_>, plane: usize) -> (Vec<u16>, usize, usize) {
     (samples, cols, rows)
 }
 
-/// A plane's rows copied as they are into a tightly packed plane (no change of depth).
+/// A plane as it is (no change of depth): libvpx's own buffer lent to the picture, rows `stride`
+/// bytes apart, nothing copied; or, when the decoder's buffers aren't lendable (VP8), its rows
+/// copied into a tightly packed plane.
 fn copy_plane(picture: &Picture<'_>, index: usize, pool: &PlanePool) -> Plane {
     let (data, stride) = picture.plane(index);
+    if let Some(retained) = picture.retain_plane(index) {
+        return Plane { data: Bytes::from_owner(retained), stride };
+    }
     let (sx, sy) = if index == 0 { (0, 0) } else { picture.chroma_shift() };
     let row_bytes = (picture.width() as usize).div_ceil(1 << sx) * picture.sample_bytes();
     let rows = (picture.height() as usize).div_ceil(1 << sy);

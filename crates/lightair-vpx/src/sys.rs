@@ -149,6 +149,30 @@ impl Image {
     }
 }
 
+/// `vpx_codec_frame_buffer_t`: a buffer the decoder writes a picture into.
+#[repr(C)]
+pub struct FrameBuffer {
+    pub data: *mut u8,
+    pub size: usize,
+    pub priv_: *mut c_void,
+}
+
+const _: () = {
+    use std::mem::offset_of;
+    // pointers and `size_t` are 8 bytes on both 64-bit targets (macOS and Windows), so the
+    // layout is the same: data 0, size 8, priv 16
+    assert!(size_of::<usize>() == 8);
+    assert!(offset_of!(FrameBuffer, data) == 0);
+    assert!(offset_of!(FrameBuffer, size) == 8);
+    assert!(offset_of!(FrameBuffer, priv_) == 16);
+    assert!(size_of::<FrameBuffer>() == 24);
+};
+
+/// `vpx_get_frame_buffer_cb_fn_t`.
+pub type GetFrameBuffer = unsafe extern "C" fn(priv_: *mut c_void, min_size: usize, fb: *mut FrameBuffer) -> c_int;
+/// `vpx_release_frame_buffer_cb_fn_t`.
+pub type ReleaseFrameBuffer = unsafe extern "C" fn(priv_: *mut c_void, fb: *mut FrameBuffer) -> c_int;
+
 /// The start of `vpx_codec_cx_pkt_t`: the kind, then (for frame and statistics packets) the
 /// buffer, its size, and for frames the time, duration and flags.
 #[repr(C)]
@@ -231,6 +255,12 @@ unsafe extern "C" {
         deadline: c_long,
     ) -> c_int;
     pub fn vpx_codec_get_frame(ctx: *mut Ctx, iter: *mut Iter) -> *mut Image;
+    pub fn vpx_codec_set_frame_buffer_functions(
+        ctx: *mut Ctx,
+        get: GetFrameBuffer,
+        release: ReleaseFrameBuffer,
+        priv_: *mut c_void,
+    ) -> c_int;
     pub fn vpx_codec_enc_config_default(iface: Iface, cfg: *mut EncCfg, usage: c_uint) -> c_int;
     pub fn vpx_codec_enc_init_ver(ctx: *mut Ctx, iface: Iface, cfg: *const EncCfg, flags: c_long, ver: c_int) -> c_int;
     pub fn vpx_codec_enc_config_set(ctx: *mut Ctx, cfg: *const EncCfg) -> c_int;
@@ -275,6 +305,14 @@ mod absent {
     }
     pub unsafe fn vpx_codec_get_frame(_: *mut Ctx, _: *mut Iter) -> *mut Image {
         std::ptr::null_mut()
+    }
+    pub unsafe fn vpx_codec_set_frame_buffer_functions(
+        _: *mut Ctx,
+        _: GetFrameBuffer,
+        _: ReleaseFrameBuffer,
+        _: *mut c_void,
+    ) -> c_int {
+        FAIL
     }
     pub unsafe fn vpx_codec_enc_config_default(_: Iface, _: *mut EncCfg, _: c_uint) -> c_int {
         FAIL
