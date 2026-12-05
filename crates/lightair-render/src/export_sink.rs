@@ -113,6 +113,64 @@ pub fn at_ms(i: u64, step: f64) -> u64 {
 /// The colour every export is tagged with: the canvas's, BT.709 (limited range).
 pub const EXPORT_COLOR: Color = Color::BT709;
 
+/// Where an export's time went, in seconds: logged when it ends (`LIGHTAIR_EXPORT_PROFILE=1`
+/// prints it too), what to look at when an export is slow.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Times {
+    /// The sound measured for its loudness before the first picture.
+    pub sound_first: f64,
+    /// The encoders and the file opened.
+    pub open: f64,
+    /// The renderer drawing the frames (decoding the sources included).
+    pub draw: f64,
+    /// Frames converted for the encoder and handed to the GPU.
+    pub convert: f64,
+    /// Waiting for the GPU to finish a converted frame.
+    pub gpu_wait: f64,
+    /// Inside the encoder's calls (a hardware encoder blocks there when it's busy).
+    pub encode: f64,
+    /// The export waiting for the encoder to take more pictures.
+    pub behind: f64,
+    /// The sound mixed and encoded alongside the pictures.
+    pub sound: f64,
+    /// The encoders emptied at the end.
+    pub flush: f64,
+    /// The file's index written and the file finished (fast start's rewrite included).
+    pub file: f64,
+    /// Pictures encoded.
+    pub pictures: u64,
+}
+
+impl Times {
+    fn log(&self, total: f64) {
+        let t = self;
+        tracing::debug!(?t, total, "export times");
+        if std::env::var_os("LIGHTAIR_EXPORT_PROFILE").is_some() {
+            eprintln!(
+                "export {:.3} s, {} pictures ({:.0}/s): sound first {:.3}, open {:.3}, draw {:.3}, convert {:.3}, \
+                 behind {:.3}, gpu wait {:.3}, encode {:.3}, sound {:.3}, flush {:.3}, file {:.3}",
+                total,
+                t.pictures,
+                t.pictures as f64 / total.max(1e-9),
+                t.sound_first,
+                t.open,
+                t.draw,
+                t.convert,
+                t.behind,
+                t.gpu_wait,
+                t.encode,
+                t.sound,
+                t.flush,
+                t.file
+            );
+        }
+    }
+}
+
+fn secs(t: std::time::Instant) -> f64 {
+    t.elapsed().as_secs_f64()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Writing: one file's tracks, from whichever thread the encoders hand packets on
 
@@ -139,7 +197,18 @@ struct Muxer {
     alpha: Option<(i64, Vec<u8>)>,
     error: Option<String>,
     pictures: u64,
+    /// Pictures (and their alpha) held until the sound has reached them, so the file stays
+    /// interleaved while the sound is still being measured for its loudness; their bytes.
+    held: std::collections::VecDeque<(EncodedVideo, Option<Vec<u8>>)>,
+    held_bytes: usize,
+    /// Where the sound written has reached (ns), and whether it's all written.
+    audio_at: i64,
+    audio_ended: bool,
 }
+
+/// The most pictures' bytes held for the sound: past it they're written as they come (the sound
+/// then follows them in the file).
+const HELD_MAX: usize = 128 << 20;
 
 impl Muxer {
     fn audio_track(&self) -> usize {
@@ -185,27 +254,58 @@ impl Muxer {
                 };
                 self.open(Some(f))?;
             }
-            let rec = self.recorder.as_mut().expect("opened");
-            self.pictures += 1;
-            match self.alpha.take() {
-                Some((pts, a)) if pts == p.pts_ns => rec.write_with_alpha(0, p.packet(), &a),
-                _ => rec.write(0, p.packet()),
-            }
+            let alpha = match self.alpha.take() {
+                Some((pts, a)) if pts == p.pts_ns => Some(a),
+                _ => None,
+            };
+            self.held_bytes += p.data.len() + alpha.as_ref().map_or(0, Vec::len);
+            self.held.push_back((p, alpha));
+            self.release()
         })();
         if let Err(e) = r {
             self.error = Some(e.to_string());
         }
     }
 
+    /// Writes the pictures held that the sound has reached (all of them once it's ended, or when
+    /// too many are held), in their order.
+    fn release(&mut self) -> Result<(), lightair_encode::Error> {
+        let waits = self.audio.is_some() && !self.audio_ended;
+        while let Some((p, _)) = self.held.front() {
+            if waits && p.dts_ns > self.audio_at && self.held_bytes <= HELD_MAX {
+                break;
+            }
+            let (p, alpha) = self.held.pop_front().expect("there's one");
+            self.held_bytes -= p.data.len() + alpha.as_ref().map_or(0, Vec::len);
+            let rec = self.recorder.as_mut().expect("opened");
+            self.pictures += 1;
+            match alpha {
+                Some(a) => rec.write_with_alpha(0, p.packet(), &a)?,
+                None => rec.write(0, p.packet())?,
+            }
+        }
+        Ok(())
+    }
+
     fn audio(&mut self, data: &[u8], pts_ns: i64) -> Result<(), String> {
         let at = self.audio_track();
+        self.audio_at = self.audio_at.max(pts_ns);
         match &mut self.recorder {
-            Some(r) => r.write(at, Packet::audio(data, pts_ns)).map_err(|e| e.to_string()),
+            Some(r) => {
+                r.write(at, Packet::audio(data, pts_ns)).map_err(|e| e.to_string())?;
+                self.release().map_err(|e| e.to_string())
+            }
             None => {
                 self.waiting_audio.push((data.to_vec(), pts_ns));
                 Ok(())
             }
         }
+    }
+
+    /// The sound is all written: the pictures held go in.
+    fn end_audio(&mut self) -> Result<(), String> {
+        self.audio_ended = true;
+        if self.recorder.is_some() { self.release().map_err(|e| e.to_string()) } else { Ok(()) }
     }
 
     fn cue(&mut self, c: Cue) -> Result<(), String> {
@@ -362,7 +462,7 @@ mod vt_planes {
                     )
                 });
             }
-            if self.entries.len() >= 16 {
+            if self.entries.len() >= 32 {
                 self.entries.remove(0);
             }
             self.entries.push((key, textures.clone()));
@@ -376,12 +476,13 @@ mod vt_planes {
 enum VideoOut {
     #[cfg(target_os = "macos")]
     Toolbox {
-        encoder: lightair_encode::apple::VideoEncoder,
+        encoder: Arc<lightair_encode::apple::VideoEncoder>,
         planes: vt_planes::Cache,
         passes: Vec<(Pass, wgpu::TextureFormat)>,
-        /// Pictures converted on the GPU and not yet handed to the encoder: each goes once the
-        /// GPU has finished it (its flag set), so drawing the next frames overlaps encoding.
-        pending: std::collections::VecDeque<Pending>,
+        /// Pictures converted on the GPU, to the feeder: it hands each to the encoder once the GPU
+        /// has finished it, so drawing and converting the next frames overlaps encoding.
+        feed: Option<std::sync::mpsc::SyncSender<Pending>>,
+        feeder: Option<std::thread::JoinHandle<Fed>>,
     },
     /// Windows: the GPU's own encoder, fed its shared input textures.
     #[cfg(windows)]
@@ -440,15 +541,13 @@ struct Job {
     fps: (u32, u32),
     coding: Coding,
     video: Option<VideoOut>,
-    audio: Option<AudioOut>,
-    sound: Option<Box<dyn Sound>>,
-    /// Frames of sound given so far, its rate and channels.
-    sounded: u64,
+    /// The sound, made and encoded on its own thread.
+    voice: Option<VoiceThread>,
     rate: u32,
-    channels: u32,
     muxer: Option<Shared>,
     cues: Vec<Cue>,
     border: [f32; 4],
+    times: Times,
 }
 
 impl Job {
@@ -470,13 +569,15 @@ impl Job {
     fn picture(&mut self, frame: &wgpu::Texture, pts: i64, keyframe: bool) -> Result<(), String> {
         let place = Place::fit((frame.width(), frame.height()), self.size);
         let Some(video) = &mut self.video else { return Ok(()) };
+        let t0 = std::time::Instant::now();
+        self.times.pictures += 1;
         let g = &mut self.gpu;
         // (written to by reference only for VideoToolbox's buffers)
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut enc = g.device.create_command_encoder(&Default::default());
         match video {
             #[cfg(target_os = "macos")]
-            VideoOut::Toolbox { encoder, planes, passes, pending } => {
+            VideoOut::Toolbox { encoder, planes, passes, feed, .. } => {
                 let pool = encoder.pixel_buffer_pool().ok_or("the encoder has no pixel buffers")?;
                 let buffer = vt_planes::buffer(&pool).ok_or("the encoder gave no pixel buffer")?;
                 let formats: Vec<wgpu::TextureFormat> = passes.iter().map(|(_, f)| *f).collect();
@@ -489,15 +590,16 @@ impl Job {
                     .map(|((pass, _), texture)| crate::to_yuv::Target::whole(*pass, texture))
                     .collect();
                 g.converter.convert(&g.queue, &mut enc, frame, &self.coding, &place, self.border, &targets);
-                g.queue.submit([enc.finish()]);
-                // the picture must be whole before the encoder reads it: handed over once the GPU
-                // says so, the next frames drawn meanwhile
-                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let flag = done.clone();
-                g.queue.on_submitted_work_done(move || flag.store(true, std::sync::atomic::Ordering::Release));
-                pending.push_back(Pending { buffer, pts, keyframe, done });
-                let wait = pending.len() > PENDING_MAX;
-                hand_over(&g.device, encoder, pending, wait)?;
+                // the picture must be whole before the encoder reads it: the feeder hands it over
+                // once the GPU says so, the next frames drawn meanwhile
+                let index = g.queue.submit([enc.finish()]);
+                self.times.convert += secs(t0);
+                let t0 = std::time::Instant::now();
+                let feed = feed.as_ref().ok_or("the encoder has stopped")?;
+                // (waits here when the encoder is that far behind)
+                feed.send(Pending { buffer: PixelBuffer(buffer), pts, keyframe, index })
+                    .map_err(|_| "the encoder has stopped".to_string())?;
+                self.times.behind += secs(t0);
             }
             #[cfg(windows)]
             VideoOut::Hardware(hw) => {
@@ -595,12 +697,114 @@ impl Job {
         Ok(())
     }
 
-    /// Sound up to frame `until` (at its rate).
-    fn sound_to(&mut self, until: u64) -> Result<(), String> {
-        let Some(sound) = &mut self.sound else { return Ok(()) };
+    /// Cues whose start the pictures have reached (`until_ns`; `None`: all).
+    fn cues_to(&mut self, until_ns: Option<i64>) -> Result<(), String> {
+        let Some(m) = &self.muxer else { return Ok(()) };
+        while self.cues.first().is_some_and(|c| until_ns.is_none_or(|u| c.start_ns <= u)) {
+            let c = self.cues.remove(0);
+            lock(m).cue(c)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Times, String> {
+        let t0 = std::time::Instant::now();
+        // the pictures still inside the encoders
+        match self.video.take() {
+            #[cfg(target_os = "macos")]
+            Some(VideoOut::Toolbox { encoder, mut feed, mut feeder, .. }) => {
+                // the feeder hands over what it has, then stops
+                drop(feed.take());
+                if let Some(fed) = feeder.take().and_then(|f| f.join().ok()) {
+                    self.times.gpu_wait += fed.gpu_wait;
+                    self.times.encode += fed.encode;
+                }
+                encoder.flush();
+                drop(encoder);
+            }
+            #[cfg(windows)]
+            Some(VideoOut::Hardware(hw)) => hw.finish()?,
+            Some(VideoOut::Vp9 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
+            Some(VideoOut::Av1 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
+            Some(VideoOut::Ffv1 { mut encoder, opts, mut held, read, .. }) => {
+                // an export of a single picture
+                if encoder.is_none() && !held.is_empty() {
+                    let w = read.textures[0].1.width() as usize;
+                    ffv1_start(&mut encoder, &opts, &mut held, w, self.fps, self.muxer.as_ref())?;
+                }
+            }
+            Some(VideoOut::Gif { mut writer, mut held, path, opts, delay_ns, .. }) => {
+                if writer.is_none() {
+                    open_gif(&mut writer, &mut held, &path, &opts, delay_ns)?;
+                }
+                if let Some(w) = writer {
+                    w.finish().map_err(|e| e.to_string())?;
+                }
+            }
+            _ => {}
+        }
+        self.check()?;
+        // the sound's thread finishes what's left of it
+        let sounded = match self.voice.as_mut().and_then(|v| v.thread.take()) {
+            Some(t) => {
+                let (sounded, first, made) = t.join().map_err(|_| "the sound's thread failed".to_string())??;
+                self.times.sound_first += first;
+                self.times.sound += made;
+                sounded
+            }
+            None => 0,
+        };
+        self.cues_to(None)?;
+        self.times.flush += secs(t0);
+        let t0 = std::time::Instant::now();
+        if let Some(m) = self.muxer.take() {
+            let mut m = Arc::try_unwrap(m)
+                .map_err(|_| "the file is still in use".to_string())?
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = m.error.take() {
+                return Err(e);
+            }
+            if m.recorder.is_some() {
+                m.end_audio()?;
+            }
+            if m.recorder.is_none() {
+                // nothing but sound and captions (a sound file, or pictures that never came)
+                if m.video {
+                    return Err("no picture was encoded".into());
+                }
+                m.open(None).map_err(|e| e.to_string())?;
+            }
+            let at = m.audio_track();
+            let mut r = m.recorder.take().expect("opened");
+            if m.audio.is_some() {
+                r.set_audio_length(at, sounded);
+            }
+            r.finish().map_err(|e| e.to_string())?;
+        }
+        self.times.file += secs(t0);
+        Ok(self.times)
+    }
+}
+
+/// The sound's side of an export: where it comes from and where it goes.
+struct Voice {
+    audio: Option<AudioOut>,
+    sound: Option<Box<dyn Sound>>,
+    /// Frames of sound given so far, its rate and channels.
+    sounded: u64,
+    rate: u32,
+    channels: u32,
+    muxer: Option<Shared>,
+}
+
+impl Voice {
+    /// Sound up to frame `until` (at its rate); false once the sound has ended.
+    fn sound_to(&mut self, until: u64) -> Result<bool, String> {
+        let Some(sound) = &mut self.sound else { return Ok(false) };
         while self.sounded < until {
             let want = (until - self.sounded) as usize;
-            let Some(piece) = sound.read(want) else { break };
+            let Some(piece) = sound.read(want) else { return Ok(false) };
             let pts = (self.sounded as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64;
             self.sounded += (piece.len() / self.channels.max(1) as usize) as u64;
             match &mut self.audio {
@@ -631,53 +835,11 @@ impl Job {
                 None => {}
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Cues whose start the pictures have reached (`until_ns`; `None`: all).
-    fn cues_to(&mut self, until_ns: Option<i64>) -> Result<(), String> {
-        let Some(m) = &self.muxer else { return Ok(()) };
-        while self.cues.first().is_some_and(|c| until_ns.is_none_or(|u| c.start_ns <= u)) {
-            let c = self.cues.remove(0);
-            lock(m).cue(c)?;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<(), String> {
-        // the pictures still inside the encoders
-        match self.video.take() {
-            #[cfg(target_os = "macos")]
-            Some(VideoOut::Toolbox { encoder, mut pending, .. }) => {
-                while !pending.is_empty() {
-                    hand_over(&self.gpu.device, &encoder, &mut pending, true)?;
-                }
-                encoder.flush();
-                drop(encoder);
-            }
-            #[cfg(windows)]
-            Some(VideoOut::Hardware(hw)) => hw.finish()?,
-            Some(VideoOut::Vp9 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
-            Some(VideoOut::Av1 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
-            Some(VideoOut::Ffv1 { mut encoder, opts, mut held, read, .. }) => {
-                // an export of a single picture
-                if encoder.is_none() && !held.is_empty() {
-                    let w = read.textures[0].1.width() as usize;
-                    ffv1_start(&mut encoder, &opts, &mut held, w, self.fps, self.muxer.as_ref())?;
-                }
-            }
-            Some(VideoOut::Gif { mut writer, mut held, path, opts, delay_ns, .. }) => {
-                if writer.is_none() {
-                    open_gif(&mut writer, &mut held, &path, &opts, delay_ns)?;
-                }
-                if let Some(w) = writer {
-                    w.finish().map_err(|e| e.to_string())?;
-                }
-            }
-            _ => {}
-        }
-        self.check()?;
-        let sounded = self.sounded;
+    /// What the encoder holds, into the file; the frames of sound given.
+    fn finish(mut self) -> Result<u64, String> {
         match self.audio.take() {
             Some(AudioOut::Encoder(mut e)) => {
                 let packets = e.flush().map_err(|e| e.to_string())?;
@@ -706,65 +868,167 @@ impl Job {
             }
             _ => {}
         }
-        self.cues_to(None)?;
-        if let Some(m) = self.muxer.take() {
-            let mut m = Arc::try_unwrap(m)
-                .map_err(|_| "the file is still in use".to_string())?
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(e) = m.error.take() {
-                return Err(e);
-            }
-            if m.recorder.is_none() {
-                // nothing but sound and captions (a sound file, or pictures that never came)
-                if m.video {
-                    return Err("no picture was encoded".into());
-                }
-                m.open(None).map_err(|e| e.to_string())?;
-            }
-            let at = m.audio_track();
-            let mut r = m.recorder.take().expect("opened");
-            if m.audio.is_some() {
-                r.set_audio_length(at, sounded);
-            }
-            r.finish().map_err(|e| e.to_string())?;
+        if let Some(m) = &self.muxer {
+            lock(m).end_audio()?;
         }
-        Ok(())
+        Ok(self.sounded)
+    }
+}
+
+/// The frames of sound given, and the seconds spent measuring it and making it.
+type Voiced = (u64, f64, f64);
+
+/// How far the sound may go (frames at its rate), and whether the pictures are all made (or the
+/// export has stopped).
+#[derive(Default)]
+struct Pace {
+    until: u64,
+    done: bool,
+    stop: bool,
+}
+
+/// The sound made on a thread of its own: first measured for its loudness (while the first
+/// pictures are made), then mixed and encoded a second ahead of the pictures, so the file stays
+/// interleaved. Its result: the frames given, and the seconds spent measuring and making it.
+struct VoiceThread {
+    pace: Arc<(Mutex<Pace>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<Result<Voiced, String>>>,
+}
+
+impl VoiceThread {
+    fn start(mut voice: Voice) -> Result<VoiceThread, String> {
+        let pace = Arc::new((Mutex::new(Pace::default()), std::sync::Condvar::new()));
+        let p = pace.clone();
+        let muxer = voice.muxer.clone();
+        let thread = std::thread::Builder::new()
+            .name("lightair-export-sound".into())
+            .spawn(move || {
+                let t0 = std::time::Instant::now();
+                if let Some(s) = voice.sound.as_mut() {
+                    s.prepare();
+                }
+                let first = secs(t0);
+                let t0 = std::time::Instant::now();
+                let r = (|| {
+                    loop {
+                        let (until, done) = {
+                            let (m, cv) = &*p;
+                            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.until <= voice.sounded && !g.done && !g.stop {
+                                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if g.stop {
+                                return Err("stopped".to_string());
+                            }
+                            (g.until, g.done)
+                        };
+                        let more = voice.sound_to(until)?;
+                        if !more || (done && voice.sounded >= until) {
+                            break;
+                        }
+                    }
+                    voice.finish()
+                })();
+                if let (Err(e), Some(m)) = (&r, &muxer) {
+                    lock(m).error.get_or_insert(e.clone());
+                }
+                r.map(|sounded| (sounded, first, secs(t0)))
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(VoiceThread { pace, thread: Some(thread) })
+    }
+
+    /// The sound may go up to frame `until`; `done`: to its end.
+    fn allow(&self, until: u64, done: bool) {
+        let (m, cv) = &*self.pace;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.until = g.until.max(until);
+        g.done |= done;
+        cv.notify_one();
+    }
+}
+
+impl Drop for VoiceThread {
+    /// An export given up: the sound's thread stops where it is.
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            let (m, cv) = &*self.pace;
+            m.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+            cv.notify_one();
+        }
     }
 }
 
 /// macOS: a picture in an encoder's buffer, waiting for the GPU to finish it.
 #[cfg(target_os = "macos")]
 struct Pending {
-    buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    buffer: PixelBuffer,
     pts: i64,
     keyframe: bool,
-    done: Arc<std::sync::atomic::AtomicBool>,
+    /// The GPU work that fills it.
+    index: wgpu::SubmissionIndex,
 }
 
-/// How many pictures may wait for the GPU before the export waits for it.
+/// An encoder's pixel buffer handed to the feeder's thread.
 #[cfg(target_os = "macos")]
-const PENDING_MAX: usize = 3;
+struct PixelBuffer(objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>);
 
-/// Hands the pictures the GPU has finished to the encoder, in order (`wait`: at least the
-/// oldest, waiting for the GPU if need be).
+// SAFETY: a pixel buffer is reference counted atomically; once the GPU has finished filling it
+// only the encoder reads it
 #[cfg(target_os = "macos")]
-fn hand_over(
-    device: &wgpu::Device,
-    encoder: &lightair_encode::apple::VideoEncoder,
-    pending: &mut std::collections::VecDeque<Pending>,
-    wait: bool,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    let _ = device.poll(wgpu::PollType::Poll);
-    if wait && pending.front().is_some_and(|p| !p.done.load(Ordering::Acquire)) {
-        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-    }
-    while pending.front().is_some_and(|p| p.done.load(Ordering::Acquire)) {
-        let p = pending.pop_front().expect("there's one");
-        encoder.encode(&p.buffer, p.pts, p.keyframe).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+unsafe impl Send for PixelBuffer {}
+
+/// How many converted pictures may wait for the feeder before the export waits for it: enough to
+/// keep the encoder busy while a frame is drawn and the sound made, few enough to hold the
+/// encoder's buffers to a handful.
+#[cfg(target_os = "macos")]
+const FEED_DEPTH: usize = 6;
+
+/// What the feeder's thread spent its time on.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Fed {
+    gpu_wait: f64,
+    encode: f64,
+}
+
+/// macOS: the encoder's feeder: on its own thread, each converted picture in order, handed to
+/// the encoder once the GPU has finished it (the encoder's call blocks while it's busy, so the
+/// export's thread goes on drawing meanwhile). A failure goes into the file's error.
+#[cfg(target_os = "macos")]
+fn start_feeder(
+    device: wgpu::Device,
+    encoder: Arc<lightair_encode::apple::VideoEncoder>,
+    muxer: Shared,
+) -> Result<(std::sync::mpsc::SyncSender<Pending>, std::thread::JoinHandle<Fed>), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Pending>(FEED_DEPTH);
+    let thread = std::thread::Builder::new()
+        .name("lightair-export-feeder".into())
+        .spawn(move || {
+            let mut fed = Fed::default();
+            let mut failed = false;
+            for p in rx {
+                if failed {
+                    continue;
+                }
+                let t0 = std::time::Instant::now();
+                let ready = device.poll(wgpu::PollType::Wait { submission_index: Some(p.index), timeout: None });
+                fed.gpu_wait += secs(t0);
+                let t0 = std::time::Instant::now();
+                let r = match ready {
+                    Ok(_) => encoder.encode(&p.buffer.0, p.pts, p.keyframe).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                fed.encode += secs(t0);
+                if let Err(e) = r {
+                    lock(&muxer).error.get_or_insert(e);
+                    failed = true;
+                }
+            }
+            fed
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((tx, thread))
 }
 
 /// Frames a GIF holds before its palette is made.
@@ -1077,9 +1341,10 @@ pub fn export(
     let fps = rate_of(s.fps_for(seq.fps));
     let fps_f = fps.0 as f64 / fps.1 as f64;
     let target = s.target(out);
-    // the sound, brought to its loudness before anything is written
+    let started_at = std::time::Instant::now();
+    // the sound, measured for its loudness on its own thread while the first pictures are made
     let sound = match Format::of_export(&s).filter(|_| s.audio.is_some()) {
-        Some(f) => SoundOut::new(r.seq(), (start, end), f, Target::of_export(&s))
+        Some(f) => SoundOut::unmeasured(r.seq(), (start, end), f, Target::of_export(&s))
             .map_err(before)?
             .map(|o| Box::new(o) as Box<dyn Sound>),
         None => None,
@@ -1090,7 +1355,10 @@ pub fn export(
     } else {
         Vec::new()
     };
+    let sound_first = secs(started_at);
+    let t0 = std::time::Instant::now();
     let mut w = Writer::open(&s, s.size_for(seq.size), fps, &target, 2.0, sound, cues).map_err(before)?;
+    let open = secs(t0);
     let frames = if s.container.has_video() { (total_ms as f64 * fps_f / 1000.0).ceil() as u64 } else { 0 };
     // the export's frames: drawn into a float texture kept on the GPU
     let prior_fps = r.export_begin(fps_f, s.keeps_alpha()).map_err(|e| Failure { started: false, error: e })?;
@@ -1099,12 +1367,15 @@ pub fn export(
         let step = 1000.0 / fps_f;
         let mut started = false;
         let mut last_cut_key: Option<u64> = None;
+        let mut draw = 0.0;
         for i in 0..frames {
             let t = start + at_ms(i, step);
             if t >= end {
                 break;
             }
+            let t0 = std::time::Instant::now();
             let frame = r.export_frame(t);
+            draw += secs(t0);
             // a keyframe where a cut falls since the last picture (not twice in half a second)
             let prev = if i == 0 { start } else { start + at_ms(i - 1, step) + 1 };
             let at_cut = i > 0 && cuts.iter().any(|c| (prev..=t).contains(c));
@@ -1121,7 +1392,9 @@ pub fn export(
                 return Err(Failure { started: true, error: MediaError::Failed("stopped".into()) });
             }
         }
-        w.finish().map_err(after)
+        let times = w.finish_timed().map_err(after)?;
+        Times { sound_first, open, draw, ..times }.log(secs(started_at));
+        Ok(())
     })();
     r.export_end(prior_fps);
     result
@@ -1134,6 +1407,9 @@ pub trait Sound: Send {
     fn frames(&self) -> u64;
     /// The next piece, at most `max_frames` long; `None` at the end.
     fn read(&mut self, max_frames: usize) -> Option<Vec<f32>>;
+    /// Whatever has to be done before the first piece (measuring it for its loudness), called
+    /// on the sound's thread while the first pictures are made.
+    fn prepare(&mut self) {}
 }
 
 impl Sound for SoundOut {
@@ -1147,6 +1423,10 @@ impl Sound for SoundOut {
 
     fn read(&mut self, max_frames: usize) -> Option<Vec<f32>> {
         SoundOut::read(self, max_frames)
+    }
+
+    fn prepare(&mut self) {
+        SoundOut::prepare(self)
     }
 }
 
@@ -1257,6 +1537,10 @@ impl Writer {
                 alpha: None,
                 error: None,
                 pictures: 0,
+                held: Default::default(),
+                held_bytes: 0,
+                audio_at: i64::MIN,
+                audio_ended: false,
             }))
         });
         // (a GIF's palette is made from its first frames)
@@ -1343,7 +1627,15 @@ impl Writer {
                     if encoder.pixel_buffer_pool().is_none() {
                         return Err("the video encoder has no pixel buffer pool".into());
                     }
-                    VideoOut::Toolbox { encoder, planes: vt_planes::Cache::new(), passes, pending: Default::default() }
+                    let encoder = Arc::new(encoder);
+                    let (feed, feeder) = start_feeder(gpu.device.clone(), encoder.clone(), m.clone())?;
+                    VideoOut::Toolbox {
+                        encoder,
+                        planes: vt_planes::Cache::new(),
+                        passes,
+                        feed: Some(feed),
+                        feeder: Some(feeder),
+                    }
                 }
                 VideoCodec::Vp9 => {
                     let ten = ten && !alpha;
@@ -1456,22 +1748,31 @@ impl Writer {
             })
         };
         let border = if alpha { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
+        let sound_frames = sound.as_ref().map_or(0, |s| s.frames());
+        let voice = match audio {
+            Some(audio) => Some(VoiceThread::start(Voice {
+                audio: Some(audio),
+                sound,
+                sounded: 0,
+                rate,
+                channels,
+                muxer: muxer.clone(),
+            })?),
+            None => None,
+        };
         let job = Job {
             gpu: Gpu { converter: Converter::new(&gpu.device), device: gpu.device, queue: gpu.queue },
             size,
             fps,
             coding,
             video,
-            audio,
-            sound,
-            sounded: 0,
+            voice,
             rate,
-            channels,
             muxer,
             cues,
             border,
+            times: Times::default(),
         };
-        let sound_frames = job.sound.as_ref().map_or(0, |s| s.frames());
         Ok(Writer { job, sound_frames })
     }
 
@@ -1491,13 +1792,22 @@ impl Writer {
     /// The sound up to a second past `ms` (from the start), and the captions that start by then.
     pub fn ahead(&mut self, ms: u64) -> Result<(), String> {
         let want = (ms * self.job.rate as u64 / 1000 + self.job.rate as u64).min(self.sound_frames);
-        self.job.sound_to(want)?;
+        if let Some(v) = &self.job.voice {
+            v.allow(want, false);
+        }
         self.job.cues_to(Some(ms as i64 * 1_000_000))
     }
 
     /// The rest of the sound, what the encoders hold, and the file's index: it's complete.
-    pub fn finish(mut self) -> Result<(), String> {
-        self.job.sound_to(self.sound_frames)?;
+    pub fn finish(self) -> Result<(), String> {
+        self.finish_timed().map(|_| ())
+    }
+
+    /// [`Writer::finish`], and where the time went.
+    pub fn finish_timed(self) -> Result<Times, String> {
+        if let Some(v) = &self.job.voice {
+            v.allow(self.sound_frames, true);
+        }
         self.job.finish()
     }
 }

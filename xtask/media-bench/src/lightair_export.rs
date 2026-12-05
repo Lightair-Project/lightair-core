@@ -274,35 +274,103 @@ pub fn proxy_meas(path: &Path, out: &Path) -> Res<Meas> {
     })
 }
 
+/// The first frame of a GIF as RGBA at its own size.
+fn gif_first(path: &Path) -> Res<Vec<u8>> {
+    let (_, d) = run_ff(
+        av(&["-i", &s(path), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]),
+        proc::Options { keep_stdout: true, feed: None },
+    )
+    .map_err(e)?;
+    Ok(d.stdout)
+}
+
+/// An RGBA picture scaled to `to` by Lanczos-3 in linear light (sRGB decoded, filtered,
+/// encoded again), as Lightair's export scales: the reference its scaled GIF is judged against.
+fn scale_linear(rgba: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
+    fn lin(v: u8) -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    fn enc(l: f32) -> u8 {
+        let l = l.clamp(0.0, 1.0);
+        let c = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (c * 255.0).round() as u8
+    }
+    fn lanczos(x: f32) -> f32 {
+        if x.abs() < 1e-6 {
+            return 1.0;
+        }
+        if x.abs() >= 3.0 {
+            return 0.0;
+        }
+        let px = std::f32::consts::PI * x;
+        3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+    }
+    // per output position: the source taps and their weights
+    fn taps(n_in: usize, n_out: usize) -> Vec<Vec<(usize, f32)>> {
+        let k = n_in as f32 / n_out as f32;
+        let support = 3.0 * k.max(1.0);
+        (0..n_out)
+            .map(|o| {
+                let c = (o as f32 + 0.5) * k - 0.5;
+                let (lo, hi) = ((c - support).floor() as i64, (c + support).ceil() as i64);
+                let mut t: Vec<(usize, f32)> = (lo..=hi)
+                    .map(|i| (i.clamp(0, n_in as i64 - 1) as usize, lanczos((i as f32 - c) / k.max(1.0))))
+                    .filter(|(_, w)| *w != 0.0)
+                    .collect();
+                let sum: f32 = t.iter().map(|(_, w)| w).sum();
+                t.iter_mut().for_each(|(_, w)| *w /= sum);
+                t
+            })
+            .collect()
+    }
+    let ((w0, h0), (w1, h1)) = (from, to);
+    let table: Vec<f32> = (0..=255u8).map(lin).collect();
+    let src: Vec<f32> = rgba.iter().map(|v| table[*v as usize]).collect();
+    let (tx, ty) = (taps(w0, w1), taps(h0, h1));
+    let mut mid = vec![0f32; w1 * h0 * 4];
+    for y in 0..h0 {
+        for (x, t) in tx.iter().enumerate() {
+            for c in 0..4 {
+                mid[(y * w1 + x) * 4 + c] = t.iter().map(|(i, w)| src[(y * w0 + i) * 4 + c] * w).sum();
+            }
+        }
+    }
+    let mut out = vec![0u8; w1 * h1 * 4];
+    for (y, t) in ty.iter().enumerate() {
+        for x in 0..w1 {
+            for c in 0..4 {
+                let v: f32 = t.iter().map(|(i, w)| mid[(i * w1 + x) * 4 + c] * w).sum();
+                out[(y * w1 + x) * 4 + c] = if c == 3 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 } else { enc(v) };
+            }
+        }
+    }
+    out
+}
+
 /// Lightair's GIF of the generated frames: 15 fps, 960 wide (what FFmpeg's row makes).
+///
+/// Quality is judged two ways, fairly to both scalers: the scaled GIF's first frame against a
+/// reference scaled in linear light, as Lightair's export scales (FFmpeg's row is judged against
+/// one scaled in gamma-encoded RGB, as FFmpeg scales; that number is given here too, for
+/// information); and, for the palette and dither alone, a GIF at the source's own size (no
+/// scaling) from Lightair and from today's FFmpeg graph, each against the source frame.
 pub fn gif_meas(out: &Path) -> Res<Meas> {
     setup();
     let (rgba, textures) = frames()?;
     let settings = ExportSettings { size: Some((W, H)), ..PRESETS[11].2 };
     let size = settings.size_for((W, H));
+    let (sw, sh) = (size.0 as usize, size.1 as usize);
     // the row's 30 frames at 30 fps become 15 at 15 fps (every other one)
     let half: Vec<wgpu::Texture> = textures.iter().step_by(2).cloned().collect();
-    let mut m = encode(&settings, size, 15, &half, (TOTAL / 3 / 2).max(1), out)?;
-    // the first frame against the source frame scaled the same way
-    let (_, gif0) = run_ff(
-        av(&[
-            "-i",
-            &s(out),
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale={}:{}", size.0, size.1),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ]),
-        proc::Options { keep_stdout: true, feed: None },
-    )
-    .map_err(e)?;
-    let first = Arc::new(rgba[..(W * H * 4) as usize].to_vec());
-    let (_, src0) = run_ff(
+    let count = (TOTAL / 3 / 2).max(1);
+    let mut m = encode(&settings, size, 15, &half, count, out)?;
+    let first = &rgba[..(W * H * 4) as usize];
+    let gif0 = gif_first(out)?;
+    // the scaled GIF against the source scaled in linear light, and in gamma-encoded RGB
+    let linear = scale_linear(first, (W as usize, H as usize), (sw, sh));
+    let first_arc = Arc::new(first.to_vec());
+    let (_, gamma) = run_ff(
         av(&[
             "-f",
             "rawvideo",
@@ -315,7 +383,7 @@ pub fn gif_meas(out: &Path) -> Res<Meas> {
             "-frames:v",
             "1",
             "-vf",
-            &format!("scale={}:{}:flags=lanczos", size.0, size.1),
+            &format!("scale={sw}:{sh}:flags=lanczos"),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -325,16 +393,63 @@ pub fn gif_meas(out: &Path) -> Res<Meas> {
         proc::Options {
             keep_stdout: true,
             feed: Some(Box::new(move |w: &mut dyn Write| {
-                let _ = w.write_all(&first);
+                let _ = w.write_all(&first_arc);
             })),
         },
     )
     .map_err(e)?;
+    // palette and dither alone: both at the source's size, against the source frame
+    let full = out.with_file_name("export_lightair_fullsize.gif");
+    encode(&settings, (W, H), 15, &half, count, &full)?;
+    let ours_full = gif_first(&full)?;
+    let ff_full = out.with_file_name("export_ffmpeg_fullsize.gif");
+    let frames30 = rgba.clone();
+    run_ff(
+        av(&[
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{W}x{H}"),
+            "-r",
+            "30",
+            "-i",
+            "-",
+            "-filter_complex",
+            "[0:v]fps=15,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+            "-loop",
+            "0",
+            &s(&ff_full),
+        ]),
+        proc::Options {
+            keep_stdout: false,
+            feed: Some(Box::new(move |w: &mut dyn Write| {
+                let _ = w.write_all(&frames30);
+            })),
+        },
+    )
+    .map_err(e)?;
+    let theirs_full = gif_first(&ff_full)?;
+    let (fw, fh) = (W as usize, H as usize);
     m.note = format!(
-        "{:.2} MB; first frame PSNR {:.1} dB, SSIM {:.3}",
+        "{:.2} MB; first frame PSNR {:.1} dB, SSIM {:.3} against the source scaled in linear light (as Lightair \
+         scales; {:.3} against it scaled in gamma-encoded RGB, as FFmpeg's row is judged); at the source's size \
+         (palette and dither alone) Lightair SSIM {:.3}, PSNR {:.1} dB ({:.2} MB) against today's FFmpeg graph \
+         {:.3}, {:.1} dB ({:.2} MB)",
         size_mb(out),
-        crate::metrics::psnr(&gif0.stdout, &src0.stdout),
-        crate::metrics::ssim_rgba(&gif0.stdout, &src0.stdout, size.0 as usize, size.1 as usize)
+        crate::metrics::psnr(&gif0, &linear),
+        crate::metrics::ssim_rgba(&gif0, &linear, sw, sh),
+        crate::metrics::ssim_rgba(&gif0, &gamma.stdout, sw, sh),
+        crate::metrics::ssim_rgba(&ours_full, first, fw, fh),
+        crate::metrics::psnr(&ours_full, first),
+        size_mb(&full),
+        crate::metrics::ssim_rgba(&theirs_full, first, fw, fh),
+        crate::metrics::psnr(&theirs_full, first),
+        size_mb(&ff_full),
     );
+    let _ = std::fs::remove_file(full);
+    let _ = std::fs::remove_file(ff_full);
     Ok(m)
 }

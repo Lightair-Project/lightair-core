@@ -87,6 +87,8 @@ pub struct SoundOut {
     normalize: Option<Normalize>,
     /// The loudness before normalising (when it was asked for).
     before: Option<Loudness>,
+    /// The loudness still to be measured for ([`SoundOut::prepare`]).
+    target: Option<Target>,
     pass: Pass,
 }
 
@@ -100,20 +102,43 @@ impl SoundOut {
         format: Format,
         target: Option<Target>,
     ) -> Result<Option<SoundOut>, MediaError> {
+        let mut out = Self::unmeasured(seq, (from_ms, to_ms), format, target)?;
+        if let Some(o) = &mut out {
+            o.prepare();
+        }
+        Ok(out)
+    }
+
+    /// [`SoundOut::new`] with the measuring left for [`SoundOut::prepare`] (on another thread,
+    /// say, while an export's pictures are made): what it gives is the same.
+    pub fn unmeasured(
+        seq: SeqRef<'_>,
+        (from_ms, to_ms): (u64, u64),
+        format: Format,
+        target: Option<Target>,
+    ) -> Result<Option<SoundOut>, MediaError> {
         let Some(mix) = Mix::new(seq, RATE)? else { return Ok(None) };
         let to_ms = to_ms.min(seq.duration_ms());
         let from_ms = from_ms.min(to_ms);
         let format = Format { rate: format.rate.max(1), channels: format.channels.clamp(1, 2) };
-        let mut out = SoundOut {
-            first: from_ms * RATE as u64 / 1000,
+        let first = from_ms * RATE as u64 / 1000;
+        Ok(Some(SoundOut {
+            first,
             frames: (to_ms - from_ms) * format.rate as u64 / 1000,
-            pass: Self::pass(format, 0),
+            pass: Self::pass(format, first),
             mix,
             format,
             normalize: None,
             before: None,
-        };
-        if let Some(t) = target {
+            target,
+        }))
+    }
+
+    /// Measures the whole stretch and works out the gain that brings it to its target (nothing
+    /// to do without one, or once done); [`SoundOut::read`] does it first when it hasn't been.
+    pub fn prepare(&mut self) {
+        let out = self;
+        if let Some(t) = out.target.take() {
             let before = out.measure(None);
             out.normalize = before.normalize_under(t.lufs, t.ceiling_db);
             out.before = Some(before);
@@ -121,9 +146,8 @@ impl SoundOut {
             if let Some(n) = out.normalize.filter(|n| n.limit) {
                 out.normalize = Some(n.made_up(t.lufs, |n| out.measure(Some(n)).integrated));
             }
+            out.pass = Self::pass(out.format, out.first);
         }
-        out.pass = Self::pass(format, out.first);
-        Ok(Some(out))
     }
 
     fn pass(format: Format, first: u64) -> Pass {
@@ -173,6 +197,7 @@ impl SoundOut {
     /// The next piece, at most `max_frames` long: interleaved in its format, straight after the
     /// last piece. `None` once it's all been given.
     pub fn read(&mut self, max_frames: usize) -> Option<Vec<f32>> {
+        self.prepare();
         let c = self.format.channels as usize;
         while self.pass.ready.is_empty() && self.pass.made < self.frames {
             self.make();

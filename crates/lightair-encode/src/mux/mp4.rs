@@ -4,7 +4,9 @@
 //! an `mdat` per fragment. A reader of fragmented files plays it up to the last whole
 //! fragment. Finishing appends the chapter samples and a complete `moov` (sample tables
 //! pointing into the fragments' `mdat`s), then renames the first `moov` and every `moof` to
-//! `free`: what remains is an ordinary MP4 or MOV. With `fast_start` the file is then copied
+//! `free`: what remains is an ordinary MP4 or MOV. With `fast_start` the file starts with room
+//! for the index (a `free` box after the first `moov`): a long file's `moov` is written there,
+//! before its media, nothing copied; a short one (or one whose index outgrew the room) is copied
 //! once more as `ftyp`, `moov`, one `mdat` (the chunk offsets moved to match).
 //!
 //! Sound tracks carry their priming in an edit list (and `iTunSMPB`, in MP4 and M4A); PCM is
@@ -25,6 +27,12 @@ const MOVIE_TIMESCALE: u32 = 1000;
 const VIDEO_TIMESCALE: u32 = 90_000;
 /// Subtitle tracks count milliseconds.
 const SUBTITLE_TIMESCALE: u32 = 1000;
+/// The room kept before the media for a fast-start file's index: about twenty minutes of 60 fps
+/// video with its sound.
+const INDEX_ROOM: u64 = 1 << 20;
+/// A fast-start file with less media than this many times [`INDEX_ROOM`] is copied instead (the
+/// copy is quick, and the room would be more than a hundredth of the file).
+const ROOM_SHARE: u64 = 100;
 /// Maps a chunk's offset in the file as written to its place in the file as finished.
 type Remap<'a> = &'a dyn Fn(u64) -> u64;
 /// Sample flags: a sync sample, and one that depends on others.
@@ -187,6 +195,8 @@ pub(crate) struct Mp4Writer {
     options: RecorderOptions,
     tracks: Vec<Track>,
     init_moov_at: u64,
+    /// Fast start: where the room for the index is (a `free` box of [`INDEX_ROOM`] bytes).
+    room_at: Option<u64>,
     moofs: Vec<u64>,
     sequence: u32,
     /// The time the fragment being gathered started at.
@@ -215,6 +225,7 @@ impl Mp4Writer {
             options: options.clone(),
             tracks,
             init_moov_at: 0,
+            room_at: None,
             moofs: Vec::new(),
             sequence: 0,
             frag_start_ns: None,
@@ -224,6 +235,12 @@ impl Mp4Writer {
         w.ftyp(&mut head);
         let moov_at = head.len() as u64;
         w.moov(&mut head, true, None, &|o| o);
+        if w.options.fast_start {
+            w.room_at = Some(head.len() as u64);
+            head.u32(INDEX_ROOM as u32);
+            head.bytes(b"free");
+            head.resize(head.len() + INDEX_ROOM as usize - 8, 0);
+        }
         w.put(&head)?;
         w.init_moov_at = moov_at;
         if w.options.sync_fragments {
@@ -1216,7 +1233,24 @@ impl Writer for Mp4Writer {
         }
         let mut moov = Vec::new();
         self.moov(&mut moov, false, chapters.as_ref().map(|(_, c)| c), &|o| o);
-        self.put(&moov)?;
+        // fast start in the room kept for it: the index before the media, nothing moved (what's
+        // left of the room stays free)
+        let media: u64 = self.segments.iter().map(|s| s.1).sum();
+        let room = self.room_at.filter(|_| {
+            let left = INDEX_ROOM.checked_sub(moov.len() as u64);
+            media >= INDEX_ROOM * ROOM_SHARE && left.is_some_and(|l| l == 0 || l >= 8)
+        });
+        if let Some(at) = room {
+            let left = INDEX_ROOM - moov.len() as u64;
+            if left > 0 {
+                moov.u32(left as u32);
+                moov.bytes(b"free");
+            }
+            self.file.seek(SeekFrom::Start(at))?;
+            self.file.write_all(&moov)?;
+        } else {
+            self.put(&moov)?;
+        }
         self.file.sync_data()?;
         // the recording-time headers become free space: the new index is the file's
         let moofs = std::mem::take(&mut self.moofs);
@@ -1226,7 +1260,7 @@ impl Writer for Mp4Writer {
         }
         self.file.seek(SeekFrom::Start(self.pos))?;
         self.file.sync_all()?;
-        if self.options.fast_start {
+        if self.options.fast_start && room.is_none() {
             return self.fast_start(chapters.as_ref());
         }
         Ok(self.pos)
