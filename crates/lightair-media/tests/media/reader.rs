@@ -529,3 +529,166 @@ mod apple_sound {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Real-time media: streaming cursors, seamless loops, speed, exact frame times, VP9 with alpha
+
+const MS: i64 = 1_000_000;
+
+/// The frame numbers a real-time source shows at each clock time of `clocks`, a frame run
+/// (the same frame shown on and on) counted once.
+fn runs(rt: &mut RealTime, clocks: impl Iterator<Item = i64>) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for t in clocks {
+        let n = which(&rt.frame(t).unwrap().expect("a frame"));
+        if out.last() != Some(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_streaming_cursor_gives_every_frame_once_in_order_as_a_cached_one_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(clip) = vp9_clip(dir.path(), "stream.mp4", 45, 15, (30, 1)) else { return };
+    let want = times(&clip);
+    let m = fresh(&clip, "stream");
+    let mut v = m.video_streaming(cpu()).unwrap();
+    let mut got = Vec::new();
+    while let Some(f) = v.next_frame().unwrap() {
+        got.push((which(&f), f.pts));
+        assert!(got.len() <= clip.frames, "it ends");
+    }
+    assert_eq!(got, (0..45).zip(want.iter().copied()).collect::<Vec<_>>());
+    // a streaming cursor still seeks, forwards and back, to the frame asked for
+    let mut v = m.video_streaming(cpu()).unwrap();
+    for i in [30, 3, 44, 0, 17] {
+        assert_eq!(which(&v.frame_at(want[i]).unwrap().unwrap()), i, "frame {i}");
+    }
+}
+
+#[test]
+fn a_frames_start_time_in_nanoseconds_rounded_up_shows_that_frame_at_every_frame_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, fps) in [("e30.mp4", (30, 1)), ("e2997.mp4", (30_000, 1001)), ("e25.mp4", (25, 1)), ("e24.mp4", (24, 1))]
+    {
+        let Some(clip) = vp9_clip(dir.path(), name, 40, 10, fps) else { return };
+        let m = fresh(&clip, name);
+        let mut v = m.video_streaming(cpu()).unwrap();
+        let tb = v.timebase();
+        for (i, pts) in times(&clip).into_iter().enumerate() {
+            // a frame's tick in nanoseconds is rounded, so can fall a nanosecond short: one more
+            // is where a clock reads it
+            let at = tb.to_ns(pts) + 1;
+            assert_eq!(which(&v.frame_at_ns(at).unwrap().unwrap()), i, "{name}: frame {i} at {at} ns");
+            let before = v.frame_at_ns(at - 2 * MS).unwrap().unwrap();
+            assert_eq!(which(&before), i.saturating_sub(1), "{name}: 2 ms before frame {i}");
+        }
+    }
+}
+
+#[test]
+fn a_real_time_source_is_due_to_show_each_next_frame_at_the_clock_time_its_own_time_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, fps, speed) in [("n30.mp4", (30, 1), 1.0), ("n2997.mp4", (30_000, 1001), 1.0), ("n25.mp4", (25, 1), 1.5)]
+    {
+        let Some(clip) = vp9_clip(dir.path(), name, 30, 10, fps) else { return };
+        let video = fresh(&clip, name).video_streaming(cpu()).unwrap();
+        let tb = video.timebase();
+        let mut rt = RealTime::new(video, 5 * MS, speed, false);
+        let mut at = 5 * MS;
+        for i in 0..29 {
+            let f = rt.frame(at).unwrap().unwrap();
+            assert_eq!(which(&f), i, "{name}: frame {i} shown at {at}");
+            // a source waits for the clock time its next frame's own time comes (a nanosecond
+            // more, as rounded up): the frame's own end while the next one isn't decoded yet
+            let next = rt.next_ns().unwrap_or_else(|| tb.to_ns(f.pts + f.duration));
+            let due = rt.clock_at(next + 1, at);
+            assert_eq!(
+                which(&rt.frame(due - MS).unwrap().unwrap()),
+                i,
+                "{name}: a millisecond before frame {} is due",
+                i + 1
+            );
+            assert_eq!(which(&rt.frame(due).unwrap().unwrap()), i + 1, "{name}: frame {} when it is due", i + 1);
+            at = due;
+        }
+    }
+}
+
+#[test]
+fn a_looping_source_goes_round_with_no_frame_missing_or_repeated_and_starts_each_round_at_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(clip) = vp9_clip(dir.path(), "loop.mp4", 20, 10, (30, 1)) else { return };
+    let start = 7_000_000_000;
+    let mut rt = RealTime::new(fresh(&clip, "loop").video(cpu()).unwrap(), start, 1.0, true);
+    // four rounds of 2/3 s, a millisecond at a time
+    let seen = runs(&mut rt, (0..2_700).map(|ms| start + ms * MS + 500_000));
+    let want: Vec<usize> = (0..4).flat_map(|_| 0..20).collect();
+    assert_eq!(&seen[..seen.len().min(80)], &want[..seen.len().min(80)], "the frames in order, round after round");
+    assert!(seen.len() >= 79, "four rounds were shown: {seen:?}");
+    assert!(!rt.ended(start + 600_000 * MS), "a loop never ends");
+
+    // a clock that jumps whole rounds ahead lands on the frame it is at
+    let late = start + 5 * 2_000 * MS / 3 + 350 * MS;
+    assert_eq!(which(&rt.frame(late).unwrap().unwrap()), 10, "5 rounds and 350 ms in");
+    // and the round after it still begins with the first frame
+    let next_round = start + 6 * 2_000 * MS / 3 + 5 * MS;
+    assert_eq!(which(&rt.frame(next_round).unwrap().unwrap()), 0);
+}
+
+#[test]
+fn a_source_restarted_after_it_played_to_its_end_plays_again_from_the_first_frame_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(clip) = vp9_clip(dir.path(), "again.mp4", 20, 10, (30, 1)) else { return };
+    let mut rt = RealTime::new(fresh(&clip, "again").video(cpu()).unwrap(), 0, 1.0, false);
+    let first = runs(&mut rt, (0..600).map(|ms| ms * MS + 500_000));
+    assert_eq!(first, (0..18).collect::<Vec<_>>(), "the first 600 ms");
+    assert!(rt.frame(2_000 * MS).unwrap().is_none() && rt.ended(2_000 * MS), "played to the end");
+    rt.restart(10_000 * MS);
+    assert!(!rt.ended(10_000 * MS + 5 * MS));
+    let again = runs(&mut rt, (0..660).map(|ms| 10_000 * MS + ms * MS + 500_000));
+    assert_eq!(again, (0..20).collect::<Vec<_>>(), "all of it again, from the first frame");
+}
+
+#[test]
+fn at_150_percent_a_source_shows_one_and_a_half_times_the_frames_a_clock_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(clip) = vp9_clip(dir.path(), "speed.mp4", 90, 15, (30, 1)) else { return };
+    let per_second = |tag: &str, speed: f64| {
+        let mut rt = RealTime::new(fresh(&clip, tag).video(cpu()).unwrap(), 0, speed, false);
+        runs(&mut rt, (0..1_000).map(|ms| ms * MS + 500_000)).len()
+    };
+    assert_eq!(per_second("one", 1.0), 30);
+    // (a frame at each end of the second may fall either side of it)
+    let fast = per_second("fast", 1.5);
+    assert!((44..=46).contains(&fast), "{fast} frames in a clock second at 150%");
+    // slowed down mid-way: from where it was, a clock second is 0.5 s of the clip
+    let mut rt = RealTime::new(fresh(&clip, "slow").video(cpu()).unwrap(), 0, 1.0, false);
+    rt.set_speed(0.5, 1_000 * MS);
+    // (1 s at normal speed, then 2 s at half speed: 2 s in)
+    assert_eq!(which(&rt.frame(3_000 * MS + 500_000).unwrap().unwrap()), 60);
+}
+
+#[test]
+fn vp9_with_alpha_read_through_the_reader_keeps_its_alpha_plane() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = crate::clips::Spec { alpha: true, ..crate::clips::Spec::new(8, 4) };
+    let Some(_clip) = crate::clips::vp9(dir.path(), "alpha.webm", &spec) else { return };
+    let m = reader::open(&dir.path().join("alpha.webm")).unwrap();
+    assert!(m.video_track().unwrap().video.as_ref().unwrap().alpha, "the track says it has alpha");
+    let mut v = m.video_streaming(cpu()).unwrap();
+    let mut n = 0;
+    while let Some(f) = v.next_frame().unwrap() {
+        let Pixels::Cpu(img) = &f.image.pixels else { panic!("a picture in memory") };
+        assert_eq!(img.format, lightair_media::decode::PixelFormat::YuvaPlanar { depth: 8, chroma_shift: (1, 1) });
+        assert_eq!(img.planes.len(), 4, "Y, Cb, Cr and alpha");
+        let alpha = &img.planes[3];
+        let at = |x: usize, y: usize| alpha.data[y * alpha.stride + x];
+        // opaque on the left, clear top right, half bottom right
+        assert!(at(20, 40) >= 250 && at(120, 20) <= 5 && at(120, 70).abs_diff(128) <= 6, "frame {n}");
+        n += 1;
+    }
+    assert_eq!(n, 8);
+}
