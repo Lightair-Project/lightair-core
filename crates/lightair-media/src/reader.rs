@@ -138,9 +138,9 @@ impl Media {
     }
 
     /// A cursor over the video track shown whose pictures aren't kept in the shared cache: only
-    /// the few decoded ahead ([`AHEAD`]) and the last handed out are held. For media played on
-    /// and on in real time (a live source, a stinger), where nothing is looked at twice and a
-    /// cache of decoder surfaces would only grow.
+    /// the few decoded ahead ([`STREAMING_AHEAD`]) and the last handed out are held. For media
+    /// played on and on in real time (a live source, a stinger), where nothing is looked at twice
+    /// and a cache of decoder surfaces would only grow.
     pub fn video_streaming(self: &Arc<Self>, options: VideoOptions) -> Result<Video> {
         let mut video = self.video(options)?;
         video.keep = false;
@@ -403,6 +403,9 @@ impl Cache {
 
 /// Pictures decoded ahead of what's been asked for.
 pub const AHEAD: usize = 4;
+/// Pictures a streaming cursor ([`Media::video_streaming`]) decodes ahead: it's asked for them
+/// in order, as they're due.
+pub const STREAMING_AHEAD: usize = 2;
 
 /// How far ahead of the decoding position a time can be and still be reached by decoding on,
 /// rather than seeking (in seconds).
@@ -457,6 +460,14 @@ impl Video {
     /// Another cursor over the same track, made the same way (cached or not), not positioned.
     fn twin(&self) -> Video {
         Video { keep: self.keep, ..Video::new(self.media.clone(), self.track.clone(), self.options) }
+    }
+
+    /// The time (in the track's timebase) of the frame after the one handed out last, once it's
+    /// decoded: when the one handed out stops being shown (a frame's own length can fall short
+    /// of it, or run past it).
+    pub fn next_pts(&self) -> Option<i64> {
+        let latest = self.worker.as_ref()?.latest.as_ref()?.pts;
+        self.at.is_some_and(|at| at < latest).then_some(latest)
     }
 
     /// Starts decoding from the sync sample before `ns` on the cursor's thread and returns at
@@ -595,7 +606,7 @@ impl Video {
             demux.select(&[self.track.index]);
             let dec = decode::video_decoder(&self.track, self.options)?;
             let (cmds, cmd_rx) = mpsc::channel();
-            let (msg_tx, msgs) = mpsc::sync_channel(AHEAD);
+            let (msg_tx, msgs) = mpsc::sync_channel(if self.keep { AHEAD } else { STREAMING_AHEAD });
             let track = self.track.index;
             std::thread::Builder::new()
                 .name("lightair-media decode".into())
@@ -966,15 +977,27 @@ impl RealTime {
         if self.looping && self.duration_ns > 0 { t.rem_euclid(self.duration_ns) } else { t }
     }
 
-    /// The clock's time at which media time `media_ns` of the round shown at `clock_ns` is shown
-    /// (a frame's end: when the next one is due).
+    /// The first clock time at which media time `media_ns` of the round shown at `clock_ns` is
+    /// shown (a frame's end: when the next one is due).
     pub fn clock_at(&self, media_ns: i64, clock_ns: i64) -> i64 {
         let round = if self.looping && self.duration_ns > 0 {
             self.played_ns(clock_ns).div_euclid(self.duration_ns)
         } else {
             0
         };
-        self.origin_ns + ((round * self.duration_ns.max(0) + media_ns) as f64 / self.speed).ceil() as i64
+        let want = round * self.duration_ns.max(0) + media_ns;
+        let mut c = self.origin_ns + (want as f64 / self.speed).ceil() as i64;
+        // (past the float's rounding)
+        while self.played_ns(c) < want {
+            c += 1;
+        }
+        c
+    }
+
+    /// The media time (ns) of the frame after the one [`RealTime::frame`] gave last, once it's
+    /// decoded (see [`Video::next_pts`]).
+    pub fn next_ns(&self) -> Option<i64> {
+        self.video.next_pts().map(|pts| self.video.timebase().to_ns(pts))
     }
 
     /// Played to the end (never when looping).
