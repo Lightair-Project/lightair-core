@@ -257,6 +257,11 @@ const REORDER_SLOTS: u32 = 4;
 /// Input textures for Intel's HEVC encoder (Media Foundation), which keeps up to 11 pictures
 /// inside before the first comes out (UHD 630, 1080p60).
 const INTEL_HEVC_SLOTS: u32 = 12;
+/// More input textures for an encode from the caller's own NV12 or P010 pictures that isn't
+/// real time (an export): with no converter in between, the encoder holds the caller's textures
+/// themselves through its look-ahead and B-frames until each picture comes out, and with fewer
+/// than that every texture sat inside it waiting for more (NVENC: 4 + 3 + 16).
+const EXPORT_HELD_SLOTS: u32 = 4 + tuning::EXPORT_BFRAMES + tuning::EXPORT_LOOKAHEAD;
 
 pub struct VideoEncoder {
     shared: Arc<Shared>,
@@ -317,6 +322,9 @@ impl VideoEncoder {
         let intel = super::vendor::Adapter::of(&device).is_some_and(|a| a.vendor_id == tuning::INTEL);
         if intel && matches!(settings.codec, VideoCodec::Hevc { .. }) {
             slots = slots.max(INTEL_HEVC_SLOTS);
+        }
+        if settings.input != InputFormat::Bgra && !settings.realtime {
+            slots += EXPORT_HELD_SLOTS;
         }
         let pool = Pool::new(&device, &settings, slots)?;
         let fence = Fence::new(&device)?;

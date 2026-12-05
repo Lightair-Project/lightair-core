@@ -198,6 +198,11 @@ pub enum MatrixFamily {
     Bt2020,
 }
 
+/// An export's B-frames and look-ahead (`Plan::new`): what the encoder holds before its first
+/// picture comes out, which an export's own input textures must outnumber (video.rs).
+pub(crate) const EXPORT_BFRAMES: u32 = 3;
+pub(crate) const EXPORT_LOOKAHEAD: u32 = 16;
+
 /// Everything an encoder is asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -284,9 +289,9 @@ impl Plan {
         let bframes = match purpose {
             Use::Live => 0,
             Use::Recording => 2,
-            Use::Export => 3,
+            Use::Export => EXPORT_BFRAMES,
         };
-        let lookahead = if purpose == Use::Export { 16 } else { 0 };
+        let lookahead = if purpose == Use::Export { EXPORT_LOOKAHEAD } else { 0 };
         let multipass = match (purpose, &rate) {
             (Use::Export, Rate::Quality { .. }) => Multipass::Quarter,
             (Use::Export, _) => Multipass::Full,
