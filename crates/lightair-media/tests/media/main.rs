@@ -15,6 +15,8 @@ mod headers;
 mod heif;
 mod mkv;
 mod mp4;
+#[cfg(feature = "net")]
+mod net;
 mod ogg;
 mod probe;
 mod reader;

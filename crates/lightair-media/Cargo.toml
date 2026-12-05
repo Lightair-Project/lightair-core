@@ -90,6 +90,11 @@ lightair-encode = { path = "../lightair-encode" }
 tempfile = "3"
 # the AV1 and VP9 streams the decoder tests make (libvpx, SVT-AV1), skipped where a build has neither
 lightair-svtav1 = { path = "../lightair-svtav1" }
+# the SRT peers and the servers' runtime the network input tests run on the loopback (the same
+# crates `net` pulls in)
+srt-tokio = "0.4.4"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+futures = "0.3"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # pictures for VideoToolbox's encoder to make the tests' H.264 clips from (B-frames, an edit list)
