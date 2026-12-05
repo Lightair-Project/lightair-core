@@ -1539,7 +1539,10 @@ mod tests {
     /// of the faster stream less a second of the slower (300 KB at 2.4 Mbps, 37.5 KB at
     /// 300 kbps). The rest of the way to the server (about 135 KB more here) holds the same for
     /// both. The system's own default isn't compared: on some systems it holds about as little
-    /// as a sized buffer over the test's few seconds, though more later.
+    /// as a sized buffer over the test's few seconds, though more later. Where the faster
+    /// stream's run held well under its own buffer, the server's slow reads didn't back data up
+    /// into it (GitHub's virtual Macs: under 50 KB against 300 KB), so there's nothing to tell
+    /// and the test says so; where it filled, a buffer left at the system's size fails.
     #[test]
     // Windows holds a socket's sends past SO_SNDBUF (86.9 KB sized against 117.9 KB here); the
     // delay a slow network gives is checked there by the slow-network test above
@@ -1548,6 +1551,14 @@ mod tests {
         let slow = std::thread::spawn(|| held_by_the_system(300));
         let fast = held_by_the_system(2400);
         let slow = slow.join().unwrap();
+        if fast < send_buffer(2400) as u64 / 2 {
+            eprintln!(
+                "at 2.4 Mbps the system held {fast} bytes, well under its {} byte send buffer: the slow \
+                 reads didn't back data up here, so the buffers' sizes can't be told apart; skipped",
+                send_buffer(2400)
+            );
+            return;
+        }
         let want = (send_buffer(2400) - send_buffer(300)) as u64;
         let more = fast.saturating_sub(slow);
         assert!(
