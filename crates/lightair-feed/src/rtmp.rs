@@ -1318,13 +1318,8 @@ mod tests {
     type Arrivals = Arc<Mutex<Vec<(Instant, u32, bool)>>>;
 
     /// An RTMP server that accepts one publish and then reads at `kbps`, as a throttled
-    /// network would; each picture it gets: (when, frame number, keyframe).
-    fn slow_server(kbps: u64) -> (String, Arrivals) {
-        let (url, got, _) = slow_server_taking(kbps);
-        (url, got)
-    }
-
-    /// [`slow_server`], and how many bytes it has read since the publish.
+    /// network would; each picture it gets: (when, frame number, keyframe), and how many bytes
+    /// it has read since the publish.
     fn slow_server_taking(kbps: u64) -> (String, Arrivals, Arc<AtomicU64>) {
         use socket2::{Domain, Socket, Type};
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
@@ -1414,12 +1409,18 @@ mod tests {
 
     /// A network slower than the stream (600 kbps under about 1.3 Mbps, as Stream Check's
     /// throttle): pictures keep arriving, each one decodable (a keyframe, or the picture right
-    /// after the last one sent), keyframes every few seconds, and the delay stays bounded; not a
-    /// queue that grows for many seconds, then drops pictures at random, keyframes too.
+    /// after the last one sent), keyframes every few seconds once the sender has to drop, and
+    /// the delay stays bounded; not a queue that grows for many seconds, then drops pictures at
+    /// random, keyframes too.
     #[test]
     fn a_slow_network_gets_decodable_pictures_and_keyframes_not_a_stall() {
-        let (url, got) = slow_server(600);
+        const NETWORK_BYTES_PER_S: f64 = 600.0 * 1000.0 / 8.0;
+        let (url, got, read) = slow_server_taking(600);
         let s = RtmpSender::start(RtmpTarget { url, key: "k".into(), bind: None }).unwrap();
+        // the stream's bitrate, as every caller says it: the socket holds about a second of it,
+        // not the system's auto-tuned buffer (on some systems seconds more before the queue sees
+        // any of it, so nothing is dropped and no keyframe asked for until then)
+        s.set_bitrate(1320);
         s.parameter_sets(&[vec![0x67, 0x42, 0xe0, 0x1f], vec![0x68, 0xce, 0x3c, 0x80]]);
         s.audio_config(48_000, 2);
         let start = Instant::now();
@@ -1427,6 +1428,9 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "{:?}", s.stats().error);
             std::thread::sleep(Duration::from_millis(10));
         }
+        let before = s.counters.sent_bytes.load(Ordering::Relaxed);
+        // the most the system held between the sender and the server (written, not yet read)
+        let mut held = 0;
         // 20 s at 30 fps: 1.2 Mbps of pictures (a keyframe every 2 s, or when asked, as an
         // encoder does once a second) and 120 kbps of sound
         let start = Instant::now();
@@ -1450,6 +1454,8 @@ mod tests {
             let us = n as u64 * 33_333;
             s.video(&au, NalFormat::LengthPrefixed, us, us, key);
             s.audio(&[0x21; 500], us);
+            let written = s.counters.sent_bytes.load(Ordering::Relaxed) - before;
+            held = held.max(written.saturating_sub(read.load(Ordering::Relaxed)));
         }
         let end = Instant::now();
         let got = got.lock().clone();
@@ -1473,8 +1479,9 @@ mod tests {
                 trace()
             );
         }
-        // once the network's buffers are full (a few seconds in), keyframes keep coming
-        let settled = start + Duration::from_secs(8);
+        // once the sender drops (the network's buffers are full), keyframes keep coming: from the
+        // first picture after a gap
+        let settled = got.windows(2).find(|w| w[1].1 != w[0].1 + 1).map_or(end, |w| w[1].0);
         let keys: Vec<Instant> = got.iter().filter(|g| g.2 && g.0 > settled).map(|g| g.0).collect();
         let mut last = settled;
         for k in keys.iter().chain(std::iter::once(&end)) {
@@ -1482,23 +1489,27 @@ mod tests {
             assert!(gap < Duration::from_millis(3500), "{gap:?} without a keyframe: {}", trace());
             last = *k;
         }
-        // and the delay is bounded (the sender's 2 s and the system's socket buffer): the
-        // newest pictures keep arriving
-        let (at, n, _) = *got.last().unwrap();
-        let delay = at.duration_since(sent_at[n as usize]);
-        assert!(delay < Duration::from_secs(7), "{delay:?} behind: {}", trace());
-        assert!(n >= 420, "the last picture to arrive was {n} of 600: {}", trace());
+        // and the delay is bounded: a picture waits at most the sender's MAX_WAIT in its queue,
+        // then behind what the system holds, at the network's rate (and a second for a keyframe
+        // asked for and the threads' turns); the newest pictures keep arriving
+        let bound = MAX_WAIT + Duration::from_secs_f64(held as f64 / NETWORK_BYTES_PER_S + 1.0);
+        let (_, n, _) = *got.last().unwrap();
+        let age = end.duration_since(sent_at[n as usize]);
+        assert!(
+            age < bound,
+            "the newest picture to arrive, {n} of 600, was sent {age:?} before the end; the system held \
+             {held} bytes, so {bound:?} at most: {}",
+            trace()
+        );
         assert!(s.stats().dropped > 0, "some had to go");
     }
 
     /// The most bytes the system held for a sender (written to its socket, not yet read by
-    /// a server reading at 600 kbps) over 4 s of 2.4 Mbps, with its bitrate said or not.
-    fn held_by_the_system(bitrate: Option<u32>) -> u64 {
+    /// a server reading at 600 kbps) over 4 s of 2.4 Mbps, its bitrate said to be `kbps`.
+    fn held_by_the_system(kbps: u32) -> u64 {
         let (url, _, read) = slow_server_taking(600);
         let s = RtmpSender::start(RtmpTarget { url, key: "k".into(), bind: None }).unwrap();
-        if let Some(kbps) = bitrate {
-            s.set_bitrate(kbps);
-        }
+        s.set_bitrate(kbps);
         s.parameter_sets(&[vec![0x67, 0x42, 0xe0, 0x1f], vec![0x68, 0xce, 0x3c, 0x80]]);
         let start = Instant::now();
         while !s.stats().connected {
@@ -1522,17 +1533,26 @@ mod tests {
     }
 
     /// A network slower than the stream: the phone's TCP send buffer holds about a second of
-    /// the stream (here 300 kbps: 37.5 KB), not the system's default (128 KB here; auto-tuned
-    /// up to MBs on a real network: 3 s more delay at 600 kbps, out of reach of the queue's
-    /// dropping). The server's own receive buffer holds the same either way.
+    /// the stream, as its bitrate says, not the system's default (auto-tuned up to MBs on a real
+    /// network: seconds more delay at 600 kbps, out of reach of the queue's dropping). Told by
+    /// two streams over the same slow network: what the system holds differs by about a second
+    /// of the faster stream less a second of the slower (300 KB at 2.4 Mbps, 37.5 KB at
+    /// 300 kbps). The rest of the way to the server (about 135 KB more here) holds the same for
+    /// both. The system's own default isn't compared: on some systems it holds about as little
+    /// as a sized buffer over the test's few seconds, though more later.
     #[test]
     // Windows holds a socket's sends past SO_SNDBUF (86.9 KB sized against 117.9 KB here); the
     // delay a slow network gives is checked there by the slow-network test above
     #[cfg_attr(windows, ignore = "Windows holds a socket's sends past its send buffer size")]
     fn the_send_buffer_holds_about_a_second() {
-        let sized = std::thread::spawn(|| held_by_the_system(Some(300)));
-        let default = held_by_the_system(None);
-        let sized = sized.join().unwrap();
-        assert!(sized + 50_000 < default, "sized to the bitrate {sized} bytes, the system's {default}");
+        let slow = std::thread::spawn(|| held_by_the_system(300));
+        let fast = held_by_the_system(2400);
+        let slow = slow.join().unwrap();
+        let want = (send_buffer(2400) - send_buffer(300)) as u64;
+        let more = fast.saturating_sub(slow);
+        assert!(
+            (want / 2..want * 3 / 2).contains(&more),
+            "at 2.4 Mbps the system held {fast} bytes, at 300 kbps {slow}: {more} more, not about {want}"
+        );
     }
 }
