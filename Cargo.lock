@@ -2088,6 +2088,7 @@ dependencies = [
  "image",
  "libc",
  "lightair-encode",
+ "lightair-svtav1",
  "lightair-vpx",
  "md-5",
  "objc2-audio-toolbox",
