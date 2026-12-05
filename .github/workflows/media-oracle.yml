@@ -32,6 +32,7 @@ jobs:
       # `cargo xtask check` on a developer's machine
       - name: The comparison tests
         run: |
-          cargo test -p lightair-render -p lightair-feed -p lightair-encode \
-            --test render --test rtmp_to_ffmpeg --test ts_decodes --test encode \
-            --features lightair-render/ffmpeg-oracle,lightair-feed/ffmpeg-oracle,lightair-encode/ffmpeg-oracle
+          # lightair-render's render program: only its comparison (FFmpeg's loudness meter)
+          cargo test -p lightair-render --test render --features lightair-render/ffmpeg-oracle -- ffmpeg
+          cargo test -p lightair-feed --test rtmp_to_ffmpeg --test ts_decodes --features lightair-feed/ffmpeg-oracle
+          cargo test -p lightair-encode --test encode --features lightair-encode/ffmpeg-oracle
