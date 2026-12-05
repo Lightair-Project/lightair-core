@@ -223,6 +223,21 @@ unsafe impl Send for MfVideoDecoder {}
 pub fn open(track: &Track, options: VideoOptions) -> Result<Box<dyn VideoDecoder>> {
     let sub = subtype(&track.codec).ok_or_else(|| Error::NoDecoder(track.codec.name()))?;
     let video = track.video.as_ref().ok_or_else(|| Error::Invalid("a video track without a picture".into()))?;
+    // Pictures come out of here as NV12 or P010: 4:2:0 without alpha. Microsoft's decoders take
+    // 4:2:2, 4:4:4, monochrome AV1 and VP9 with alpha all the same and give wrong pictures, none,
+    // or errors (the alpha dropped); the software decoders take those.
+    let monochrome =
+        track.codec == Codec::Av1 && crate::headers::av1::parse_av1c(&track.config).is_some_and(|c| c.monochrome);
+    if video.chroma_shift != (1, 1) || video.alpha || monochrome {
+        let name = track.codec.name();
+        return Err(Error::NoDecoder(if video.alpha {
+            format!("{name} with alpha")
+        } else if monochrome {
+            format!("monochrome {name}")
+        } else {
+            format!("{name} in 4:2:2 or 4:4:4")
+        }));
+    }
     let mf = Mf::start()?;
     let mft = transform(MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video, sub)
         .ok_or_else(|| Error::NoDecoder(track.codec.name()))?;

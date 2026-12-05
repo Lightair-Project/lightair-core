@@ -258,9 +258,11 @@ impl D3d11Decoder {
     /// decoder as it was when none can take it.
     fn hand_over(&mut self, why: &Error) -> Result<()> {
         let Some(packets) = self.replay.take() else { return Err(clone_error(why)) };
-        let next = super::mf::open(&self.track, self.options).or_else(|e| {
-            tracing::debug!("{}: Media Foundation can't take the stream either: {e}", self.name);
-            crate::decode::soft::video_decoder(&self.track, self.options)
+        // the GPU decodes the codec but not this stream: Media Foundation's decoder runs on the
+        // same GPU, so a software decoder (VP9, AV1) first, Media Foundation's for the others
+        let next = crate::decode::soft::video_decoder(&self.track, self.options).or_else(|e| {
+            tracing::debug!("{}: no software decoder takes the stream: {e}", self.name);
+            super::mf::open(&self.track, self.options)
         });
         let mut next = match next {
             Ok(n) => n,
