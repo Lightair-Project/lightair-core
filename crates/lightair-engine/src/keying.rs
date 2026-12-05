@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use lightair_model::catalog::BG_MODEL_SYSTEM;
 use lightair_model::{Id, Source};
 use serde_json::{Map, Value};
 
@@ -40,13 +41,34 @@ fn rgb(abgr: u64) -> [f32; 3] {
     [(abgr & 0xFF) as f32 / 255.0, ((abgr >> 8) & 0xFF) as f32 / 255.0, ((abgr >> 16) & 0xFF) as f32 / 255.0]
 }
 
-/// The source's sharpen and keyer passes, in order (the ones switched on).
+/// Background removal on macOS's own camera effect (its "macOS" model): macOS paints a pure
+/// green (or blue) backdrop behind the person, and this pass keys it out, before the source's
+/// keyers. Only on macOS: elsewhere that model segments as Vision does (`background::look`).
+fn system_key(source: &Source) -> Option<Step> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let e = source.effects.iter().rev().find(|e| e.enabled && crate::background::KINDS.contains(&e.kind.as_str()))?;
+    let s = settings(e);
+    if e.kind != "studio.bg_remove" || s.get("bg_model").and_then(Value::as_i64) != Some(BG_MODEL_SYSTEM) {
+        return None;
+    }
+    let blue = s.get("bg_key").and_then(Value::as_i64) == Some(1);
+    let softness = s.get("bg_feather").and_then(Value::as_f64).unwrap_or(30.0) as f32 / 100.0;
+    Some(Step {
+        mode: 8,
+        key: [if blue { 1.0 } else { 0.0 }, 0.0, 0.0],
+        b: [softness.clamp(0.0, 1.0), 0.0, 0.0],
+        more: [0.0; 12],
+    })
+}
+
+/// The source's sharpen and keyer passes, in order (the ones switched on); macOS's backdrop
+/// key first when its Background removal uses macOS's own effect.
 pub fn steps(source: &Source) -> Vec<Step> {
-    source
-        .effects
-        .iter()
-        .filter(|e| e.enabled && KINDS.contains(&e.kind.as_str()))
-        .map(|e| {
+    system_key(source)
+        .into_iter()
+        .chain(source.effects.iter().filter(|e| e.enabled && KINDS.contains(&e.kind.as_str())).map(|e| {
             let s = settings(e);
             let num = |k: &str, d: f64| s.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
             let key = s.get("key_color").and_then(Value::as_u64).unwrap_or(0xFF00FF00);
@@ -89,7 +111,7 @@ pub fn steps(source: &Source) -> Vec<Step> {
                     b: [num("luma_min", 0.0), num("luma_max", 1.0), num("luma_min_smooth", 0.02).max(0.002)],
                 },
             }
-        })
+        }))
         .collect()
 }
 

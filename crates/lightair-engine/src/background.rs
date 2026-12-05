@@ -39,6 +39,13 @@ pub fn look(source: &Source) -> Option<Look> {
     if let Value::Object(own) = &e.settings {
         s.extend(own.clone());
     }
+    // macOS's own camera effect does it on macOS (Portrait blurs, Backgrounds replaces or paints
+    // the backdrop that `keying` keys out): no mask, nothing drawn here
+    if cfg!(target_os = "macos")
+        && s.get("bg_model").and_then(Value::as_i64) == Some(lightair_model::catalog::BG_MODEL_SYSTEM)
+    {
+        return None;
+    }
     let num = |k: &str, default: f64| s.get(k).and_then(Value::as_f64).unwrap_or(default) as f32;
     let mode = match e.kind.as_str() {
         "studio.bg_blur" => 1,

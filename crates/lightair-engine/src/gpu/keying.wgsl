@@ -3,12 +3,14 @@
 // Values stay sRGB-encoded, as the pictures' are. Out: straight (not premultiplied) RGBA.
 
 struct Params {
-    // x the effect (1 sharpen, 2 chroma key, 3 colour key, 4 luma key), y the picture comes in
+    // x the effect (1 sharpen, 2 chroma key, 3 colour key, 4 luma key, 8 macOS's backdrop key),
+    // y the picture comes in
     // premultiplied, zw one texel
     a: vec4<f32>,
     // the key colour (rgb)
     key: vec4<f32>,
     // sharpen: x amount. chroma/colour: x similarity, y smoothness, z spill (0–1).
+    // macOS's backdrop: x softness (0–1); key.x 1 when the backdrop is blue.
     // luma: x the darks removed below, y kept up to, z the edge's softness
     b: vec4<f32>,
     // grade: x contrast, y saturation, z warmth (−1–1), w tint (−1–1)
@@ -122,6 +124,56 @@ fn suppress_spill(rgb: vec3<f32>, key: vec2<f32>, amount: f32) -> vec3<f32> {
     return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// ---- macOS's backdrop: its own camera effect paints pure green (or blue) behind the person and
+// blends the person's edge into it, so an edge pixel is a * person + (1 - a) * green. Its green
+// dominance d = g - max(r, b) is a * d_person + (1 - a) * d_green, which tells a; taking the
+// green's share back out recovers the person's own colour. Blue is worked on as green, with g
+// and b swapped (the swap is its own inverse).
+fn backdrop_channel(c: vec3<f32>) -> vec3<f32> {
+    if (p.key.x > 0.5) {
+        return c.rbg;
+    }
+    return c;
+}
+
+fn dominance(c: vec3<f32>) -> f32 {
+    return c.g - max(c.r, c.b);
+}
+
+// d_green: the camera's green is d ~ 0.8–1; softness lowers the point where it counts as all
+// green. d_person: about 0 away from the green; next to it, the person's own from a few pixels
+// inward (skin is below 0, so a slight green mix in it would otherwise not show).
+fn backdrop_alpha(d: f32, d_person: f32) -> f32 {
+    let hi = 0.88 - 0.2 * (1.0 - p.b.x);
+    return clamp((hi - d) / (hi - min(0.03, d_person)), 0.0, 1.0);
+}
+
+// Around uv, eight pixels 4 px away: how near the green is (x, 0 none – 1 all) and the most
+// person-like dominance (y).
+fn backdrop_around(uv: vec2<f32>, d0: f32) -> vec2<f32> {
+    var dmax = -1.0;
+    var dmin = 1.0;
+    for (var k = 0; k < 8; k++) {
+        let a = f32(k) * 0.785398;
+        let d = dominance(backdrop_channel(tap(uv + vec2<f32>(cos(a), sin(a)) * p.a.zw * 4.0).rgb));
+        dmax = max(dmax, d);
+        dmin = min(dmin, d);
+    }
+    let near = smoothstep(0.02, 0.3, 1.0 - backdrop_alpha(dmax, 0.03));
+    return vec2<f32>(near, mix(0.03, min(dmin, d0), near));
+}
+
+// The person's own colour at an edge: the green's share taken out, and the green left (spill)
+// brought down: next to the green to between the other two channels, elsewhere only to the
+// larger of them, so a yellow or green shirt keeps its colour.
+fn backdrop_unmix(c: vec3<f32>, a: f32, near: f32) -> vec3<f32> {
+    var f = (c - (1.0 - a) * vec3<f32>(0.0, 0.9, 0.0)) / max(a, 0.02);
+    let hi = max(f.r, f.b);
+    let mid = 0.5 * (f.r + f.b) + 0.25 * abs(f.r - f.b);
+    f.g = min(f.g, mix(hi, mid, near));
+    return clamp(f, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
     let c = tap(i.uv);
@@ -205,6 +257,13 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         lin = lin + amount * p.e.x * rim * p.f.rgb * 0.6;
         lin = lin * (1.0 - amount * p.e.y * (1.0 - m));
         return vec4<f32>(to_srgb(lin), c.a);
+    }
+    if (mode == 8u) {
+        let k = backdrop_channel(c.rgb);
+        let d = dominance(k);
+        let n = backdrop_around(i.uv, d);
+        let a = backdrop_alpha(d, n.y);
+        return vec4<f32>(backdrop_channel(backdrop_unmix(k, a, n.x)), c.a * a);
     }
     if (mode == 4u) {
         let y = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
