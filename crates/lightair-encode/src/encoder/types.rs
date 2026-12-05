@@ -49,6 +49,11 @@ pub struct VideoSettings {
     pub bitrate_kbps: u32,
     /// A hard ceiling over one second; `None`: one and a half times the average.
     pub max_bitrate_kbps: Option<u32>,
+    /// Hold the rate at `bitrate_kbps` (constant bitrate, what live platforms ask for) rather
+    /// than letting it vary around it. Apple's encoders: see `apple::VideoSettings`. Windows:
+    /// the encoder options' `rate_control` when given, else constant bitrate when this is set
+    /// or the stream has no reordering. Ignored with `quality`.
+    pub constant_bitrate: bool,
     pub keyframe_interval_s: f32,
     /// Encode as fast as frames come (live) rather than for the best quality.
     pub realtime: bool,
@@ -85,6 +90,7 @@ impl VideoSettings {
             fps_den: 1,
             bitrate_kbps: kbps,
             max_bitrate_kbps: None,
+            constant_bitrate: false,
             keyframe_interval_s: 2.0,
             realtime: true,
             allow_reordering: false,

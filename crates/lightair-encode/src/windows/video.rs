@@ -1101,8 +1101,11 @@ fn configure(
         .map_err(platform("the hardware encoder wouldn't take the Direct3D 11 device"))?;
 
     // properties the encoder reads when its types are set
-    let rate_control =
-        options.rate_control.unwrap_or(if settings.allow_reordering { RateControl::Vbr } else { RateControl::Cbr });
+    let rate_control = options.rate_control.unwrap_or(if settings.constant_bitrate || !settings.allow_reordering {
+        RateControl::Cbr
+    } else {
+        RateControl::Vbr
+    });
     let mode = match rate_control {
         RateControl::Cbr => eAVEncCommonRateControlMode_CBR,
         RateControl::Vbr => eAVEncCommonRateControlMode_PeakConstrainedVBR,

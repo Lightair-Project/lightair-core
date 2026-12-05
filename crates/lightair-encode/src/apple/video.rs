@@ -45,10 +45,10 @@ use objc2_video_toolbox::{
     kVTAlphaChannelMode_PremultipliedAlpha, kVTAlphaChannelMode_StraightAlpha,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AlphaChannelMode,
     kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries,
-    kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
-    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-    kVTCompressionPropertyKey_PreserveAlphaChannel, kVTCompressionPropertyKey_ProfileLevel,
-    kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime,
+    kVTCompressionPropertyKey_ConstantBitRate, kVTCompressionPropertyKey_DataRateLimits,
+    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_PreserveAlphaChannel,
+    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, kVTCompressionPropertyKey_TargetQualityForAlpha,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
     kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame, kVTInvalidSessionErr,
@@ -125,6 +125,15 @@ pub struct VideoSettings {
     pub bitrate_kbps: u32,
     /// A hard ceiling over one second; `None`: one and a half times the average.
     pub max_bitrate_kbps: Option<u32>,
+    /// Hold the rate at `bitrate_kbps` (constant bitrate, what live platforms ask for) rather
+    /// than letting it vary around it. H.264: VideoToolbox's constant-bitrate mode where the
+    /// encoder has it (the media engine, macOS 13 and later), padding quiet pictures up to the
+    /// rate. HEVC, and H.264 without it: the average under `max_bitrate_kbps`, else under 1.5
+    /// times the average over one second, which reaches the average (VideoToolbox keeps well
+    /// under a ceiling: with it at the average a stream gets about 70 % of its bitrate); HEVC's
+    /// constant-bitrate mode drops pictures at the start of a stream up to about 6 Mbps.
+    /// Ignored with `quality`.
+    pub constant_bitrate: bool,
     pub keyframe_interval_s: f32,
     /// Encode as fast as frames come (live) rather than for the best quality.
     pub realtime: bool,
@@ -161,6 +170,7 @@ impl VideoSettings {
             fps_den: 1,
             bitrate_kbps: kbps,
             max_bitrate_kbps: None,
+            constant_bitrate: false,
             keyframe_interval_s: 2.0,
             realtime: true,
             allow_reordering: false,
@@ -451,6 +461,15 @@ fn apply_bitrate(session: &VTCompressionSession, settings: &VideoSettings, kbps:
         return;
     }
     let bps = CFNumber::new_i64(kbps as i64 * 1000);
+    // constant bitrate: H.264's own mode, which holds the rate at the average (it takes neither
+    // an average nor a ceiling beside it); encoders without it say so. HEVC's drops two
+    // pictures early in each stream at 6 Mbps and under, so HEVC keeps the average and ceiling
+    if settings.constant_bitrate
+        && settings.codec == VideoCodec::H264
+        && unsafe { set(session, kVTCompressionPropertyKey_ConstantBitRate, &bps) } == 0
+    {
+        return;
+    }
     unsafe { set(session, kVTCompressionPropertyKey_AverageBitRate, &bps) };
     let ceiling = settings.max_bitrate_kbps.unwrap_or(kbps * 3 / 2).max(kbps) as i64;
     let bytes = CFNumber::new_i64(ceiling * 1000 / 8);

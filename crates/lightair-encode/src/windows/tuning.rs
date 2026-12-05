@@ -256,13 +256,14 @@ pub struct Caps {
 const HD60: f64 = 1920.0 * 1080.0 * 60.0;
 
 impl Plan {
-    /// The plan for `settings`; `choice`: the caller's rate control (`None`: CBR for a stream,
-    /// VBR otherwise).
+    /// The plan for `settings`; `choice`: the caller's rate control (`None`: CBR when the
+    /// settings ask for a constant bitrate or for a stream, VBR otherwise).
     pub fn new(settings: &VideoSettings, choice: Option<RateChoice>) -> Plan {
         let purpose = Use::of(settings);
         let kbps = settings.bitrate_kbps.max(1);
         let quality = settings.quality.map(|q| q.clamp(0.0, 1.0));
-        let choice = choice.unwrap_or(if purpose == Use::Live { RateChoice::Cbr } else { RateChoice::Vbr });
+        let cbr = settings.constant_bitrate || purpose == Use::Live;
+        let choice = choice.unwrap_or(if cbr { RateChoice::Cbr } else { RateChoice::Vbr });
         let rate = match (quality, choice) {
             (Some(quality), _) => Rate::Quality { quality, kbps, peak_kbps: settings.max_bitrate_kbps },
             // a one-second buffer: the rate holds over any second (what live platforms check)
