@@ -577,7 +577,7 @@ impl SequenceRenderer {
             None
         };
         let file = proxy.unwrap_or_else(|| media.path.clone());
-        if self.streams.get(&clip.id).is_none_or(|s| s.size() != size || s.path() != file) {
+        if self.streams.get(&clip.id).is_none_or(|s| s.size() != size || s.path() != file || s.fps() != self.fps) {
             self.streams.insert(clip.id, Stream::new(&file, size, self.fps));
         }
         // as the decoder gave it: on macOS and iOS perhaps its own buffer, drawn with no copy

@@ -324,6 +324,11 @@ impl Stream {
         &self.path
     }
 
+    /// The rate frames are read at.
+    pub fn fps(&self) -> f64 {
+        self.fps
+    }
+
     /// The frame at `ms` of the video, as RGBA bytes.
     pub fn frame(&mut self, ms: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
         self.picture(ms).map(Picture::rgba)
