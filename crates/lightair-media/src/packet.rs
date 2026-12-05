@@ -128,6 +128,37 @@ impl Codec {
     }
 }
 
+/// Colour as an encoder tags it and a conversion to Y'CbCr writes it: ISO/IEC 23091-2 code
+/// points (the values MP4's `colr`, Matroska's `Colour` and the codecs' VUI all use), at the
+/// width the writers store them. [`Colour`] is what a reader found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Color {
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    pub full_range: bool,
+}
+
+impl Color {
+    /// HD video: BT.709 primaries, transfer and matrix, limited range.
+    pub const BT709: Color = Color { primaries: 1, transfer: 1, matrix: 1, full_range: false };
+    /// What Lightair's canvases are: sRGB-encoded colour (BT.709 primaries, the sRGB curve),
+    /// BT.709 matrix, limited range. Tagged so, players show it as it was drawn; tagged BT.709's
+    /// transfer, colour-managed players (QuickTime, Safari, Quick Look) decode the same codes with
+    /// another curve and the midtones come out lighter (grey 128 shown as 139).
+    pub const SRGB: Color = Color { primaries: 1, transfer: 13, matrix: 1, full_range: false };
+    /// HDR10: BT.2020 primaries, PQ, BT.2020 non-constant luminance, limited range.
+    pub const BT2100_PQ: Color = Color { primaries: 9, transfer: 16, matrix: 9, full_range: false };
+    /// HLG: BT.2020 primaries, HLG, BT.2020 non-constant luminance, limited range.
+    pub const BT2100_HLG: Color = Color { primaries: 9, transfer: 18, matrix: 9, full_range: false };
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Color::BT709
+    }
+}
+
 /// Colour as ITU-T H.273 code points (the same numbers in H.264/HEVC VUI, MP4 `colr`/`nclx`,
 /// Matroska `Colour` and AV1/VP9 headers). 2 is "unspecified" for the first three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

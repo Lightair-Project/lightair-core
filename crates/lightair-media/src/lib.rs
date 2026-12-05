@@ -27,7 +27,7 @@ pub mod still;
 pub mod time;
 
 pub use demux::{Demuxer, SeekMode, Source};
-pub use packet::{Codec, Colour, Packet, Rotation, Track, TrackKind};
+pub use packet::{Codec, Color, Colour, Packet, Rotation, Track, TrackKind};
 pub use probe::{MediaInfo, probe};
 pub use sniff::Format;
 pub use time::{Rational, Timebase};

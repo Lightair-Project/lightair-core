@@ -19,7 +19,7 @@
 //! through plane views as normalised samples), or textures read back for a software encoder
 //! ([`crate::to_yuv::Readback`]).
 
-use lightair_encode::Color;
+use lightair_media::Color;
 
 /// Where the frame goes in the output picture, and how much of it it covers.
 #[derive(Debug, Clone, Copy, PartialEq)]
