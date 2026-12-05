@@ -7,7 +7,8 @@
 //!    `libvpx:x64-windows-static-md`), and any shipped build that brings its own.
 //! 2. `LIGHTAIR_VPX_SOURCE=build`: downloads the official release tarball (pinned by SHA-256
 //!    below), builds a static `libvpx.a` into `OUT_DIR` with the platform's C compiler and
-//!    `make`. macOS and Linux only. Nothing is downloaded unless this variable is set.
+//!    `make`. macOS, iOS (device and Apple-silicon simulator) and Linux only. Nothing is
+//!    downloaded unless this variable is set.
 //! 3. `pkg-config` (a developer's Homebrew or distribution package), statically when a static
 //!    library exists.
 //!
@@ -90,13 +91,18 @@ fn from_source() -> bool {
     }
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
+    let ios = os == "ios";
     let target = match (os.as_str(), arch.as_str()) {
+        // libvpx's `arm64-darwin-gcc` is its iPhone arm64 target (NEON assembly, iPhoneOS SDK);
+        // the simulator build retargets the same code through the compiler's `-target`
+        ("ios", "aarch64") => "arm64-darwin-gcc",
         ("macos", "aarch64") => "arm64-darwin20-gcc",
         ("macos", "x86_64") => "x86_64-darwin20-gcc",
         ("linux", "aarch64") => "arm64-linux-gcc",
         ("linux", "x86_64") => "x86_64-linux-gcc",
         _ => panic!(
-            "LIGHTAIR_VPX_SOURCE=build supports macOS and Linux; on {os}/{arch} set LIGHTAIR_VPX_LIB_DIR to a \
+            "LIGHTAIR_VPX_SOURCE=build supports macOS, iOS and Linux; on {os}/{arch} set LIGHTAIR_VPX_LIB_DIR to a \
              prebuilt static libvpx (Windows: vcpkg install libvpx:x64-windows-static-md)"
         ),
     };
@@ -123,6 +129,26 @@ fn from_source() -> bool {
         let _ = std::fs::remove_dir_all(&build);
         std::fs::create_dir_all(&build).unwrap();
         let mut configure = Command::new(src.join("configure"));
+        let mut ios_cc = None;
+        if ios {
+            let simulator = abi == "sim";
+            let sdk = if simulator { "iphonesimulator" } else { "iphoneos" };
+            let triple = if simulator { "arm64-apple-ios17.0-simulator" } else { "arm64-apple-ios17.0" };
+            let root = capture(Command::new("xcrun").args(["--sdk", sdk, "--show-sdk-path"]));
+            let clang = capture(Command::new("xcrun").args(["--sdk", sdk, "--find", "clang"]));
+            // libvpx's iPhone target adds its own `-miphoneos-version-min` and `-isysroot`, which
+            // would turn simulator objects into device ones: a compiler wrapper drops them and
+            // puts this build's own target and SDK first
+            let wrapper = out.join("ios-clang.sh");
+            let script = format!(
+                "#!/bin/sh\nfor a; do\n  if [ \"$skip\" = 1 ]; then skip=0; shift; continue; fi\n  case \"$a\" in\n    \
+                 -miphoneos-version-min=*) ;;\n    -isysroot) skip=1 ;;\n    *) set -- \"$@\" \"$a\" ;;\n  esac\n  shift\ndone\n\
+                 exec \"{clang}\" -target {triple} -isysroot \"{root}\" \"$@\"\n"
+            );
+            std::fs::write(&wrapper, script).unwrap();
+            run(Command::new("chmod").arg("+x").arg(&wrapper));
+            ios_cc = Some(wrapper);
+        }
         configure.current_dir(&build).args([
             &format!("--target={target}"),
             "--disable-examples",
@@ -141,12 +167,24 @@ fn from_source() -> bool {
         ]);
         run(&mut configure);
         let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
-        run(Command::new("make").current_dir(&build).arg(format!("-j{jobs}")).arg("libvpx.a"));
+        let mut make = Command::new("make");
+        make.current_dir(&build).arg(format!("-j{jobs}")).arg("libvpx.a");
+        if let Some(cc) = &ios_cc {
+            // the target's own makefile names the compiler itself; the command line wins over it
+            make.arg(format!("CC={}", cc.display())).arg(format!("LD={}", cc.display()));
+        }
+        run(&mut make);
     }
     println!("cargo:rustc-link-search=native={}", out.join("build").display());
     println!("cargo:rustc-link-lib=static=vpx");
     link_system_libs();
     true
+}
+
+fn capture(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap_or_else(|e| panic!("can't run {cmd:?}: {e}"));
+    assert!(out.status.success(), "{cmd:?} failed with {}", out.status);
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 fn run(cmd: &mut Command) {
