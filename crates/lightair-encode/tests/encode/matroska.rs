@@ -241,8 +241,6 @@ fn markers_are_chapters_in_matroska_and_left_out_of_webm() {
 }
 
 #[test]
-#[ignore = "bug: the segment's Duration leaves out Opus's CodecDelay, so a reader that takes the delay off \
-            (as Matroska's timeline says) ends the sound 6.5 ms early: 47 664 frames read back for 48 000"]
 fn opus_in_webm_is_as_long_as_its_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("opus.webm");

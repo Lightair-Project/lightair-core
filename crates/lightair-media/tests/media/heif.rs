@@ -254,9 +254,6 @@ fn an_avif_alpha_plane_comes_out_premultiplied_into_the_picture() {
 }
 
 #[test]
-#[ignore = "bug: `prem` is looked for from the alpha item to the colour item; the format (and libavif's \
-            files) have it from the colour item to the alpha, so a premultiplied AVIF is multiplied again \
-            and its soft edges come out too dark (half-clear grey 107 reads as 54)"]
 fn a_premultiplied_avif_is_not_multiplied_again() {
     let Some(file) = with_alpha(true) else { return };
     let img = decode_avif(&file).unwrap();

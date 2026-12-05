@@ -169,8 +169,6 @@ fn gifs_and_png_frames_show_the_frames_of_their_rate_in_order() {
 }
 
 #[test]
-#[ignore = "bug: a renderer's second export at another frame rate keeps the first one's rate: PNG frames \
-            at 30 fps after a GIF at 15 show each frame twice and skip every other"]
 fn a_second_export_at_another_rate_shows_every_frame_of_its_own_rate() {
     let dir = tempfile::tempdir().unwrap();
     let Some(p) = numbered_project(dir.path()) else { return };
