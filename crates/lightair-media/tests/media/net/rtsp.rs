@@ -763,7 +763,6 @@ fn rtcp_sender_reports_line_up_sound_with_pictures() {
 }
 
 #[test]
-#[ignore = "bug: sound whose first packet comes after the first whole picture is dropped for good (RTSP never gives it a clock once the tracks are set up)"]
 fn sound_that_starts_a_moment_after_the_first_picture_is_not_lost() {
     let g = Guard::within(Duration::from_secs(5));
     let (sps, pps) = (sps_with(0), h264_pps());
