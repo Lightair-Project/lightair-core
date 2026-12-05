@@ -17,17 +17,21 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # SVT-AV1 built from its 3.1 release source, as shipped builds are (Homebrew's is 4.x,
+      # which lightair-svtav1 refuses at run time)
       - name: FFmpeg, and the codec libraries Lightair links (libvpx, SVT-AV1)
         run: |
-          brew install ffmpeg libvpx svt-av1 pkgconf
+          brew install ffmpeg libvpx pkgconf cmake nasm
           echo "LIGHTAIR_VPX_LIB_DIR=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          echo "LIGHTAIR_SVTAV1_SOURCE=build" >> "$GITHUB_ENV"
           # a codec library that isn't found fails the build instead of skipping its tests
           echo "LIGHTAIR_REQUIRE_CODECS=1" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
-      # the integration tests only, where the comparisons are: the crates' unit tests include
-      # network-timing ones (lightair-feed's RTMP sender) that a shared virtual machine can't
-      # measure; `cargo xtask check` runs those on a developer's machine
+      # the test programs the comparisons are in; the crates' other tests (network timing,
+      # VideoToolbox round trips) aren't reliable on a shared virtual Mac and run in
+      # `cargo xtask check` on a developer's machine
       - name: The comparison tests
         run: |
-          cargo test -p lightair-render -p lightair-feed -p lightair-encode --test '*' \
+          cargo test -p lightair-render -p lightair-feed -p lightair-encode \
+            --test render --test rtmp_to_ffmpeg --test ts_decodes --test encode \
             --features lightair-render/ffmpeg-oracle,lightair-feed/ffmpeg-oracle,lightair-encode/ffmpeg-oracle
