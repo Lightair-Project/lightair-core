@@ -143,6 +143,9 @@ pub(crate) struct MkvWriter {
     /// Keyframes that start clusters: (time ms, cluster position in the segment).
     cues: Vec<(i64, u64)>,
     primary: usize,
+    /// The longest codec delay of any track: block times include it, so the segment's
+    /// duration does too (a reader takes it off again).
+    delay_ns: i64,
 }
 
 impl MkvWriter {
@@ -223,6 +226,16 @@ impl MkvWriter {
             cluster_at_keyframe: false,
             cues: Vec::new(),
             primary,
+            delay_ns: tracks
+                .iter()
+                .filter_map(|t| match &t.format {
+                    TrackFormat::Audio(a) if matches!(a.codec, AudioCodec::Aac | AudioCodec::Opus) => {
+                        Some(a.priming_ns().max(0))
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0),
         })
     }
 
@@ -505,7 +518,7 @@ impl Writer for MkvWriter {
             let at = self.seek_head_at;
             self.patch(at, &head)?;
         }
-        let duration_ms = duration_ns as f64 / TIMESTAMP_SCALE as f64;
+        let duration_ms = (duration_ns + self.delay_ns) as f64 / TIMESTAMP_SCALE as f64;
         let at = self.duration_at;
         self.patch(at, &duration_ms.to_be_bytes())?;
         let size = self.pos - self.segment_data_at;
