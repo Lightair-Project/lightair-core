@@ -285,7 +285,7 @@ fn gif_first(path: &Path) -> Res<Vec<u8>> {
 }
 
 /// An RGBA picture scaled to `to` by Lanczos-3 in linear light (sRGB decoded, filtered,
-/// encoded again), as Lightair's export scales: the reference its scaled GIF is judged against.
+/// encoded again): a second reference for a scaled GIF.
 fn scale_linear(rgba: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
     fn lin(v: u8) -> f32 {
         let c = v as f32 / 255.0;
@@ -350,11 +350,13 @@ fn scale_linear(rgba: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8
 
 /// Lightair's GIF of the generated frames: 15 fps, 960 wide (what FFmpeg's row makes).
 ///
-/// Quality is judged two ways, fairly to both scalers: the scaled GIF's first frame against a
-/// reference scaled in linear light, as Lightair's export scales (FFmpeg's row is judged against
-/// one scaled in gamma-encoded RGB, as FFmpeg scales; that number is given here too, for
-/// information); and, for the palette and dither alone, a GIF at the source's own size (no
-/// scaling) from Lightair and from today's FFmpeg graph, each against the source frame.
+/// Quality is judged two ways: the scaled GIF's first frame against the source scaled by Lanczos
+/// in gamma-encoded RGB, as FFmpeg's row is judged (the first SSIM in the note, what the verdict
+/// compares; against a Lanczos reference scaled in linear light too, for information); and, for
+/// the palette and dither alone, a GIF at the source's own size (no scaling) from Lightair and
+/// from today's FFmpeg graph, each against the source frame. The export's pass scales down by
+/// averaging over each output pixel's footprint in gamma-encoded values, which is what the scaled
+/// numbers measure besides the palette.
 pub fn gif_meas(out: &Path) -> Res<Meas> {
     setup();
     let (rgba, textures) = frames()?;
@@ -434,14 +436,14 @@ pub fn gif_meas(out: &Path) -> Res<Meas> {
     let theirs_full = gif_first(&ff_full)?;
     let (fw, fh) = (W as usize, H as usize);
     m.note = format!(
-        "{:.2} MB; first frame PSNR {:.1} dB, SSIM {:.3} against the source scaled in linear light (as Lightair \
-         scales; {:.3} against it scaled in gamma-encoded RGB, as FFmpeg's row is judged); at the source's size \
+        "{:.2} MB; first frame PSNR {:.1} dB, SSIM {:.3} against the source scaled by Lanczos in gamma-encoded \
+         RGB, as FFmpeg's row is judged ({:.3} against it scaled by Lanczos in linear light); at the source's size \
          (palette and dither alone) Lightair SSIM {:.3}, PSNR {:.1} dB ({:.2} MB) against today's FFmpeg graph \
          {:.3}, {:.1} dB ({:.2} MB)",
         size_mb(out),
-        crate::metrics::psnr(&gif0, &linear),
-        crate::metrics::ssim_rgba(&gif0, &linear, sw, sh),
+        crate::metrics::psnr(&gif0, &gamma.stdout),
         crate::metrics::ssim_rgba(&gif0, &gamma.stdout, sw, sh),
+        crate::metrics::ssim_rgba(&gif0, &linear, sw, sh),
         crate::metrics::ssim_rgba(&ours_full, first, fw, fh),
         crate::metrics::psnr(&ours_full, first),
         size_mb(&full),

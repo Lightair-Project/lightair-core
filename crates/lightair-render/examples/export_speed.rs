@@ -2,13 +2,14 @@
 //! Needs a GPU (and FFmpeg for its side).
 //!
 //! `LIGHTAIR_EXPORT_PROFILE=1 cargo run -p lightair-render --features export --release --example
-//! export_speed -- <source> <seconds> <plain|fx> <preset> <native|ffmpeg|ceiling> <out>`
+//! export_speed -- <source> <seconds> <plain|fx> <preset> <native|ffmpeg|ceiling|proxy|proxy-ffmpeg> <out>`
 //!
 //! `preset` is a preset's name (`Standard`, `YouTube`, `Small file`, `ProRes 422 HQ`, …) or
 //! `HEVC 10` (Small file at 10 bits). `fx`: the source cut in two with a crossfade, a look on
 //! the first half, a vignette on the second, a title and a lower third over it all. Prints one
 //! line: the export's wall time and this process's CPU time (its children's, FFmpeg, included).
 //! `ceiling` times the encoder alone: 16 of the frames, drawn first, encoded over and over.
+//! `proxy` and `proxy-ffmpeg` time a proxy of the whole source, Lightair's and FFmpeg's.
 
 #[cfg(feature = "export")]
 fn main() {
@@ -131,7 +132,17 @@ fn main() {
     };
     let cpu0 = cpu_s();
     let t0 = Instant::now();
-    let written = if ceiling {
+    let written = if way == "proxy" || way == "proxy-ffmpeg" {
+        // a proxy of the whole source (its own length; `seconds` is ignored)
+        let duration = lightair_render::media::probe(std::path::Path::new(src)).expect("a video").duration_ms;
+        let (from, to) = (std::path::Path::new(src), std::path::Path::new(out));
+        if way == "proxy" {
+            lightair_render::proxy::make_proxy_native(from, to, duration, |_| true).expect("the proxy");
+        } else {
+            lightair_render::media::make_proxy(from, to, duration, |_| true).expect("FFmpeg's proxy");
+        }
+        to.to_path_buf()
+    } else if ceiling {
         let settings = ExportSettings { audio: None, ..settings };
         let rate = lightair_render::export_sink::rate_of(fps as f64);
         let mut w = lightair_render::export_sink::Writer::open(

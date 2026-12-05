@@ -218,11 +218,18 @@ fn native_proxy(
     let mut reuse: Option<wgpu::Texture> = None;
     let mut i = 0u64;
     let mut first_ns = None;
+    let started = std::time::Instant::now();
+    let (mut read, mut scale) = (0.0, 0.0);
     let result = (|| {
-        while let Some((f, ns)) = frames.next().map_err(|e| (i > 0, e))? {
+        loop {
+            let t0 = std::time::Instant::now();
+            let Some((f, ns)) = frames.next().map_err(|e| (i > 0, e))? else { break };
+            read += t0.elapsed().as_secs_f64();
+            let t0 = std::time::Instant::now();
             let t = frames
                 .texture(&f, &gpu, size, wgpu::TextureFormat::Rgba16Float, reuse.as_ref())
                 .ok_or_else(|| (i > 0, MediaError::Failed("a picture couldn't be converted".into())))?;
+            scale += t0.elapsed().as_secs_f64();
             // each picture at its own time (a variable rate stays as it was)
             let at = ns - *first_ns.get_or_insert(ns);
             writer.picture_at(&t, at, false).map_err(|e| (i > 0, MediaError::Failed(e)))?;
@@ -235,7 +242,15 @@ fn native_proxy(
         if i == 0 {
             return Err((false, MediaError::Unreadable(file.to_path_buf())));
         }
-        writer.finish().map_err(|e| (true, MediaError::Failed(e)))?;
+        let times = writer.finish_timed().map_err(|e| (true, MediaError::Failed(e)))?;
+        let total = started.elapsed().as_secs_f64();
+        tracing::debug!(?times, read, scale, total, "proxy times");
+        if std::env::var_os("LIGHTAIR_EXPORT_PROFILE").is_some() {
+            eprintln!(
+                "proxy {total:.3} s, {i} pictures ({:.0}/s): read {read:.3}, scale {scale:.3}, {times:?}",
+                i as f64 / total.max(1e-9)
+            );
+        }
         std::fs::rename(&part, out).map_err(|e| (true, e.into()))
     })();
     if result.is_err() {
