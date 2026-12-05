@@ -572,6 +572,8 @@ impl Job {
     fn picture(&mut self, frame: &wgpu::Texture, pts: i64, keyframe: bool) -> Result<(), String> {
         let place = Place::fit((frame.width(), frame.height()), self.size);
         let Some(video) = &mut self.video else { return Ok(()) };
+        // (timed on the VideoToolbox path only)
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let t0 = std::time::Instant::now();
         self.times.pictures += 1;
         let g = &mut self.gpu;
