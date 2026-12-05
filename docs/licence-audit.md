@@ -95,6 +95,12 @@ Worth noting:
   same TLS setup as `lightair-live` (all three were already in the tree; no new crate). The
   Matroska, Ogg, MPEG-TS and HLS parsers are Lightair's own, written from RFC 9559, RFC 3533,
   RFC 7845, the Vorbis I specification, ISO/IEC 13818-1 and RFC 8216; no `ogg` or `m3u8-rs` crate.
+- `lightair-media`'s live inputs (5 December 2026, the `net` feature): `srt-tokio` 0.4 (Apache-2.0)
+  with `tokio` 1 (MIT) and `futures` 0.3 (MIT OR Apache-2.0) for SRT, `socket2` 0.5 (MIT OR
+  Apache-2.0) for multicast sockets, `md-5` 0.10 and `sha2` 0.10 (both MIT OR Apache-2.0) for
+  RTSP's Digest authentication; all were already in the tree. The RTMP, RTSP, SDP, RTP and RTCP
+  code is Lightair's own, written from Adobe's RTMP and Enhanced RTMP specifications, RFC 2326,
+  RFC 8866, RFC 3550, RFC 6184, RFC 7798, RFC 3640, RFC 7587, RFC 2250, RFC 7617 and RFC 7616.
 
 - `lightair-encode`'s file writers (5 December 2026): `gif` 0.13 (MIT OR Apache-2.0) writes the
   GIF format and its LZW (the palettes and dithering are Lightair's own, from Wu's quantiser as

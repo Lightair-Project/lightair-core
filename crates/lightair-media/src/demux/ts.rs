@@ -1437,7 +1437,8 @@ fn ac3_frame(d: &[u8], eac3: bool) -> Option<(usize, u32, u16, u32)> {
 /// Finds the packet size (188, 192 with a 4-byte lead, 204) and where the first packet starts.
 fn detect_layout(w: &mut Window) -> Result<(usize, usize, u64)> {
     w.seek(0);
-    let head = w.peek(64 << 10)?.to_vec();
+    // as much as the search below looks at (a live stream's bytes come slowly)
+    let head = w.peek(crate::sniff::TS_SCAN + 204 * 5 + 4)?.to_vec();
     for (psize, lead) in [(188usize, 0usize), (192, 4), (204, 0)] {
         let need = psize * 5;
         for off in 0..head.len().min(crate::sniff::TS_SCAN.max(psize)) {
