@@ -1188,24 +1188,34 @@ fn configure(
         })?;
     }
 
-    // the input type: the settings' format, else NV12 through the GPU's video processor
+    // the input type: the settings' format, else NV12 through the GPU's video processor. A
+    // 10-bit stream from BGRA gets P010: Intel's HEVC encoder takes BGRA for Main 10 and then
+    // won't start streaming (E_FAIL)
+    let ten_from_bgra =
+        settings.input == InputFormat::Bgra && matches!(settings.codec, VideoCodec::Hevc { main10: true });
     let input = media_type(&MFMediaType_Video, &input_subtype(settings.input))?;
     describe_picture(&input, settings)?;
     let mut converter = None;
-    if let Err(e) = unsafe { transform.SetInputType(input_id, &input, 0) } {
+    let direct =
+        if ten_from_bgra { Err(None) } else { unsafe { transform.SetInputType(input_id, &input, 0) }.map_err(Some) };
+    if let Err(e) = direct {
         if settings.input != InputFormat::Bgra {
             return Err(Error::Unsupported(format!(
                 "{} doesn't take {:?} pictures (0x{:08X})",
                 info.name,
                 settings.input,
-                e.code().0
+                e.map_or(0, |e| e.code().0)
             )));
         }
-        let nv12 = media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
-        describe_picture(&nv12, settings)?;
-        unsafe { transform.SetInputType(input_id, &nv12, 0) }
-            .map_err(platform("the hardware encoder takes neither BGRA nor NV12"))?;
-        converter = Some(Converter::new(device, settings, options.pool_size.max(2) + MAX_QUEUE as u32)?);
+        let (subtype, what) = if ten_from_bgra {
+            (MFVideoFormat_P010, "the hardware encoder doesn't take P010 for a 10-bit stream")
+        } else {
+            (MFVideoFormat_NV12, "the hardware encoder takes neither BGRA nor NV12")
+        };
+        let yuv = media_type(&MFMediaType_Video, &subtype)?;
+        describe_picture(&yuv, settings)?;
+        unsafe { transform.SetInputType(input_id, &yuv, 0) }.map_err(platform(what))?;
+        converter = Some(Converter::new(device, settings, options.pool_size.max(2) + MAX_QUEUE as u32, ten_from_bgra)?);
     }
 
     // (what it says now its types are set: the same, or fewer)

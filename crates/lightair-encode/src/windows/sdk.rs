@@ -195,7 +195,7 @@ impl Session {
         let taken = engine.plan().clone();
         let converter = if settings.input == InputFormat::Bgra {
             let size = pool_size.max(2) + MAX_QUEUE as u32 + engine.capacity() as u32;
-            Some(Arc::new(Converter::new(device, settings, size)?))
+            Some(Arc::new(Converter::new(device, settings, size, false)?))
         } else {
             None
         };

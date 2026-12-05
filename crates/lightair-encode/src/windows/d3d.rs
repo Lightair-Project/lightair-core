@@ -237,7 +237,8 @@ impl Drop for Fence {
     }
 }
 
-/// BGRA to NV12 on the GPU's video processor, into a ring of the converter's own textures.
+/// BGRA to NV12 (or P010, for an encoder that makes 10-bit pictures only from 10-bit input) on the
+/// GPU's video processor, into a ring of the converter's own textures.
 pub(crate) struct Converter {
     video: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
@@ -248,8 +249,18 @@ pub(crate) struct Converter {
 }
 
 impl Converter {
-    pub(crate) fn new(device: &ID3D11Device, settings: &VideoSettings, size: u32) -> Result<Converter, Error> {
-        let what = "the GPU's video processor can't convert BGRA to NV12";
+    pub(crate) fn new(
+        device: &ID3D11Device,
+        settings: &VideoSettings,
+        size: u32,
+        ten_bit: bool,
+    ) -> Result<Converter, Error> {
+        let what = if ten_bit {
+            "the GPU's video processor can't convert BGRA to P010"
+        } else {
+            "the GPU's video processor can't convert BGRA to NV12"
+        };
+        let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
         let video: ID3D11VideoDevice = device.cast().map_err(platform(what))?;
         let immediate = unsafe { device.GetImmediateContext() }.map_err(platform(what))?;
         let context: ID3D11VideoContext1 = immediate.cast().map_err(platform(what))?;
@@ -275,7 +286,7 @@ impl Converter {
         }
         let mut targets = Vec::with_capacity(size as usize);
         for _ in 0..size.max(2) {
-            let texture = texture(device, settings.width, settings.height, DXGI_FORMAT_NV12, false)?;
+            let texture = texture(device, settings.width, settings.height, format, false)?;
             let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
