@@ -24,7 +24,10 @@ jobs:
           # a codec library that isn't found fails the build instead of skipping its tests
           echo "LIGHTAIR_REQUIRE_CODECS=1" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+      # the integration tests only, where the comparisons are: the crates' unit tests include
+      # network-timing ones (lightair-feed's RTMP sender) that a shared virtual machine can't
+      # measure; `cargo xtask check` runs those on a developer's machine
       - name: The comparison tests
         run: |
-          cargo test -p lightair-render -p lightair-feed -p lightair-encode \
+          cargo test -p lightair-render -p lightair-feed -p lightair-encode --test '*' \
             --features lightair-render/ffmpeg-oracle,lightair-feed/ffmpeg-oracle,lightair-encode/ffmpeg-oracle
