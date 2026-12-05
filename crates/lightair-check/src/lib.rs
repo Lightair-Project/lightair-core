@@ -37,8 +37,8 @@ pub fn static_checks(path: &Path, url: &str) -> Output {
 
 /// The headless run for tiers 1–3 (design §4.4): templates and transitions drawn with
 /// `lightair-render` on whatever GPU adapter is here (frames checked, previews made, frame time
-/// against a budget measured on the same adapter), shaders compiled, video and sound probed with
-/// FFmpeg, LUTs read, recipes walked and dry-run against a fake studio. Widgets run in headless
+/// against a budget measured on the same adapter), shaders compiled, video and sound probed by
+/// Lightair's reader, LUTs read, recipes walked and dry-run against a fake studio. Widgets run in headless
 /// Chromium (the check workflow's widget run); looks, avatars and scripts say they can't run here.
 /// `previews`: also write the previews there as files.
 pub fn run(path: &Path, deep: bool, previews: Option<&Path>) -> Output {

@@ -56,7 +56,7 @@ pub fn run(path: &Path, deep: bool, previews: Option<&Path>) -> Output {
             Kind::Template => template(&mut c, &mut gpu, &folder, rel, &mut out.previews),
             Kind::Transition => transition(&mut c, &mut gpu, &folder, rel, &mut out.previews),
             Kind::ShaderEffect | Kind::ShaderTransition | Kind::ShaderSource => shaders(&mut c, &mut gpu, &folder, rel),
-            Kind::Media | Kind::Sound => media(&mut c, &folder, rel),
+            Kind::Media | Kind::Sound => media(&mut c, &folder),
             Kind::Lut => luts(&mut c, &folder, rel),
             Kind::Recipe => recipe(&mut c, &folder, rel, deep),
             Kind::Widget => c.note("widgets are run in headless Chromium by the widget run (run-linux)", Some(rel)),
@@ -194,7 +194,7 @@ const COLOUR: &str = "color_source_v3";
 const TIMER: &str = "lightair_timer";
 
 /// Pictures for a check: images decoded, text and colours made, cameras and screens as a test
-/// pattern (a template's device roles), a video's first frame through FFmpeg. Web pages and the
+/// pattern (a template's device roles), a video's first frame through Lightair's reader. Web pages and the
 /// rest aren't drawn; what wasn't is kept to say so.
 struct CheckPictures {
     base: PathBuf,
@@ -521,7 +521,7 @@ fn shaders(c: &mut Check, gpu: &mut Gpu, folder: &Path, rel: &str) {
     c.note("shaders compile here; running them on frames waits for stage C's interface", Some(rel));
 }
 
-fn media(c: &mut Check, folder: &Path, rel: &str) {
+fn media(c: &mut Check, folder: &Path) {
     let files =
         files_with(folder, &["mp4", "mov", "m4v", "webm", "mkv", "mp3", "m4a", "aac", "wav", "ogg", "opus", "flac"]);
     if files.is_empty() {
@@ -529,13 +529,9 @@ fn media(c: &mut Check, folder: &Path, rel: &str) {
     }
     for f in files {
         let name = f.strip_prefix(folder).unwrap_or(&f).to_string_lossy().into_owned();
-        // through the media backend: Lightair's own reader where the app set it, else FFmpeg
-        match lightair_render::media::contents(&f) {
-            Ok(_) => {}
-            Err(lightair_render::media::MediaError::NoFfmpeg) => {
-                return c.note("FFmpeg isn't here, so video and sound weren't probed", Some(rel));
-            }
-            Err(e) => c.fail(format!("Lightair can't read it: {e}"), Some(&name)),
+        // through the media backend (Lightair's own reader)
+        if let Err(e) = lightair_render::media::contents(&f) {
+            c.fail(format!("Lightair can't read it: {e}"), Some(&name));
         }
     }
 }

@@ -7,15 +7,8 @@
 pub mod out;
 pub mod resample;
 
-#[doc(hidden)]
-pub mod graph;
-#[doc(hidden)]
-pub use graph::{mix_of, stream};
-
 use std::hash::{Hash, Hasher};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::OnceLock;
 
 use lightair_audio::dsp::Params;
@@ -73,74 +66,6 @@ pub fn decode_range(
     frames: usize,
 ) -> Result<Vec<f32>, MediaError> {
     media::backend().audio_range(path, track, rate, channels, from, frames)
-}
-
-/// FFmpeg's decoding of a stretch of an audio track. It's sought to a fifth of a second before
-/// the stretch and that lead-in dropped: a compressed track's decoder (AAC's overlapping frames)
-/// needs a moment after a seek to give what decoding from the start would. From the start, no seek
-/// at all (even a seek to 0 changes the first second's decoding).
-pub(crate) fn ffmpeg_decode_range(
-    path: &Path,
-    track: Option<u32>,
-    rate: u32,
-    channels: u32,
-    from: u64,
-    frames: usize,
-) -> Result<Vec<f32>, MediaError> {
-    let lead = from.min(rate as u64 / 5);
-    let start = from - lead;
-    let map = format!("0:a:{}", track.unwrap_or(0));
-    let length = format!("{:.6}", (lead as f64 + frames as f64) / rate as f64 + 0.05);
-    // a fast seek to a second before `start` (FFmpeg 9 lands a seek into AAC a frame late, 896
-    // samples at 48 kHz), then FFmpeg's own sample-exact seek over the rest
-    let exact = start.min(rate as u64);
-    let coarse = start - exact;
-    let mut cmd = media::command(media::ffmpeg()?);
-    cmd.args(["-v", "error"]);
-    if coarse > 0 {
-        cmd.args(["-ss", &format!("{:.6}", coarse as f64 / rate as f64)]);
-    }
-    cmd.arg("-i").arg(path);
-    if exact > 0 {
-        cmd.args(["-ss", &format!("{:.6}", exact as f64 / rate as f64)]);
-    }
-    let mut child = cmd
-        .args(["-t", &length, "-map", &map, "-f", "f32le", "-ac", &channels.to_string(), "-ar", &rate.to_string(), "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut bytes = Vec::new();
-    child.stdout.take().ok_or_else(|| MediaError::Failed("no output".into()))?.read_to_end(&mut bytes)?;
-    if !child.wait()?.success() && bytes.is_empty() {
-        return Err(MediaError::Unreadable(path.to_path_buf()));
-    }
-    let c = channels as usize;
-    let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-    let skip = (lead as usize * c).min(samples.len());
-    Ok(samples[skip..(skip + frames * c).min(samples.len())].to_vec())
-}
-
-/// FFmpeg's decoding of an audio track (its media backend's).
-pub(crate) fn ffmpeg_decode_track(
-    path: &Path,
-    track: Option<u32>,
-    rate: u32,
-    channels: u32,
-) -> Result<Vec<f32>, MediaError> {
-    let map = format!("0:a:{}", track.unwrap_or(0));
-    let mut child = media::command(media::ffmpeg()?)
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-map", &map, "-f", "f32le", "-ac", &channels.to_string(), "-ar", &rate.to_string(), "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut bytes = Vec::new();
-    child.stdout.take().ok_or_else(|| MediaError::Failed("no output".into()))?.read_to_end(&mut bytes)?;
-    if !child.wait()?.success() && bytes.is_empty() {
-        return Err(MediaError::Unreadable(path.to_path_buf()));
-    }
-    Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
 /// A file's waveform: the loudest sample in each 1/[`PEAKS_PER_SECOND`] of a second (0..1).

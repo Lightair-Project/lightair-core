@@ -6,8 +6,8 @@
 //!
 //! - [`edit`]: the edit document (`edit.json` beside the take): cuts, speed, zooms, the look.
 //! - [`timeline`]: output time ↔ source time through cuts and speed.
-//! - [`compose`]: one frame on the GPU; [`media`]: FFmpeg, as a helper program;
-//!   [`export`]: both, for the preview and the finished file.
+//! - [`compose`]: one frame on the GPU; [`media`]: reading media (Lightair's own reader);
+//!   [`export`]: both, for a take's preview; [`seqrender`]: a sequence drawn and exported.
 //! - [`zoom`]: automatic zooms from the take's clicks and typing, and the camera that follows
 //!   them (springs, evaluated deterministically).
 
@@ -28,9 +28,9 @@ pub mod loudness;
 pub mod mask;
 pub mod media;
 pub mod mix;
-pub mod native;
 pub mod motion;
 pub mod multicam;
+pub mod native;
 pub mod pointer;
 #[cfg(feature = "export")]
 pub mod proxy;

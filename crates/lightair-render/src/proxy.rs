@@ -1,5 +1,5 @@
-//! Proxies and reversed clips on Lightair's own reader and encoders (docs/plans/ffmpeg-free.md
-//! §6.8), FFmpeg's ways behind them for what these can't make yet.
+//! Proxies and reversed clips on Lightair's own reader and encoders. A file they can't read or
+//! make gives an error with the reason.
 //!
 //! - **Proxies**: the media backend's pictures (a hardware decoder's, turned and scaled on the
 //!   GPU at their precision; on Windows the decoder's Direct3D 11 textures, opened there) fitted
@@ -160,29 +160,8 @@ fn hevc(ten_bit: bool, rate: Rate) -> ExportSettings {
 
 /// A smaller copy of a video for editing (no sound): fitted in 1920×1080, a keyframe every half
 /// second (quick to jump around in), written to `out` once it's whole. `progress(fraction)`
-/// returns false to stop. Lightair's own reader and encoder make it; FFmpeg's
-/// ([`media::make_proxy`]) when they can't.
+/// returns false to stop. Lightair's own reader and encoder make it.
 pub fn make_proxy(
-    file: &Path,
-    out: &Path,
-    duration_ms: u64,
-    mut progress: impl FnMut(f32) -> bool,
-) -> Result<(), MediaError> {
-    if std::env::var("LIGHTAIR_EXPORT").as_deref() == Ok("ffmpeg") {
-        return media::make_proxy(file, out, duration_ms, progress);
-    }
-    match native_proxy(file, out, duration_ms, &mut progress) {
-        Ok(()) => Ok(()),
-        Err((false, e)) if std::env::var("LIGHTAIR_EXPORT").as_deref() != Ok("native") => {
-            tracing::warn!(error = %e, file = %file.display(), "Lightair can't make this proxy; FFmpeg makes it");
-            media::make_proxy(file, out, duration_ms, progress)
-        }
-        Err((_, e)) => Err(e),
-    }
-}
-
-/// [`make_proxy`] by Lightair's own reader and encoder alone (no fallback).
-pub fn make_proxy_native(
     file: &Path,
     out: &Path,
     duration_ms: u64,
@@ -264,8 +243,7 @@ const REVERSE_STEP_MS: u64 = 500;
 
 /// `from_ms..to_ms` of a file played backwards into `out` (an MP4: HEVC, Main 10 for deeper
 /// sources, and AAC; or a WAV for a sound file): its pictures in reverse order, its sound
-/// (audio track `track`) read backwards. Lightair's own reader and encoders make it; FFmpeg
-/// when they can't.
+/// (audio track `track`) read backwards, by Lightair's own reader and encoders.
 pub fn reverse(
     file: &Path,
     track: Option<u32>,
@@ -276,28 +254,7 @@ pub fn reverse(
     if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
         return crate::sound::out::reversed(file, track, (from_ms, to_ms), out);
     }
-    if std::env::var("LIGHTAIR_EXPORT").as_deref() != Ok("ffmpeg") {
-        match native_reverse(file, track, sound, (from_ms, to_ms), out) {
-            Ok(()) => return Ok(()),
-            Err((false, e)) if std::env::var("LIGHTAIR_EXPORT").as_deref() != Ok("native") => {
-                tracing::warn!(error = %e, file = %file.display(), "Lightair can't reverse this; FFmpeg does");
-            }
-            Err((_, e)) => return Err(e),
-        }
-    }
-    let ff = media::ffmpeg()?;
-    let mut cmd = media::command(ff);
-    cmd.args(["-v", "error", "-y", "-ss", &format!("{:.3}", from_ms as f64 / 1000.0)])
-        .args(["-to", &format!("{:.3}", to_ms as f64 / 1000.0), "-i"])
-        .arg(file)
-        .args(["-vf", "reverse"]);
-    if sound {
-        cmd.args(["-af", "areverse"]);
-    }
-    if !cmd.arg(out).status()?.success() {
-        return Err(MediaError::Failed("FFmpeg couldn't reverse it".into()));
-    }
-    Ok(())
+    native_reverse(file, track, sound, (from_ms, to_ms), out).map_err(|(_, e)| e)
 }
 
 fn native_reverse(

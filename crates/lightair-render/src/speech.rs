@@ -6,7 +6,6 @@
 //! The model is a file the user downloads once, in Settings (Lightair never sends audio
 //! anywhere). It lives in Lightair's data folder, `models/`.
 
-use crate::media;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -53,6 +52,20 @@ fn find(tool: &str) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.is_file())
 }
 
+/// A command for a helper program. Windows: without a console window of its own (from a window
+/// app, each run would flash one).
+fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Where the model is (or goes), in `data_dir`.
 pub fn model_path(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join(MODEL)
@@ -76,7 +89,7 @@ pub fn transcribe(audio: &[PathBuf], model: &Path) -> Result<Transcript, SpeechE
         }
     };
     let base = dir.join("speech");
-    let out = media::command(whisper)
+    let out = command(whisper)
         .arg("-m")
         .arg(model)
         .arg("-f")

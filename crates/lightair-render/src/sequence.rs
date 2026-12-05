@@ -65,7 +65,7 @@ pub struct Media {
 }
 
 impl Media {
-    /// A file as a medium: what it holds, its size and length (from FFmpeg).
+    /// A file as a medium: what it holds, its size and length (from the media backend).
     pub fn from_file(path: &Path) -> Result<Media, crate::media::MediaError> {
         let c = crate::media::contents(path)?;
         let kind = if c.still {

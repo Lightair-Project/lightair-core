@@ -339,15 +339,6 @@ pub fn for_export(
     into_cache(seq, range, format, Target::of_export(settings))
 }
 
-/// What FFmpeg's encoder is given for a sound made here (the WAV, read as it is): its inputs
-/// and the sound's filter (`None`: no sound).
-pub fn encoder_input(wav: Option<&Path>) -> (Vec<PathBuf>, Option<String>) {
-    match wav {
-        Some(w) => (vec![w.to_path_buf()], Some("[1:a]anull[aout]".to_string())),
-        None => (Vec::new(), None),
-    }
-}
-
 /// A stretch of one of a file's audio tracks (`from_ms..to_ms`), played backwards, into the WAV
 /// `out` (stereo float at [`RATE`]): read ten seconds at a time from the end.
 pub fn reversed(file: &Path, track: Option<u32>, (from_ms, to_ms): (u64, u64), out: &Path) -> Result<(), MediaError> {

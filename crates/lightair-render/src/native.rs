@@ -1,9 +1,8 @@
 //! Media read by Lightair's own stack ([`lightair_media`]): [`NativeBackend`] is a
-//! [`Backend`] over its reader, and [`Chain`] puts it first with FFmpeg's ([`Ffmpeg`]) behind it
-//! for whatever it can't read yet (a format, a codec, a failure): the app sets
-//! `set_backend(Arc::new(Chain::default()))`.
+//! [`Backend`] over its reader, the one media are read through unless an app sets another. A
+//! file it can't read (a format, a codec, a damaged file) gives an error with the reason.
 //!
-//! - Video comes at the asked rate ([`reader::Paced`], like FFmpeg's `fps` filter) and size,
+//! - Video comes at the asked rate ([`reader::Paced`]: a frame held or skipped) and size,
 //!   exact frames from a seek. On macOS and iOS a hardware decoder's picture is handed on as it
 //!   is (`Picture::Buffer`, converted and scaled on the GPU when drawn: [`crate::convert`]);
 //!   a software decoder's is uploaded and converted on the GPU (`Picture::Texture`).
@@ -19,7 +18,7 @@ use lightair_media::reader::{self, Media, Paced};
 use lightair_media::{Colour, Track};
 
 use crate::convert::{self, Siting, Spec};
-use crate::media::{Backend, Contents, Ffmpeg, MediaError, Picture, Probe, VideoReader};
+use crate::media::{Backend, Contents, MediaError, Picture, Probe, VideoReader};
 
 fn err(path: &Path, e: lightair_media::Error) -> MediaError {
     match e {
@@ -349,113 +348,5 @@ impl VideoReader for NativeVideo {
             self.next_ms = (self.paced.next_ns().max(0) / 1_000_000) as u64;
         }
         p
-    }
-}
-
-/// Lightair's own reading first, FFmpeg's for what it can't do yet (until FFmpeg's removal,
-/// phase 6 of the plan). Each fallback is logged.
-#[derive(Default)]
-pub struct Chain {
-    pub native: NativeBackend,
-    pub fallback: Ffmpeg,
-}
-
-impl Chain {
-    fn either<T>(
-        &self,
-        what: &str,
-        path: &Path,
-        native: impl FnOnce() -> Result<T, MediaError>,
-        fallback: impl FnOnce() -> Result<T, MediaError>,
-    ) -> Result<T, MediaError> {
-        match native() {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                tracing::info!("{what}: FFmpeg reads {} ({e})", path.display());
-                fallback()
-            }
-        }
-    }
-}
-
-impl Backend for Chain {
-    fn contents(&self, path: &Path) -> Result<Contents, MediaError> {
-        self.either("contents", path, || self.native.contents(path), || self.fallback.contents(path))
-    }
-
-    fn probe(&self, path: &Path) -> Result<Probe, MediaError> {
-        self.either("probe", path, || self.native.probe(path), || self.fallback.probe(path))
-    }
-
-    fn audio_tracks(&self, path: &Path) -> Vec<String> {
-        match open(path) {
-            Ok(_) => self.native.audio_tracks(path),
-            Err(_) => self.fallback.audio_tracks(path),
-        }
-    }
-
-    fn video(
-        &self,
-        path: &Path,
-        start_ms: u64,
-        fps: f64,
-        size: (u32, u32),
-    ) -> Result<Box<dyn VideoReader>, MediaError> {
-        self.either(
-            "video",
-            path,
-            || self.native.video(path, start_ms, fps, size),
-            || self.fallback.video(path, start_ms, fps, size),
-        )
-    }
-
-    fn frame_at(&self, path: &Path, t_ms: u64, size: (u32, u32)) -> Result<Vec<u8>, MediaError> {
-        self.either(
-            "frame",
-            path,
-            || self.native.frame_at(path, t_ms, size),
-            || self.fallback.frame_at(path, t_ms, size),
-        )
-    }
-
-    fn audio(&self, path: &Path, track: Option<u32>, rate: u32, channels: u32) -> Result<Vec<f32>, MediaError> {
-        self.either(
-            "audio",
-            path,
-            || self.native.audio(path, track, rate, channels),
-            || self.fallback.audio(path, track, rate, channels),
-        )
-    }
-
-    fn audio_range(
-        &self,
-        path: &Path,
-        track: Option<u32>,
-        rate: u32,
-        channels: u32,
-        from: u64,
-        frames: usize,
-    ) -> Result<Vec<f32>, MediaError> {
-        self.either(
-            "audio",
-            path,
-            || self.native.audio_range(path, track, rate, channels, from, frames),
-            || self.fallback.audio_range(path, track, rate, channels, from, frames),
-        )
-    }
-
-    fn thumbnails(
-        &self,
-        path: &Path,
-        every_ms: u64,
-        size: (u32, u32),
-        keyframes: bool,
-    ) -> Result<Vec<Vec<u8>>, MediaError> {
-        self.either(
-            "thumbnails",
-            path,
-            || self.native.thumbnails(path, every_ms, size, keyframes),
-            || self.fallback.thumbnails(path, every_ms, size, keyframes),
-        )
     }
 }

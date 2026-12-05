@@ -1,15 +1,15 @@
-//! How fast an export is made, Lightair's own against FFmpeg's: a measurement, not a test.
-//! Needs a GPU (and FFmpeg for its side).
+//! How fast an export is made: a measurement, not a test. Needs a GPU. (The comparison with
+//! other tools is `cargo xtask media-bench`'s.)
 //!
 //! `LIGHTAIR_EXPORT_PROFILE=1 cargo run -p lightair-render --features export --release --example
-//! export_speed -- <source> <seconds> <plain|fx> <preset> <native|ffmpeg|ceiling|proxy|proxy-ffmpeg> <out>`
+//! export_speed -- <source> <seconds> <plain|fx> <preset> <native|ceiling|proxy> <out>`
 //!
 //! `preset` is a preset's name (`Standard`, `YouTube`, `Small file`, `ProRes 422 HQ`, …) or
 //! `HEVC 10` (Small file at 10 bits). `fx`: the source cut in two with a crossfade, a look on
 //! the first half, a vignette on the second, a title and a lower third over it all. Prints one
-//! line: the export's wall time and this process's CPU time (its children's, FFmpeg, included).
+//! line: the export's wall time and this process's CPU time.
 //! `ceiling` times the encoder alone: 16 of the frames, drawn first, encoded over and over.
-//! `proxy` and `proxy-ffmpeg` time a proxy of the whole source, Lightair's and FFmpeg's.
+//! `proxy` times a proxy of the whole source.
 
 #[cfg(feature = "export")]
 fn main() {
@@ -23,14 +23,11 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 7 {
-        eprintln!("export_speed <source> <seconds> <plain|fx> <preset> <native|ffmpeg> <out>");
+        eprintln!("export_speed <source> <seconds> <plain|fx> <preset> <native|ceiling|proxy> <out>");
         std::process::exit(2);
     }
     let (src, secs, kind, preset, way, out) = (&args[1], &args[2], &args[3], &args[4], &args[5], &args[6]);
     let secs: u64 = secs.parse().expect("seconds");
-    // SAFETY: nothing else runs yet
-    unsafe { std::env::set_var("LIGHTAIR_EXPORT", if way == "ffmpeg" { "ffmpeg" } else { "native" }) };
-    lightair_render::media::set_backend(std::sync::Arc::new(lightair_render::native::Chain::default()));
 
     let media = Media::from_file(std::path::Path::new(src)).expect("the source");
     let size = (media.width.max(2), media.height.max(2));
@@ -132,15 +129,11 @@ fn main() {
     };
     let cpu0 = cpu_s();
     let t0 = Instant::now();
-    let written = if way == "proxy" || way == "proxy-ffmpeg" {
+    let written = if way == "proxy" {
         // a proxy of the whole source (its own length; `seconds` is ignored)
         let duration = lightair_render::media::probe(std::path::Path::new(src)).expect("a video").duration_ms;
         let (from, to) = (std::path::Path::new(src), std::path::Path::new(out));
-        if way == "proxy" {
-            lightair_render::proxy::make_proxy_native(from, to, duration, |_| true).expect("the proxy");
-        } else {
-            lightair_render::media::make_proxy(from, to, duration, |_| true).expect("FFmpeg's proxy");
-        }
+        lightair_render::proxy::make_proxy(from, to, duration, |_| true).expect("the proxy");
         to.to_path_buf()
     } else if ceiling {
         let settings = ExportSettings { audio: None, ..settings };

@@ -1,9 +1,8 @@
 //! What an export makes: its container, its video and sound and how they're encoded, its size,
-//! rate and stretch of time; ready-made settings for where it's going (`PRESETS`); and the
-//! FFmpeg arguments that make it when Lightair's own encoders can't (`Encoder::start_export`,
-//! the fallback behind `export_sink`).
+//! rate and stretch of time; ready-made settings for where it's going (`PRESETS`). Lightair's own
+//! encoders make it (`export_sink`).
 //!
-//! DNxHR and MP3 exports are gone (FFmpeg-freedom decisions D3 and D5): settings saved with
+//! DNxHR and MP3 exports are gone (the owner's decisions D3 and D5): settings saved with
 //! them read as ProRes 422 HQ and AAC in M4A ([`ExportSettings::migrated`]).
 
 use std::path::{Path, PathBuf};
@@ -268,7 +267,7 @@ impl<'de> Deserialize<'de> for ExportSettings {
     }
 }
 
-/// The FFV1 encoder (the lossless archive) is ready to offer (FFmpeg-freedom decision D4).
+/// The FFV1 encoder (the lossless archive) is ready to offer (the owner's decision D4).
 pub const FFV1_READY: bool = true;
 
 impl Default for ExportSettings {
@@ -580,222 +579,6 @@ impl ExportSettings {
             out.with_extension(self.container.ext())
         }
     }
-
-    /// FFmpeg's video arguments: the filter that sizes the picture (from frames `source` big)
-    /// and the encoder's options. `has(encoder)` says whether this FFmpeg encodes with it.
-    pub fn video_args(
-        &self,
-        source: (u32, u32),
-        fps: f64,
-        has: &dyn Fn(&str) -> bool,
-    ) -> (Option<String>, Vec<String>) {
-        let (w, h) = self.size_for(source);
-        let alpha = self.keeps_alpha() && (self.video != VideoCodec::Hevc || has("hevc_videotoolbox"));
-        // frames come premultiplied (the GPU blends that way): straight alpha for the encoder
-        let pad = if alpha { "black@0" } else { "black" };
-        let fit = (source != (w, h)).then(|| format!("scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={pad},setsar=1"));
-        let fit = match (alpha, fit) {
-            (true, Some(f)) => Some(format!("unpremultiply=inplace=1,{f}")),
-            (true, None) => Some("unpremultiply=inplace=1".to_string()),
-            (false, f) => f,
-        };
-        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let q = match self.rate {
-            Rate::Quality(q) => q.min(100) as f64,
-            Rate::Bitrate(_) => 70.0,
-        };
-        // quality 0..100 to an encoder's CRF (lower is better), `best`..`worst`
-        let crf = |best: f64, worst: f64| format!("{:.0}", worst - (worst - best) * q / 100.0);
-        let bitrate = |a: &mut Vec<String>| {
-            if let Rate::Bitrate(k) = self.rate {
-                a.extend(v(&[
-                    "-b:v",
-                    &format!("{k}k"),
-                    "-maxrate",
-                    &format!("{}k", k * 3 / 2),
-                    "-bufsize",
-                    &format!("{}k", k * 2),
-                ]));
-                true
-            } else {
-                false
-            }
-        };
-        let hw = |e: &str| self.hardware && has(e);
-        let mut a = Vec::new();
-        let mut filter = fit;
-        match self.video {
-            VideoCodec::H264 => {
-                let enc = ["h264_videotoolbox", "h264_nvenc", "h264_amf", "h264_qsv"]
-                    .into_iter()
-                    .find(|e| hw(e))
-                    .unwrap_or("libx264");
-                a.extend(v(&["-c:v", enc, "-pix_fmt", "yuv420p", "-profile:v", "high"]));
-                if !bitrate(&mut a) {
-                    match enc {
-                        "libx264" => a.extend(v(&["-crf", &crf(14.0, 34.0), "-preset", "medium"])),
-                        "h264_videotoolbox" => a.extend(v(&["-q:v", &format!("{:.0}", 30.0 + q * 0.65)])),
-                        "h264_nvenc" => a.extend(v(&["-rc", "vbr", "-cq", &crf(16.0, 36.0)])),
-                        _ => a.extend(v(&[
-                            "-b:v",
-                            &format!("{:.0}k", w as f64 * h as f64 * fps / 30_000.0 * quality_factor(q as u8)),
-                        ])),
-                    }
-                }
-                a.extend(v(&["-g", &format!("{:.0}", (fps * 2.0).round())]));
-            }
-            // HEVC with alpha: Apple's encoder, from BGRA
-            VideoCodec::Hevc if alpha => {
-                a.extend(v(&[
-                    "-c:v",
-                    "hevc_videotoolbox",
-                    "-pix_fmt",
-                    "bgra",
-                    "-alpha_quality",
-                    "0.75",
-                    "-tag:v",
-                    "hvc1",
-                ]));
-                if !bitrate(&mut a) {
-                    a.extend(v(&["-q:v", &format!("{:.0}", 30.0 + q * 0.65)]));
-                }
-            }
-            VideoCodec::Hevc => {
-                let enc = ["hevc_videotoolbox", "hevc_nvenc", "hevc_amf", "hevc_qsv"]
-                    .into_iter()
-                    .find(|e| hw(e))
-                    .unwrap_or("libx265");
-                let pix = match (self.ten_bit, enc) {
-                    (true, "hevc_videotoolbox") => "p010le",
-                    (true, _) => "yuv420p10le",
-                    _ => "yuv420p",
-                };
-                a.extend(v(&["-c:v", enc, "-pix_fmt", pix, "-tag:v", "hvc1"]));
-                if !bitrate(&mut a) {
-                    match enc {
-                        "libx265" => a.extend(v(&["-crf", &crf(16.0, 36.0), "-preset", "medium"])),
-                        "hevc_videotoolbox" => a.extend(v(&["-q:v", &format!("{:.0}", 30.0 + q * 0.65)])),
-                        "hevc_nvenc" => a.extend(v(&["-rc", "vbr", "-cq", &crf(18.0, 38.0)])),
-                        _ => a.extend(v(&[
-                            "-b:v",
-                            &format!("{:.0}k", w as f64 * h as f64 * fps / 55_000.0 * quality_factor(q as u8)),
-                        ])),
-                    }
-                }
-                a.extend(v(&["-g", &format!("{:.0}", (fps * 2.0).round())]));
-            }
-            VideoCodec::ProRes => {
-                let p = self.profile.min(4);
-                if alpha {
-                    a.extend(v(&[
-                        "-c:v",
-                        "prores_ks",
-                        "-profile:v",
-                        "4",
-                        "-pix_fmt",
-                        "yuva444p10le",
-                        "-alpha_bits",
-                        "16",
-                    ]));
-                } else if hw("prores_videotoolbox") && p < 4 {
-                    a.extend(v(&["-c:v", "prores_videotoolbox", "-profile:v", &p.to_string(), "-pix_fmt", "p210le"]));
-                } else if p == 4 {
-                    a.extend(v(&["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuv444p10le"]));
-                } else {
-                    a.extend(v(&["-c:v", "prores_ks", "-profile:v", &p.to_string(), "-pix_fmt", "yuv422p10le"]));
-                }
-                a.extend(v(&["-vendor", "apl0"]));
-            }
-            VideoCodec::DnxHr => {
-                let (profile, pix) = match self.profile.min(3) {
-                    0 => ("dnxhr_lb", "yuv422p"),
-                    1 => ("dnxhr_sq", "yuv422p"),
-                    2 => ("dnxhr_hq", "yuv422p"),
-                    _ => ("dnxhr_hqx", "yuv422p10le"),
-                };
-                a.extend(v(&["-c:v", "dnxhd", "-profile:v", profile, "-pix_fmt", pix]));
-            }
-            VideoCodec::Av1 => {
-                a.extend(v(&[
-                    "-c:v",
-                    "libsvtav1",
-                    "-pix_fmt",
-                    if self.ten_bit { "yuv420p10le" } else { "yuv420p" },
-                    "-preset",
-                    "8",
-                ]));
-                if !bitrate(&mut a) {
-                    a.extend(v(&["-crf", &crf(20.0, 50.0)]));
-                }
-                a.extend(v(&["-g", &format!("{:.0}", (fps * 5.0).round())]));
-            }
-            VideoCodec::Vp9 => {
-                a.extend(v(&[
-                    "-c:v",
-                    "libvpx-vp9",
-                    "-pix_fmt",
-                    if alpha { "yuva420p" } else { "yuv420p" },
-                    "-row-mt",
-                    "1",
-                    "-deadline",
-                    "good",
-                    "-cpu-used",
-                    "4",
-                ]));
-                if alpha {
-                    a.extend(v(&["-auto-alt-ref", "0"]));
-                }
-                if !bitrate(&mut a) {
-                    a.extend(v(&["-crf", &crf(18.0, 48.0), "-b:v", "0"]));
-                }
-            }
-            VideoCodec::Ffv1 => a.extend(v(&[
-                "-c:v",
-                "ffv1",
-                "-level",
-                "3",
-                "-g",
-                "1",
-                "-slices",
-                "12",
-                "-pix_fmt",
-                if alpha { "yuva444p10le" } else { "yuv444p10le" },
-            ])),
-            VideoCodec::Gif => {
-                // one palette for the whole clip, made from its own colours
-                let fit = format!("fps={fps},scale={w}:{h}:flags=lanczos");
-                filter = Some(format!(
-                    "{fit},split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4"
-                ));
-                a.extend(v(&["-loop", "0"]));
-            }
-            VideoCodec::Png => {
-                a.extend(v(&["-c:v", "png", "-pix_fmt", if alpha { "rgba" } else { "rgb24" }, "-start_number", "0"]))
-            }
-        }
-        (filter, a)
-    }
-
-    /// FFmpeg's audio arguments. `has(encoder)` says whether this FFmpeg encodes with it.
-    pub fn audio_args(&self, has: &dyn Fn(&str) -> bool) -> Vec<String> {
-        let Some(codec) = self.audio else { return vec!["-an".into()] };
-        let k = format!("{}k", self.audio_kbps.clamp(32, 512));
-        let mut a: Vec<String> = match codec {
-            AudioCodec::Aac => {
-                vec!["-c:a".into(), if has("aac_at") { "aac_at" } else { "aac" }.into(), "-b:a".into(), k]
-            }
-            AudioCodec::Pcm16 => vec!["-c:a".into(), "pcm_s16le".into()],
-            AudioCodec::Pcm24 => vec!["-c:a".into(), "pcm_s24le".into()],
-            AudioCodec::Alac => vec!["-c:a".into(), "alac".into()],
-            AudioCodec::Flac => vec!["-c:a".into(), "flac".into()],
-            AudioCodec::Mp3 => vec!["-c:a".into(), "libmp3lame".into(), "-b:a".into(), k],
-            AudioCodec::Opus => vec!["-c:a".into(), "libopus".into(), "-b:a".into(), k],
-        };
-        // Opus is 48 kHz only
-        let rate = if codec == AudioCodec::Opus { 48_000 } else { self.sample_rate };
-        a.extend(["-ar".into(), rate.to_string(), "-ac".into(), self.channels.clamp(1, 2).to_string()]);
-        a
-    }
 }
 
 /// How much more a quality asks for than "good enough" (quality 70).
@@ -831,10 +614,8 @@ mod tests {
     #[test]
     fn sizes_fit_and_scale() {
         let s = ExportSettings { size: Some((1280, 720)), ..ExportSettings::default() };
-        let (f, _) = s.video_args((1920, 1080), 30.0, &|_| false);
-        assert!(f.unwrap().starts_with("scale=1280:720"));
-        let (f, _) = ExportSettings::default().video_args((1920, 1080), 30.0, &|_| false);
-        assert!(f.is_none(), "no size chosen: no scaling");
+        assert_eq!(s.size_for((1920, 1080)), (1280, 720));
+        assert_eq!(ExportSettings::default().size_for((1920, 1080)), (1920, 1080), "no size chosen: no scaling");
         let gif = ExportSettings { container: Container::Gif, video: VideoCodec::Gif, ..ExportSettings::default() };
         assert_eq!(gif.size_for((1920, 1080)), (960, 540));
     }

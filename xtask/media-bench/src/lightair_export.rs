@@ -26,7 +26,7 @@ fn e<T: std::fmt::Display>(x: T) -> String {
 fn setup() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        lightair_render::media::set_backend(Arc::new(lightair_render::native::Chain::default()));
+        lightair_render::media::set_backend(Arc::new(lightair_render::native::NativeBackend));
         let _ = lightair_render::shared_gpu();
     });
 }
@@ -256,7 +256,7 @@ pub fn proxy_meas(path: &Path, out: &Path) -> Res<Meas> {
     let duration = lightair_render::media::probe(path).map_err(e)?.duration_ms;
     let (cpu0, t0) = (self_cpu_ms(), Instant::now());
     // (no fallback: FFmpeg's proxy would be timed instead)
-    lightair_render::proxy::make_proxy_native(path, out, duration, |_| true).map_err(e)?;
+    lightair_render::proxy::make_proxy(path, out, duration, |_| true).map_err(e)?;
     let wall = t0.elapsed().as_secs_f64() * 1000.0;
     let cpu = self_cpu_ms() - cpu0;
     let frames = std::process::Command::new("ffprobe")

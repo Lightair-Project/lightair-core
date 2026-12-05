@@ -19,9 +19,8 @@ default = ["native"]
 native = ["lightair-media/default", "stills"]
 # still pictures read through lightair-media (part of `native`)
 stills = ["lightair-media/stills"]
-# Exports, proxies and reversed clips made by Lightair's own encoders (lightair-encode), FFmpeg's
-# behind them for what they can't make yet. Off by default: the phone apps export through their
-# platform's writer.
+# Exports, proxies and reversed clips made by Lightair's own encoders (lightair-encode). Off by
+# default: the phone apps export through their platform's writer.
 export = ["dep:lightair-encode"]
 
 [dependencies]

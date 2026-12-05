@@ -1,5 +1,5 @@
-//! A take (or an ordinary recording) and its edit, rendered: one frame for the Editor's preview,
-//! or the whole result into a file.
+//! A take (or an ordinary recording) and its edit, rendered: its frames for the Editor's preview
+//! (the sequence's export makes files: [`crate::seqrender`]).
 
 use std::path::{Path, PathBuf};
 
@@ -7,7 +7,7 @@ use lightair_store::input_log::Log;
 
 use crate::compose::{Compositor, Frame};
 use crate::edit::Edit;
-use crate::media::{self, Codec, Decoder, Encoder, MediaError, Probe};
+use crate::media::{self, Decoder, MediaError, Probe};
 use crate::pointer::Track;
 use crate::timeline;
 use crate::zoom::Camera;
@@ -225,45 +225,5 @@ impl Renderer {
             }
         }
         Ok(())
-    }
-
-    /// Renders the whole result into `out` at `fps`. `progress(fraction)` returns false to stop.
-    pub fn export(
-        &mut self,
-        out: &Path,
-        fps: f64,
-        codec: Codec,
-        mut progress: impl FnMut(f32) -> bool,
-    ) -> Result<(), MediaError> {
-        let total = self.duration_ms().max(1);
-        let mut enc = Encoder::start(
-            out,
-            self.edit.size,
-            fps,
-            codec,
-            &self.source.audio,
-            &self.edit.clips,
-            self.subtitles.as_deref(),
-        )?;
-        let mut failed = None;
-        let mut stopped = false;
-        self.frames(0, fps, |t, rgba| {
-            if let Err(e) = enc.write(&rgba) {
-                failed = Some(e);
-                return false;
-            }
-            stopped = !progress(((t as f64 + 1000.0 / fps) / total as f64).min(1.0) as f32);
-            !stopped
-        })?;
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        if stopped {
-            drop(enc);
-            let _ = std::fs::remove_file(out);
-            return Err(MediaError::Failed("stopped".into()));
-        }
-        progress(1.0);
-        enc.finish()
     }
 }
