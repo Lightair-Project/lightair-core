@@ -1,5 +1,4 @@
-//! What a file holds, read in-process: its format, tracks and length (what `ffprobe` was run
-//! for).
+//! What a file holds, read in-process: its format, tracks and length.
 //!
 //! Probing reads headers only, never sample data: an MP4 with its `moov` first is read in a
 //! couple of small reads; a still's size comes from its header.

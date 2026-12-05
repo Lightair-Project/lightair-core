@@ -50,7 +50,7 @@ fn main() {
         );
     } else {
         println!(
-            "cargo:warning=lightair-svtav1: SVT-AV1 not found; AV1 software encoding will be unavailable (see lightair-docs plans/ffmpeg-free-codecs.md)"
+            "cargo:warning=lightair-svtav1: SVT-AV1 not found; AV1 software encoding will be unavailable (set LIGHTAIR_SVTAV1_LIB_DIR or LIGHTAIR_SVTAV1_SOURCE=build)"
         );
     }
 }

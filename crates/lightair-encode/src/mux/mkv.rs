@@ -430,7 +430,7 @@ fn track_entry(o: &mut Vec<u8>, i: usize, t: &TrackSpec, webm: bool) {
             match s.codec {
                 SubtitleCodec::Text => string(o, 0x86, "S_TEXT/UTF8"),
                 // the WebM profile's name, which Matroska readers know too (the newer
-                // `S_TEXT/WEBVTT` isn't read by ffmpeg-based players)
+                // `S_TEXT/WEBVTT` isn't read by many players)
                 SubtitleCodec::WebVtt => {
                     string(o, 0x86, "D_WEBVTT/SUBTITLES");
                     element(o, 0x63A2, b"WEBVTT\n\n");

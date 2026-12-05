@@ -49,7 +49,7 @@ fn main() {
         );
     } else {
         println!(
-            "cargo:warning=lightair-vpx: libvpx not found; VP8/VP9 will be unavailable (see lightair-docs plans/ffmpeg-free-codecs.md)"
+            "cargo:warning=lightair-vpx: libvpx not found; VP8/VP9 will be unavailable (set LIGHTAIR_VPX_LIB_DIR or LIGHTAIR_VPX_SOURCE=build)"
         );
     }
 }

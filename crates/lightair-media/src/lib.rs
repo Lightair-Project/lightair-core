@@ -10,7 +10,7 @@
 //! - [`still`]: still pictures.
 //! - [`probe`]: what a file holds, in milliseconds instead of a program start.
 //!
-//! Nothing here is ported or translated from FFmpeg or other GPL/LGPL code: every format is
+//! Nothing here is ported or translated from other projects' GPL or LGPL code: every format is
 //! read from its public specification.
 
 pub mod decode;
