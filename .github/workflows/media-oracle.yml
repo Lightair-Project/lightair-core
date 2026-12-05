@@ -1,0 +1,30 @@
+# The FFmpeg comparison job: FFmpeg as a test oracle, never shipped. Plain `cargo test` never
+# needs FFmpeg; the tests behind each crate's `ffmpeg-oracle` feature compare Lightair's media
+# with FFmpeg's own reading of them (an independent loudness meter, FFV1 decoded back bit for
+# bit, transport streams decoded and counted, an RTMP publish into FFmpeg's server). macOS, for
+# the platform's encoders (VideoToolbox, AudioToolbox) the exports and the material use.
+# lightair-core is public, so this runs on GitHub's free minutes.
+name: media-oracle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ffmpeg-comparison:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: FFmpeg, and the codec libraries Lightair links (libvpx, SVT-AV1)
+        run: |
+          brew install ffmpeg libvpx svt-av1 pkgconf
+          echo "LIGHTAIR_VPX_LIB_DIR=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          # a codec library that isn't found fails the build instead of skipping its tests
+          echo "LIGHTAIR_REQUIRE_CODECS=1" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: The comparison tests
+        run: |
+          cargo test -p lightair-render -p lightair-feed -p lightair-encode \
+            --features lightair-render/ffmpeg-oracle,lightair-feed/ffmpeg-oracle,lightair-encode/ffmpeg-oracle
