@@ -27,6 +27,9 @@ pub const DATAGRAM: usize = 7 * PACKET;
 const QUEUE: usize = 700;
 /// srt-tokio's sender buffer, bytes.
 const SEND_BUFFER: u64 = 16 * 1024 * 1024;
+/// How long a closing connection waits, beyond its latency, for the receiver to take what was
+/// sent before it says goodbye.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// Where the desktop listens for this source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,8 +360,7 @@ async fn run(target: SrtTarget, mut rx: mpsc::Receiver<(Bytes, Option<Instant>)>
         tracing::debug!(address = %target.address, "SRT connected");
         loop {
             if c.stop.load(Ordering::Relaxed) {
-                let _ = socket.close().await;
-                c.connected.store(false, Ordering::Relaxed);
+                finish(&mut socket, &mut rx, &c, target.latency).await;
                 return;
             }
             match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
@@ -377,8 +379,7 @@ async fn run(target: SrtTarget, mut rx: mpsc::Receiver<(Bytes, Option<Instant>)>
                     }
                 }
                 Ok(None) => {
-                    let _ = socket.close().await;
-                    c.connected.store(false, Ordering::Relaxed);
+                    finish(&mut socket, &mut rx, &c, target.latency).await;
                     return;
                 }
                 Err(_) => {}
@@ -387,6 +388,29 @@ async fn run(target: SrtTarget, mut rx: mpsc::Receiver<(Bytes, Option<Instant>)>
         c.connected.store(false, Ordering::Relaxed);
         tokio::time::sleep(wait(&mut backoff)).await;
     }
+}
+
+/// The end of the stream: what's still queued goes out, then the connection closes once the
+/// receiver has acknowledged everything (or `latency` and [`CLOSE_WAIT`] have passed), with
+/// SRT's shutdown, so the receiver knows at once that the stream ended rather than waiting
+/// for the connection to go quiet. The close runs on the connection's own task, which is
+/// waited for: returning sooner would end the runtime, and the task with it, before the
+/// shutdown went.
+async fn finish(
+    socket: &mut SrtSocket,
+    rx: &mut mpsc::Receiver<(Bytes, Option<Instant>)>,
+    c: &Counters,
+    latency: Duration,
+) {
+    while let Ok((datagram, _)) = rx.try_recv() {
+        let n = datagram.len() as u64;
+        if socket.send((Instant::now(), datagram)).await.is_err() {
+            break;
+        }
+        c.sent_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+    let _ = tokio::time::timeout(latency + CLOSE_WAIT, socket.close_and_finish()).await;
+    c.connected.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]
