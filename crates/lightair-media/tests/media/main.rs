@@ -1,6 +1,6 @@
 //! lightair-media's behaviour through its public surface: the files it reads, the times it gives
 //! them, what it says about each track, and the sound its software decoders make. Inputs are
-//! built in the tests (see `support`), never read from a corpus, and nothing here needs FFmpeg.
+//! built in the tests (see `support`), never read from a corpus.
 
 mod support;
 
