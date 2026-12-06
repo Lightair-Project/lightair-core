@@ -4,7 +4,9 @@
 //!
 //! Times are the decoder's own output times (the packets' times carried through its delay) in
 //! samples at the output rate, like the other audio decoders: a run within a millisecond of
-//! where the last one ended continues it.
+//! where the last one ended continues it. Media Foundation's AC-3 and E-AC-3 decoder gives its
+//! sound 32 samples after the time it stamps (at every rate and channel count, against FFmpeg's
+//! decoder and the source); those times are moved back by that much.
 
 use std::collections::VecDeque;
 
@@ -67,6 +69,7 @@ pub fn open(track: &Track) -> Result<Box<dyn AudioDecoder>> {
         rate,
         channels,
         float: true,
+        late: if matches!(track.codec, Codec::Ac3 | Codec::Eac3) { AC3_LATE } else { 0 },
         next: None,
         ready: VecDeque::new(),
     };
@@ -78,6 +81,9 @@ pub fn open(track: &Track) -> Result<Box<dyn AudioDecoder>> {
     Ok(Box::new(d))
 }
 
+/// How many samples Media Foundation's AC-3 and E-AC-3 decoder's sound comes after its times.
+const AC3_LATE: i64 = 32;
+
 /// Audio decoded by a Media Foundation transform.
 pub struct MfAudioDecoder {
     name: String,
@@ -88,6 +94,8 @@ pub struct MfAudioDecoder {
     channels: u16,
     /// Float output (else 16-bit PCM).
     float: bool,
+    /// How many samples the decoder's sound comes after the times it stamps.
+    late: i64,
     /// The next sample's time, in samples at `rate`.
     next: Option<i64>,
     ready: VecDeque<AudioFrame>,
@@ -157,7 +165,7 @@ impl MfAudioDecoder {
         // counted on from the last run when within a millisecond of it
         let stamped = unsafe { sample.GetSampleTime() }
             .ok()
-            .map(|t| Timebase::per_second(10_000_000).rescale(t, Timebase::per_second(self.rate)));
+            .map(|t| Timebase::per_second(10_000_000).rescale(t, Timebase::per_second(self.rate)) - self.late);
         let pts = match (self.next, stamped) {
             (Some(n), Some(t)) if (n - t).abs() <= self.rate as i64 / 1000 => n,
             (_, Some(t)) => t,
@@ -197,7 +205,16 @@ impl AudioDecoder for MfAudioDecoder {
     fn flush(&mut self) -> Result<()> {
         unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .map_err(platform("Media Foundation's audio decoder wouldn't finish"))?;
-        self.drain()
+        self.drain()?;
+        // the samples it keeps back aren't given at the end: silence in their place, so the sound
+        // lasts as long as the stream
+        if let Some(pts) = self.next.filter(|_| self.late > 0) {
+            let channels = self.channels.max(1);
+            let samples = vec![0.0; self.late as usize * channels as usize];
+            self.next = Some(pts + self.late);
+            self.ready.push_back(AudioFrame { pts, rate: self.rate, channels, samples });
+        }
+        Ok(())
     }
 
     fn reset(&mut self) -> Result<()> {
