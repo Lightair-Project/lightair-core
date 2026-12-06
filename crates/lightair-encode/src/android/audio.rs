@@ -47,8 +47,10 @@ impl AudioEncoder {
         unsafe { codec.configure(&f, std::ptr::null_mut(), true) }.map_err(|e| Error::Unsupported(e.to_string()))?;
         let mut codec = codec;
         codec.start().map_err(|e| Error::Unsupported(e.to_string()))?;
-        // the frames it adds before the first real one, when it says (Android 11 and later)
-        let priming = codec.output_format().and_then(|f| f.i32(c"encoder-delay")).unwrap_or(0).max(0) as u32;
+        // the frames it adds before the first real one, when it says (Android 11 and later); else
+        // AAC-LC's usual 2048 (Android's own encoder on an A50s: 2048, measured on its sound)
+        let priming =
+            codec.output_format().and_then(|f| f.i32(c"encoder-delay")).filter(|d| *d > 0).unwrap_or(2048) as u32;
         let name = format!("MediaCodec AAC ({})", codec.name());
         tracing::info!(
             priming,
@@ -141,7 +143,7 @@ impl AudioEncoder {
                 }
                 Output::FormatChanged => {
                     if let Some(f) = self.codec.output_format()
-                        && let Some(d) = f.i32(c"encoder-delay")
+                        && let Some(d) = f.i32(c"encoder-delay").filter(|d| *d > 0)
                     {
                         self.format.priming_frames = d.max(0) as u32;
                     }
@@ -171,6 +173,10 @@ impl crate::encoder::AudioEncode for AudioEncoder {
 
     fn flush(&mut self) -> Result<Vec<EncodedAudio>, Error> {
         let mut out = Vec::new();
+        // silence for the priming and a frame more: the encoder gives only whole frames and keeps
+        // back what's still in its delay line when the stream ends (the file's length trims it off)
+        let pad = (self.format.priming_frames + FRAMES) as usize * self.channels;
+        self.pending.extend(std::iter::repeat_n(0i16, pad));
         self.feed(true, &mut out)?;
         let deadline = Instant::now() + FLUSH_WAIT;
         while !self.drain(&mut out, 10_000) && Instant::now() < deadline {}

@@ -20,7 +20,7 @@ use ndk_sys as ffi;
 
 use super::buffer::HardwareBufferRef;
 use super::ndk::{Codec, FLAG_END_OF_STREAM, FLAG_KEY_FRAME, Format, ImageReader, Output};
-use crate::decode::dxva::nal::{Framing, looks_annex_b, units};
+use crate::decode::dxva::nal::{Framing, units};
 use crate::decode::{CpuImage, Image, PixelFormat, Pixels, Plane, VideoDecoder, VideoFrame, VideoOptions};
 use crate::headers::{h264, hevc};
 use crate::packet::{Codec as TrackCodec, Colour, Packet, Track};
@@ -431,8 +431,10 @@ impl VideoDecoder for AndroidVideoDecoder {
         if prefix {
             fits &= put(&self.in_band);
         }
+        // with a configuration record the samples are length-prefixed, whatever their first bytes
+        // look like (a length of 0x1c8 begins 00 00 01, as a start code does)
         match self.nal_length {
-            Some(n) if !looks_annex_b(&packet.data) => {
+            Some(n) => {
                 for unit in units(&packet.data, Framing::Length(n)) {
                     fits &= put(&[0, 0, 0, 1]) && put(unit);
                 }

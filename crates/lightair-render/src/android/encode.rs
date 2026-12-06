@@ -19,11 +19,13 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
-// the frame's premultiplied R'G'B' over black, opaque, one texel a pixel
+// the frame's premultiplied R'G'B' over black, opaque, one texel a pixel; half a level up, as the
+// encoder's own conversion to Y'CbCr rounds down (an A50s's: a level darker without it; 0.4-0.7
+// from the source with it, 7 December 2026)
 @fragment
 fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let c = textureLoad(frame, vec2<i32>(at.xy), 0);
-    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(clamp(c.rgb + vec3<f32>(0.5 / 255.0), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
 

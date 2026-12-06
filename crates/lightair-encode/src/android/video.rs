@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 
 use crate::Error;
 use crate::encoder::{EncodedVideo, VideoOutput, VideoSettings, VideoSink};
-use crate::format::{VideoCodec, VideoFormat};
+use crate::format::{Color, VideoCodec, VideoFormat};
 use crate::nal::{self, NalLayout};
 
 /// `COLOR_FormatSurface`.
@@ -139,7 +139,14 @@ fn drain(shared: &Shared, settings: &VideoSettings) {
     let mut format: Option<Arc<VideoFormat>> = None;
     let mut fresh = false;
     let make_format = |sets: Vec<Vec<u8>>| -> Option<Arc<VideoFormat>> {
-        match VideoFormat::new(settings.codec, settings.width, settings.height, fps, sets, settings.color) {
+        // the colour the encoder converted to, as its SPS says: the phone's encoder may not take
+        // the one asked for (an A50s's writes BT.601 whatever it's told), and the file must say
+        // what its pictures are
+        let color = encoded_colour(&sets, hevc).unwrap_or(settings.color);
+        if color != settings.color {
+            tracing::info!(?color, asked = ?settings.color, "the encoder's own colour");
+        }
+        match VideoFormat::new(settings.codec, settings.width, settings.height, fps, sets, color) {
             Ok(f) => Some(Arc::new(f)),
             Err(e) => {
                 tracing::warn!("the encoder's parameter sets didn't parse: {e}");
@@ -212,6 +219,28 @@ fn drain(shared: &Shared, settings: &VideoSettings) {
             }
         }
     }
+}
+
+/// The colour an SPS says its pictures are in, when it says.
+fn encoded_colour(sets: &[Vec<u8>], hevc: bool) -> Option<Color> {
+    use lightair_media::headers::{h264, hevc as h265};
+    let colour = sets.iter().find_map(|u| {
+        let ty = if hevc { (u.first()? >> 1) & 0x3F } else { u.first()? & 0x1F };
+        match (hevc, ty) {
+            (false, 7) => h264::parse_sps(u)?.colour,
+            (true, 33) => h265::parse_sps(u)?.colour,
+            _ => None,
+        }
+    })?;
+    if colour.matrix == 2 && colour.primaries == 2 {
+        return None;
+    }
+    Some(Color {
+        primaries: colour.primaries as u16,
+        transfer: colour.transfer as u16,
+        matrix: colour.matrix as u16,
+        full_range: colour.full_range,
+    })
 }
 
 impl crate::encoder::VideoEncode for VideoEncoder {
