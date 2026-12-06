@@ -298,6 +298,30 @@ impl Backend for NativeBackend {
     }
 }
 
+impl NativeBackend {
+    /// A video's pictures near each of `times_ms` (ascending): the sync sample at or before each,
+    /// only those read and decoded (quick: a strip of thumbnails), RGBA at `size`. Times that land
+    /// on the same sync sample get the same picture.
+    pub fn sync_frames(&self, path: &Path, times_ms: &[u64], size: (u32, u32)) -> Result<Vec<Vec<u8>>, MediaError> {
+        let m = open(path)?;
+        let t = m.video_track().ok_or_else(|| MediaError::Unreadable(path.to_path_buf()))?.clone();
+        let times: Vec<i64> =
+            times_ms.iter().map(|ms| lightair_media::Timebase::MILLIS.rescale_floor(*ms as i64, t.timebase)).collect();
+        let frames = m.keyframes(t.index, &times, VideoOptions::default()).map_err(|e| err(path, e))?;
+        let mut out = Vec::with_capacity(frames.len());
+        let mut last: Option<(i64, Vec<u8>)> = None;
+        for f in &frames {
+            let px = match &last {
+                Some((p, px)) if *p == f.pts => px.clone(),
+                _ => rgba_of(f, &t, size).ok_or_else(|| MediaError::Failed("a thumbnail couldn't be made".into()))?,
+            };
+            last = Some((f.pts, px.clone()));
+            out.push(px);
+        }
+        Ok(out)
+    }
+}
+
 /// A video read at an asked rate and size by Lightair's reader.
 struct NativeVideo {
     paced: Paced,
