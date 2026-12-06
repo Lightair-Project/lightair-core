@@ -15,6 +15,8 @@ pub fn make_device() -> bool {
 /// it closes the `Image`) once nothing holds it.
 pub struct Held {
     pub buffer: *mut ndk_sys::AHardwareBuffer,
+    /// The buffer's own size (a decoded picture may fill only part of it).
+    pub size: (u32, u32),
     pub token: i64,
     pub released: Arc<parking_lot::Mutex<Vec<i64>>>,
 }
@@ -36,10 +38,12 @@ impl Importer {
         lightair_render::android::Importer::new(device).map(Importer)
     }
 
-    /// The camera frame `held` drawn upright (turned `rotation` clockwise degrees from as
-    /// captured, `mirrored` after) into `target` (RGBA, `RENDER_ATTACHMENT | TEXTURE_BINDING`, of
+    /// The frame `held` drawn upright (turned `rotation` clockwise degrees from as captured,
+    /// `mirrored` after; a decoded frame's crop of it in its stream's colour, a camera's whole in
+    /// the colour the driver suggests) into `target` (RGBA, `RENDER_ATTACHMENT | TEXTURE_BINDING`, of
     /// the upright size, sampled once through wgpu: `Gpu::prime`). False if it couldn't be (the
     /// caller falls back for this frame).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         wgpu_device: &wgpu::Device,
@@ -47,10 +51,19 @@ impl Importer {
         held: Arc<Held>,
         rotation: u32,
         mirrored: bool,
+        decoded: Option<crate::ffi::Decoded>,
         target: &wgpu::Texture,
     ) -> bool {
+        use lightair_render::android::{Ycbcr, import};
         let buffer = held.buffer;
-        let transform = super::spirv::transform(rotation, mirrored);
-        self.0.draw(wgpu_device, queue, buffer, held, transform, lightair_render::android::Ycbcr::Suggested, target)
+        let (transform, ycbcr) = match decoded {
+            None => (super::spirv::transform(rotation, mirrored), Ycbcr::Suggested),
+            Some(d) => (
+                import::transform((rotation / 90 % 4) as u8, mirrored, d.crop, held.size),
+                // the importer takes H.273's codes
+                Ycbcr::Stream { matrix: [5, 1, 9][d.matrix.min(2) as usize], full_range: d.full_range },
+            ),
+        };
+        self.0.draw(wgpu_device, queue, buffer, held, transform, ycbcr, target)
     }
 }

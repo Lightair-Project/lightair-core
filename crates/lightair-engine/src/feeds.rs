@@ -23,10 +23,18 @@ pub enum Picture {
     /// A texture on the engine's own device, upright, drawn as it is (Windows: the host's
     /// picture, a shared Direct3D texture opened there).
     Texture(wgpu::Texture),
-    /// Android's camera zero-copy: its `AHardwareBuffer`, as captured (size), turned and
-    /// mirrored as `push_yuv`'s.
+    /// Android's zero-copy pictures (a camera's, a decoded video's): its `AHardwareBuffer`, as
+    /// captured (size: the picture's, a decoded frame's crop), turned and mirrored as `push_yuv`'s.
+    /// `decoded`: a decoded video's colour and crop; None for a camera's (the whole buffer, its
+    /// colour as the driver suggests).
     #[cfg(target_os = "android")]
-    Hardware { held: Arc<crate::gpu::android::Held>, size: (u32, u32), rotation: u32, mirrored: bool },
+    Hardware {
+        held: Arc<crate::gpu::android::Held>,
+        size: (u32, u32),
+        rotation: u32,
+        mirrored: bool,
+        decoded: Option<crate::ffi::Decoded>,
+    },
 }
 
 impl Picture {

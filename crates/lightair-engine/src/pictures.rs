@@ -168,7 +168,7 @@ impl Frame<'_> {
                 Some(Shot { picture: Picture::Buffer(b.clone()), size: b.size(), premultiplied: false })
             }
             #[cfg(target_os = "android")]
-            Pushed::Hardware { held, size, rotation, mirrored } => {
+            Pushed::Hardware { held, size, rotation, mirrored, decoded } => {
                 let upright = if rotation % 180 == 90 { (size.1, size.0) } else { *size };
                 let old = self.cache.converted.remove(&feed);
                 let t = match old {
@@ -187,6 +187,7 @@ impl Frame<'_> {
                                 held.clone(),
                                 *rotation,
                                 *mirrored,
+                                *decoded,
                                 &target,
                             )
                         });

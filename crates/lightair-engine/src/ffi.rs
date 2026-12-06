@@ -323,19 +323,34 @@ pub fn zero_copy() -> bool {
     crate::gpu::zero_copy()
 }
 
-/// Android: a camera frame's `AHardwareBuffer` (an `Image`'s, its `token` given back by
+/// A decoded video's frame in an `AHardwareBuffer` (Android): its colour as its stream says, and
+/// the picture inside the buffer (a decoder's buffer is often bigger: 1088 rows for 1080).
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Copy)]
+pub struct Decoded {
+    /// As `push_yuv`'s: 0 BT.601, 1 BT.709, 2 BT.2020.
+    pub matrix: u32,
+    pub full_range: bool,
+    /// Left, top, width, height in the buffer.
+    pub crop: (u32, u32, u32, u32),
+}
+
+/// Android: a frame's `AHardwareBuffer` (an `Image`'s, its `token` given back by
 /// `released_frames` once nothing reads it: close the `Image` then), turned `rotation` clockwise
-/// degrees and `mirrored` as `push_yuv`'s. Acquired here.
+/// degrees and `mirrored` as `push_yuv`'s. `decoded`: a decoded video's colour and crop; None
+/// for a camera's (the whole buffer, its colour as the driver suggests). Acquired here.
 ///
 /// # Safety
 /// `buffer` must be a valid `AHardwareBuffer*`.
 #[cfg(target_os = "android")]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn push_hardware_buffer(
     studio: u64,
     feed: u32,
     buffer: *mut ndk_sys::AHardwareBuffer,
     rotation: u32,
     mirrored: bool,
+    decoded: Option<Decoded>,
     host_ns: i64,
     token: i64,
 ) -> bool {
@@ -345,12 +360,6 @@ pub unsafe fn push_hardware_buffer(
     if buffer.is_null() {
         return false;
     }
-    unsafe { ndk_sys::AHardwareBuffer_acquire(buffer) };
-    let held = std::sync::Arc::new(crate::gpu::android::Held { buffer, token, released: hot.released.clone() });
-    let Some(f) = hot.feed(feed) else {
-        return false;
-    };
-    let Some(v) = f.video() else { return false };
     let mut desc = ndk_sys::AHardwareBuffer_Desc {
         width: 0,
         height: 0,
@@ -362,14 +371,30 @@ pub unsafe fn push_hardware_buffer(
         rfu1: 0,
     };
     unsafe { ndk_sys::AHardwareBuffer_describe(buffer, &mut desc) };
+    let whole = (desc.width, desc.height);
+    // a crop outside the buffer (or none) is the whole buffer
+    let decoded = decoded.map(|d| {
+        let (l, t, w, h) = d.crop;
+        let inside = w > 0 && h > 0 && l.saturating_add(w) <= whole.0 && t.saturating_add(h) <= whole.1;
+        Decoded { crop: if inside { d.crop } else { (0, 0, whole.0, whole.1) }, ..d }
+    });
+    let size = decoded.map_or(whole, |d| (d.crop.2, d.crop.3));
+    unsafe { ndk_sys::AHardwareBuffer_acquire(buffer) };
+    let held =
+        std::sync::Arc::new(crate::gpu::android::Held { buffer, size: whole, token, released: hot.released.clone() });
+    let Some(f) = hot.feed(feed) else {
+        return false;
+    };
+    let Some(v) = f.video() else { return false };
     v.push(
-        Picture::Hardware { held, size: (desc.width, desc.height), rotation: rotation % 360 / 90 * 90, mirrored },
+        Picture::Hardware { held, size, rotation: rotation % 360 / 90 * 90, mirrored, decoded },
         on_host_clock(host_ns, "a picture"),
     );
     true
 }
 
-/// The tokens of camera buffers nothing reads any more (Android): close their `Image`s.
+/// The tokens of the buffers nothing reads any more (Android; every feed's of this studio):
+/// close their `Image`s.
 pub fn released_frames(studio: u64) -> Vec<i64> {
     lookup(studio).map_or(Vec::new(), |h| std::mem::take(&mut *h.released.lock()))
 }
