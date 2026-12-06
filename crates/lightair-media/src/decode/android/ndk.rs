@@ -261,6 +261,12 @@ impl Codec {
         unsafe { ffi::AMediaCodec_releaseOutputBuffer(self.as_ptr(), index, render) };
     }
 
+    /// The input's format once configured (an encoder taking buffers: their `stride` and
+    /// `slice-height`).
+    pub fn input_format(&self) -> Option<Format> {
+        unsafe { Format::from_raw(ffi::AMediaCodec_getInputFormat(self.as_ptr())) }
+    }
+
     pub fn output_format(&self) -> Option<Format> {
         unsafe { Format::from_raw(ffi::AMediaCodec_getOutputFormat(self.as_ptr())) }
     }

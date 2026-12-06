@@ -3,10 +3,15 @@
 //! MediaCodec (lightair-encode's `android`), the file written by lightair-encode's own MP4 writer
 //! (fast start, the sound's priming and length in its edit list). The caller renders the frames
 //! (a [`crate::seqrender::SequenceRenderer`]'s `export_frame`) and mixes the sound.
+//!
+//! Where the GPU can't draw into the encoder's surface (OpenGL ES, no display timing), each frame
+//! is converted to NV12 on the GPU instead ([`crate::to_yuv`]), read back, and written into the
+//! encoder's input buffers.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::to_yuv::{Coding, Converter, Pass, Place, Readback};
 use lightair_encode::android::{AudioEncoder, VideoEncoder};
 use lightair_encode::encoder::{AudioSettings, VideoOutput, VideoSettings};
 use lightair_encode::{
@@ -92,14 +97,26 @@ fn lock(m: &Mutex<Mux>) -> std::sync::MutexGuard<'_, Mux> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How frames reach the encoder.
+enum Frames {
+    Surface(super::EncoderSurface),
+    /// Converted to NV12 on the GPU and read back into its input buffers.
+    Buffers {
+        converter: Converter,
+        coding: Coding,
+        place: Place,
+        readback: Readback,
+    },
+}
+
 pub struct FileExport {
-    surface: super::EncoderSurface,
+    frames: Frames,
     video: VideoEncoder,
     audio: Option<AudioEncoder>,
     mux: Arc<Mutex<Mux>>,
     /// Sound frames given so far.
     sound_frames: u64,
-    frames: u64,
+    frames_drawn: u64,
 }
 
 impl FileExport {
@@ -126,14 +143,37 @@ impl FileExport {
             color: s.color,
             ..VideoSettings::streaming(s.codec, s.size.0, s.size.1, 30, s.video_kbps)
         };
-        let sink = {
+        let sink = || -> lightair_encode::encoder::VideoSink {
             let mux = mux.clone();
             Box::new(move |out: VideoOutput| lock(&mux).video(out))
         };
-        let video = VideoEncoder::new(settings, sink).map_err(|e| e.to_string())?;
-        let surface = unsafe { super::EncoderSurface::new(video.window(), s.size) }
-            .ok_or_else(|| "the GPU can't draw into the encoder".to_string())?;
-        Ok(FileExport { surface, video, audio, mux, sound_frames: 0, frames: 0 })
+        let video = VideoEncoder::new(settings.clone(), sink()).map_err(|e| e.to_string())?;
+        let (video, frames) = match unsafe { super::EncoderSurface::new(video.window(), s.size) } {
+            Some(surface) => (video, Frames::Surface(surface)),
+            None => {
+                drop(video);
+                tracing::info!("the GPU can't draw into the encoder: frames converted and read back");
+                let gpu = crate::compose::shared_gpu()?;
+                let video = VideoEncoder::with_buffers(settings, sink()).map_err(|e| e.to_string())?;
+                let (w, h) = s.size;
+                let chroma = (w.div_ceil(2), h.div_ceil(2));
+                let frames = Frames::Buffers {
+                    converter: Converter::new(&gpu.device),
+                    // rounded, not dithered (the encoder spends bits on a dither)
+                    coding: Coding { dither: 0.0, ..Coding::ycbcr(s.color, 8, 8, (2, 2)) },
+                    place: Place::fit(s.size, s.size),
+                    readback: Readback::new(
+                        &gpu.device,
+                        &[
+                            (Pass::Luma, wgpu::TextureFormat::R8Uint, (w, h)),
+                            (Pass::Chroma, wgpu::TextureFormat::Rg8Uint, chroma),
+                        ],
+                    ),
+                };
+                (video, frames)
+            }
+        };
+        Ok(FileExport { frames, video, audio, mux, sound_frames: 0, frames_drawn: 0 })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -145,10 +185,34 @@ impl FileExport {
         if let Some(e) = lock(&self.mux).error.clone() {
             return Err(e);
         }
-        if !self.surface.draw(frame, pts_ns) {
-            return Err("a frame couldn't be given to the encoder".into());
+        match &mut self.frames {
+            Frames::Surface(surface) => {
+                if !surface.draw(frame, pts_ns) {
+                    return Err("a frame couldn't be given to the encoder".into());
+                }
+            }
+            Frames::Buffers { converter, coding, place, readback } => {
+                let gpu = crate::compose::shared_gpu()?;
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                converter.convert(
+                    &gpu.queue,
+                    &mut enc,
+                    frame,
+                    coding,
+                    place,
+                    [0.0, 0.0, 0.0, 1.0],
+                    &readback.targets(),
+                );
+                readback.copy(&mut enc);
+                gpu.queue.submit([enc.finish()]);
+                let planes = readback.read(&gpu.device).ok_or("a frame couldn't be read back")?;
+                let [y, uv] = &planes[..] else { return Err("a frame couldn't be read back".into()) };
+                self.video
+                    .encode_nv12(pts_ns, &y.data, y.width as usize, &uv.data, (uv.width * 2) as usize)
+                    .map_err(|e| e.to_string())?;
+            }
         }
-        self.frames += 1;
+        self.frames_drawn += 1;
         Ok(())
     }
 
@@ -180,7 +244,7 @@ impl FileExport {
         if let Some(e) = m.error.take() {
             return Err(e);
         }
-        tracing::info!(drawn = self.frames, written = m.pictures, "export encoded");
+        tracing::info!(drawn = self.frames_drawn, written = m.pictures, "export encoded");
         let mut r = m.recorder.take().ok_or("the encoder gave no pictures")?;
         if self.audio.is_some() {
             r.set_audio_length(1, self.sound_frames);
