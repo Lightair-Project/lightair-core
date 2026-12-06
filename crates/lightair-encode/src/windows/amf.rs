@@ -253,6 +253,9 @@ struct Names {
     extradata: &'static str,
     output_type: &'static str,
     output_key: i64,
+    /// The coded picture's own presentation time on the output, where the encoder sets one:
+    /// with B-pictures the output's `GetPts` follows the output order, not the picture's.
+    output_pts: Option<&'static str>,
     gop: &'static str,
     /// Where the encoder writes its parameter sets.
     header_mode: Option<(&'static str, bool)>,
@@ -294,6 +297,7 @@ const H264: Names = Names {
     extradata: "ExtraData",
     output_type: "OutputDataType",
     output_key: 0,
+    output_pts: Some("PresentationTimeStamp"),
     gop: "IDRPeriod",
     // parameter sets every GOP (a count of frames)
     header_mode: Some(("HeaderInsertionSpacing", false)),
@@ -335,6 +339,7 @@ const HEVC: Names = Names {
     extradata: "HevcExtraData",
     output_type: "HevcOutputDataType",
     output_key: 0,
+    output_pts: None,
     gop: "HevcGOPSize",
     // IDR-aligned headers
     header_mode: Some(("HevcHeaderInsertionMode", true)),
@@ -376,6 +381,7 @@ const AV1: Names = Names {
     extradata: "Av1ExtraData",
     output_type: "Av1OutputFrameType",
     output_key: 0,
+    output_pts: None,
     gop: "Av1GOPSize",
     // the sequence header with every key frame
     header_mode: Some(("Av1HeaderInsertionMode", true)),
@@ -572,6 +578,8 @@ impl Amf {
             bframes = p.bframes;
             match p.codec {
                 VideoCodec::H264 => {
+                    // the pattern alone leaves the most B-pictures in a row at its default, 0
+                    self.set("MaxConsecutiveBPictures", Variant::int(p.bframes as i64));
                     self.set("BReferenceEnable", Variant::bool(p.b_pyramid));
                 }
                 _ => {
@@ -717,7 +725,10 @@ impl Amf {
         } else {
             unsafe { std::slice::from_raw_parts(native as *const u8, size) }.to_vec()
         };
-        let pts = unsafe { slot::<unsafe extern "system" fn(Obj) -> i64>(buffer, DATA_GET_PTS)(buffer) };
+        let pts =
+            self.names.output_pts.and_then(|name| get_property(buffer, name)).and_then(|v| v.as_int()).unwrap_or_else(
+                || unsafe { slot::<unsafe extern "system" fn(Obj) -> i64>(buffer, DATA_GET_PTS)(buffer) },
+            );
         let kind = get_property(buffer, self.names.output_type).and_then(|v| v.as_int());
         release(buffer);
         self.inside = self.inside.saturating_sub(1);
