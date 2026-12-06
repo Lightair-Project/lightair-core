@@ -267,8 +267,7 @@ fn copy_picture(pic: &Dav1dPicture, track: Colour, keep_depth: bool) -> Result<I
         transfer: if colour.transfer != 2 { colour.transfer } else { track.transfer },
         matrix: if colour.matrix != 2 { colour.matrix } else { track.matrix },
         full_range: colour.full_range || track.full_range,
-    }
-    .or_default_for(w as u32, h as u32);
+    };
     Ok(Image {
         pixels: Pixels::Cpu(CpuImage {
             width: w as u32,

@@ -157,13 +157,12 @@ fn colour_of(picture: &Picture<'_>, track: Colour) -> Colour {
         _ => (2, 2),
     };
     let from_stream = Colour { primaries, transfer: 2, matrix, full_range: picture.full_range() };
-    let merged = Colour {
+    Colour {
         primaries: if track.primaries != 2 { track.primaries } else { from_stream.primaries },
         transfer: track.transfer,
         matrix: if track.matrix != 2 { track.matrix } else { from_stream.matrix },
         full_range: from_stream.full_range || track.full_range,
-    };
-    merged.or_default_for(picture.width(), picture.height())
+    }
 }
 
 /// Copies a libvpx picture into Lightair's, with the alpha picture's luma as a fourth plane when

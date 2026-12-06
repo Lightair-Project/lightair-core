@@ -68,6 +68,8 @@ pub struct CpuImage {
 #[derive(Debug, Clone)]
 pub struct Image {
     pub pixels: Pixels,
+    /// As the stream says, else the container: what neither says stays unspecified (2), as every
+    /// decoder reports it, for the one default where it's drawn ([`Colour::or_default_for`]).
     pub colour: Colour,
     /// Picture size (the decoder's output; rotation is the track's, applied when drawn).
     pub width: u32,
