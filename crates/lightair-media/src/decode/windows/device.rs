@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
     D3D11_FENCE_FLAG_NONE, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
     D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
@@ -231,8 +231,11 @@ impl Device {
         }
     }
 
+    /// A texture for one decoded picture. It's also bound as a render target where the driver
+    /// allows it: AMD's video processor takes no input view of an NV12 or P010 texture bound
+    /// only as a shader resource (E_INVALIDARG), and the host converts these pictures with it.
     fn texture(&self, width: u32, height: u32, format: DXGI_FORMAT, shared: bool) -> Result<ID3D11Texture2D> {
-        let desc = D3D11_TEXTURE2D_DESC {
+        let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
@@ -240,7 +243,7 @@ impl Device {
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
             CPUAccessFlags: 0,
             MiscFlags: if shared {
                 (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32
@@ -249,8 +252,11 @@ impl Device {
             },
         };
         let mut out = None;
-        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }
-            .map_err(platform("Direct3D 11 wouldn't make a texture for a decoded picture"))?;
+        if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }.is_err() {
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }
+                .map_err(platform("Direct3D 11 wouldn't make a texture for a decoded picture"))?;
+        }
         out.ok_or_else(|| Error::Invalid("no texture".into()))
     }
 
