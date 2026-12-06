@@ -155,7 +155,20 @@ fn main() {
         eprintln!("ceiling: {t:?}");
         std::path::PathBuf::from(out)
     } else {
-        r.export_with(std::path::Path::new(out), &settings, (0, len), |_| true).expect("the export")
+        // `EXPORT_SPEED_CANCEL=<fraction>`: cancelled once that much is done (what's left of the
+        // file is printed); `EXPORT_SPEED_MF=1`: Media Foundation's encoders only (Windows)
+        #[cfg(windows)]
+        if std::env::var_os("EXPORT_SPEED_MF").is_some() {
+            lightair_encode::windows::set_encoder_api(lightair_encode::windows::EncoderApi::MediaFoundation);
+        }
+        let cancel_at = std::env::var("EXPORT_SPEED_CANCEL").ok().and_then(|v| v.parse::<f32>().ok());
+        let result =
+            r.export_with(std::path::Path::new(out), &settings, (0, len), |done| cancel_at.is_none_or(|at| done < at));
+        if cancel_at.is_some() {
+            println!("cancelled: {result:?}; the file is there: {}", std::path::Path::new(out).exists());
+            return;
+        }
+        result.expect("the export")
     };
     let wall = t0.elapsed().as_secs_f64();
     let cpu = cpu_s() - cpu0;
