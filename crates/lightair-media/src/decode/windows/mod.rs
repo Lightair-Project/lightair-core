@@ -25,8 +25,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Fence, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::decode::dxva::Rect;
 use crate::decode::{AudioDecoder, VideoDecoder, VideoOptions};
@@ -57,6 +58,30 @@ struct Held {
     shared: Option<HANDLE>,
     device: ID3D11Device,
     pool: Weak<Pool>,
+    /// The fence value the GPU reaches once the picture is written, when it may not have yet.
+    done: Option<(ID3D11Fence, u64)>,
+}
+
+impl Held {
+    /// Waits (a few seconds at most) until the GPU has written the picture.
+    fn wait(&self) {
+        let Some((fence, value)) = &self.done else { return };
+        if unsafe { fence.GetCompletedValue() } >= *value {
+            return;
+        }
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            // no event: wait by asking
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while unsafe { fence.GetCompletedValue() } < *value && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            return;
+        };
+        if unsafe { fence.SetEventOnCompletion(*value, event) }.is_ok() {
+            unsafe { WaitForSingleObject(event, 2000) };
+        }
+        let _ = unsafe { CloseHandle(event) };
+    }
 }
 
 // SAFETY: Direct3D 11 textures and devices are free-threaded objects; the devices Lightair
@@ -94,9 +119,11 @@ impl TextureRef {
 
     /// An NT handle another device opens the texture with (`ID3D11Device1::OpenSharedResource1`,
     /// or Direct3D 12's `OpenSharedHandle`), when the driver lets the format be shared.
-    /// The GPU has finished writing it by the time the frame is handed out.
+    /// The GPU has finished writing it by the time this returns (it waits for that).
     pub fn shared_handle(&self) -> Option<HANDLE> {
-        self.held.shared
+        let shared = self.held.shared?;
+        self.held.wait();
+        Some(shared)
     }
 
     /// The device the texture is on.
@@ -160,6 +187,7 @@ impl Pool {
     }
 
     /// Wraps a texture of this pool as a frame's.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn hold(
         self: &Arc<Pool>,
         texture: ID3D11Texture2D,
@@ -168,6 +196,7 @@ impl Pool {
         size: (u32, u32),
         visible: Rect,
         device: ID3D11Device,
+        done: Option<(ID3D11Fence, u64)>,
     ) -> TextureRef {
         TextureRef {
             held: Arc::new(Held {
@@ -179,6 +208,7 @@ impl Pool {
                 shared,
                 device,
                 pool: Arc::downgrade(self),
+                done,
             }),
         }
     }

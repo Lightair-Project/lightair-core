@@ -12,11 +12,12 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
-    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
+    D3D11_FENCE_FLAG_NONE, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
+    ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11Query, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_Y210,
@@ -48,6 +49,36 @@ pub struct Device {
     /// through NT handles either way: the compositor draws on Direct3D 12.
     pub engine: bool,
     query: Mutex<Option<ID3D11Query>>,
+    /// Signalled after each picture copied out, so the decoding goes on while the GPU finishes
+    /// it (whoever reads the picture waits for its value); `None` when the device has no fences.
+    fence: Option<Fence>,
+}
+
+/// A fence and the last value signalled on it.
+struct Fence {
+    fence: ID3D11Fence,
+    context: ID3D11DeviceContext4,
+    value: Mutex<u64>,
+}
+
+impl Fence {
+    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Option<Fence> {
+        let device5: ID3D11Device5 = device.cast().ok()?;
+        let context: ID3D11DeviceContext4 = context.cast().ok()?;
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence) }.ok()?;
+        Some(Fence { fence: fence?, context, value: Mutex::new(0) })
+    }
+
+    /// Signals the next value after the work queued so far, and sends that work to the GPU.
+    fn signal(&self) -> Option<u64> {
+        let mut v = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        let next = *v + 1;
+        unsafe { self.context.Signal(&self.fence, next) }.ok()?;
+        unsafe { self.context.Flush() };
+        *v = next;
+        Some(next)
+    }
 }
 
 // SAFETY: Direct3D 11 devices are free-threaded; every device here is multithread-protected
@@ -83,7 +114,8 @@ fn wrap(device: ID3D11Device, engine: bool) -> Result<Device> {
     let context = unsafe { device.GetImmediateContext() }.map_err(platform(what))?;
     let video: ID3D11VideoDevice = device.cast().map_err(platform(what))?;
     let video_context: ID3D11VideoContext = context.cast().map_err(platform(what))?;
-    Ok(Device { device, context, video, video_context, engine, query: Mutex::new(None) })
+    let fence = Fence::new(&device, &context);
+    Ok(Device { device, context, video, video_context, engine, query: Mutex::new(None), fence })
 }
 
 /// The device to decode on: the engine's when it was given and decodes video, else one of the
@@ -269,11 +301,16 @@ impl Device {
     ) -> Result<TextureRef> {
         let (texture, handle) = self.picture_texture(pool, width, height, format)?;
         unsafe { self.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, source, slice, None) };
+        let mut done = None;
         if handle.is_some() || !self.engine {
-            // another device reads it: finished before it's handed out
-            self.finish();
+            // another device reads it: finished before that device opens it (the fence's value
+            // waited for then, the next pictures decoded meanwhile), or before it's handed out
+            match handle.and(self.fence.as_ref()).and_then(|f| Some((f.fence.clone(), f.signal()?))) {
+                Some(d) => done = Some(d),
+                None => self.finish(),
+            }
         }
-        Ok(pool.hold(texture, handle, format, (width, height), visible, self.device.clone()))
+        Ok(pool.hold(texture, handle, format, (width, height), visible, self.device.clone(), done))
     }
 
     /// Reads slice `slice` of `source` back into memory: the visible part, in Lightair's CPU
