@@ -15,6 +15,8 @@ pub mod audio;
 pub mod av1;
 #[cfg(feature = "mjpeg")]
 pub mod mjpeg;
+#[cfg(any(feature = "vpx", feature = "prores"))]
+mod pool;
 #[cfg(feature = "prores")]
 pub mod prores;
 #[cfg(feature = "vpx")]

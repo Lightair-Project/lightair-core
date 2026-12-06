@@ -16,8 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bytes::Bytes;
-
+use super::pool::PlanePool;
 use crate::decode::{CpuImage, Image, PixelFormat, Pixels, Plane, VideoDecoder, VideoFrame, VideoOptions};
 use crate::packet::{Codec, Colour, Packet, Track};
 use crate::{Error, Result};
@@ -31,13 +30,15 @@ pub fn decoder(track: &Track, _options: VideoOptions) -> Result<Box<dyn VideoDec
         return Err(Error::NoDecoder(track.codec.name()));
     }
     let fallback = track.video.as_ref().map(|v| v.colour).unwrap_or(Colour::UNSPECIFIED);
-    Ok(Box::new(ProRes { out: VecDeque::new(), fallback }))
+    Ok(Box::new(ProRes { out: VecDeque::new(), fallback, pool: PlanePool::default() }))
 }
 
 struct ProRes {
     out: VecDeque<VideoFrame>,
     /// The track's colour, for frames whose header leaves it unspecified.
     fallback: Colour,
+    /// The planes' buffers, used again once their pictures are let go.
+    pool: PlanePool,
 }
 
 impl VideoDecoder for ProRes {
@@ -46,7 +47,7 @@ impl VideoDecoder for ProRes {
     }
 
     fn send(&mut self, packet: &Packet) -> Result<()> {
-        let (image, colour) = decode_frame(&packet.data)?;
+        let (image, colour) = decode_frame(&packet.data, &self.pool)?;
         let colour = if colour == Colour::UNSPECIFIED { self.fallback } else { colour };
         let (width, height) = (image.width, image.height);
         self.out.push_back(VideoFrame {
@@ -754,12 +755,8 @@ fn slice_sizes(width_in_mb: usize, log2_desired: u32) -> Vec<usize> {
     sizes
 }
 
-fn zeroed(len: usize) -> Vec<u8> {
-    vec![0u8; len]
-}
-
 /// Decodes one frame: its picture, and the colour its header gives.
-fn decode_frame(frame: &[u8]) -> Result<(CpuImage, Colour)> {
+fn decode_frame(frame: &[u8], pool: &PlanePool) -> Result<(CpuImage, Colour)> {
     let hdr = parse_frame_header(frame)?;
     let interlaced = hdr.interlace_mode != 0;
     let width_in_mb = hdr.width.div_ceil(16);
@@ -831,15 +828,13 @@ fn decode_frame(frame: &[u8]) -> Result<(CpuImage, Colour)> {
     let depth: u32 = if hdr.chroma_444 { 16 } else { 10 };
     let luma_stride = width_in_mb * 16 * 2;
     let chroma_stride = if hdr.chroma_444 { luma_stride } else { luma_stride / 2 };
-    let mut y = zeroed(luma_stride * rows);
-    let mut cb = zeroed(chroma_stride * rows);
-    let mut cr = zeroed(chroma_stride * rows);
+    let mut y = pool.filled(luma_stride * rows, 0);
+    let mut cb = pool.filled(chroma_stride * rows, 0);
+    let mut cr = pool.filled(chroma_stride * rows, 0);
     let mut a = if !alpha_out {
         Vec::new()
-    } else if hdr.alpha_type == 0 {
-        vec![0xFFu8; luma_stride * rows]
     } else {
-        zeroed(luma_stride * rows)
+        pool.filled(luma_stride * rows, if hdr.alpha_type == 0 { 0xFF } else { 0 })
     };
     let planes = [
         SendPtr(y.as_mut_ptr()),
@@ -902,12 +897,12 @@ fn decode_frame(frame: &[u8]) -> Result<(CpuImage, Colour)> {
         PixelFormat::Yuv { depth: 10, chroma_shift: (1, 0) }
     };
     let mut out_planes = vec![
-        Plane { data: Bytes::from(y), stride: luma_stride },
-        Plane { data: Bytes::from(cb), stride: chroma_stride },
-        Plane { data: Bytes::from(cr), stride: chroma_stride },
+        Plane { data: pool.share(y), stride: luma_stride },
+        Plane { data: pool.share(cb), stride: chroma_stride },
+        Plane { data: pool.share(cr), stride: chroma_stride },
     ];
     if alpha_out {
-        out_planes.push(Plane { data: Bytes::from(a), stride: luma_stride });
+        out_planes.push(Plane { data: pool.share(a), stride: luma_stride });
     }
     Ok((CpuImage { width: hdr.width as u32, height: hdr.height as u32, format, planes: out_planes }, hdr.colour))
 }
