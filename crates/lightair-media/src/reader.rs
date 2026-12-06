@@ -39,17 +39,33 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A file as it was when opened: a file changed on disk is opened again.
+/// A file as it was when opened: a file changed on disk (or another file now at its path, or
+/// behind a descriptor number used again) is opened again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     modified: Option<SystemTime>,
     len: u64,
+    /// The file itself (Unix: its device and inode).
+    file: (u64, u64),
 }
 
 impl Stamp {
     fn of(path: &Path) -> Result<Stamp> {
+        #[cfg(unix)]
+        let m = match crate::demux::lent::file(path)? {
+            Some(f) => f.metadata()?,
+            None => std::fs::metadata(path)?,
+        };
+        #[cfg(not(unix))]
         let m = std::fs::metadata(path)?;
-        Ok(Stamp { modified: m.modified().ok(), len: m.len() })
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        };
+        #[cfg(not(unix))]
+        let file = (0, 0);
+        Ok(Stamp { modified: m.modified().ok(), len: m.len(), file })
     }
 }
 
@@ -822,7 +838,8 @@ pub fn rate_of(fps: f64) -> Rational {
 }
 
 /// Frames at an asked rate from `start`: frame `n` is the file's last frame at or before
-/// `start + n / rate` (held where the file is slower, skipped where it's faster). Times are
+/// `start + n / rate` (held where the file is slower, skipped where it's faster), give or take an
+/// eighth of a frame (times rounded to milliseconds). Times are
 /// integers in nanoseconds; the file's in its own timebase.
 pub struct Paced {
     video: Video,
@@ -870,8 +887,13 @@ impl Paced {
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
         let tb = self.video.timebase();
         let t_ns = self.next_ns();
+        // a frame stamped a little after its step still counts (an eighth of a step): files with
+        // times in whole milliseconds put 30 fps frames at 0, 33, 67, 100 ms, and 67 just missed
+        // 66.67, so every third frame was skipped and the one before shown twice (20 distinct
+        // pictures a second from a 30 fps file)
+        let slack = (self.time_ns(1) - self.time_ns(0)) / 8;
         // to the nearest tick: a frame's own time in nanoseconds never falls short of its tick
-        let ts = Timebase::NANOS.rescale(t_ns, tb);
+        let ts = Timebase::NANOS.rescale(t_ns + slack, tb);
         if self.shown.is_none() {
             self.shown = self.video.frame_at(ts)?;
         }

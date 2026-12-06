@@ -40,6 +40,8 @@ const GPU_IMAGES: i32 = 20;
 const CPU_IMAGES: i32 = 20;
 /// How long an input buffer is waited for before the stream is said to be stuck.
 const INPUT_WAIT: Duration = Duration::from_millis(500);
+/// The longest an input buffer is waited for while the decoder's images are all held elsewhere.
+const HELD_WAIT: Duration = Duration::from_secs(10);
 /// How long a released picture is waited for in the reader.
 const IMAGE_WAIT: Duration = Duration::from_millis(200);
 /// Decoded frames held for reordering before the earliest goes out anyway.
@@ -207,14 +209,24 @@ impl AndroidVideoDecoder {
     }
 
     /// The next free input buffer, moving decoded pictures out meanwhile so the codec has room.
+    /// Time spent waiting for a picture's image to be given back (every image held by whoever
+    /// reads the frames: a slow preview) doesn't count towards the codec being stuck.
     fn input(&mut self) -> Result<usize> {
-        let deadline = Instant::now() + INPUT_WAIT;
+        let began = Instant::now();
+        let mut stuck = Duration::ZERO;
+        let mut last = began;
         loop {
             if let Some(i) = self.codec.dequeue_input(2_000) {
                 return Ok(i);
             }
+            let held = self.awaiting.is_some();
             self.pump(Duration::ZERO)?;
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if !held {
+                stuck += now - last;
+            }
+            last = now;
+            if stuck >= INPUT_WAIT || now - began >= HELD_WAIT {
                 return Err(Error::Platform { what: "the decoder stopped taking data", status: -1 });
             }
         }

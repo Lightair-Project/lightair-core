@@ -52,9 +52,78 @@ impl Source for std::io::Cursor<&'static [u8]> {
     }
 }
 
-/// Opens a file for reading (buffered).
+/// Opens a file for reading (buffered). A path of the form `/proc/self/fd/N` (Unix) is read
+/// through that open descriptor: a file another app lends this one (Android's content providers)
+/// can't be opened again by path.
 pub fn open_file(path: &Path) -> Result<Box<dyn Source>> {
+    #[cfg(unix)]
+    if let Some(file) = lent::open(path)? {
+        return Ok(Box::new(BufReader::with_capacity(256 << 10, file)));
+    }
     Ok(Box::new(BufReader::with_capacity(256 << 10, File::open(path)?)))
+}
+
+/// Files lent as open descriptors (`/proc/self/fd/N`).
+#[cfg(unix)]
+pub(crate) mod lent {
+    use std::fs::File;
+    use std::io::{self, Read, Seek, SeekFrom};
+    use std::os::fd::{BorrowedFd, RawFd};
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+
+    /// The descriptor a `/proc/self/fd/N` path names.
+    fn fd_of(path: &Path) -> Option<RawFd> {
+        path.to_str()?.strip_prefix("/proc/self/fd/")?.parse().ok().filter(|fd: &RawFd| *fd >= 0)
+    }
+
+    /// A copy of the descriptor `path` names, `None` for any other path.
+    pub(crate) fn file(path: &Path) -> io::Result<Option<File>> {
+        let Some(fd) = fd_of(path) else { return Ok(None) };
+        // SAFETY: the caller keeps the descriptor open for the call; the copy is this one's own
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        Ok(Some(File::from(owned)))
+    }
+
+    /// The file as a reader of its own: positioned reads, so readers of copies of one descriptor
+    /// (which share its offset) don't move each other.
+    pub(crate) struct Positioned {
+        file: File,
+        at: u64,
+        len: Option<u64>,
+    }
+
+    pub(crate) fn open(path: &Path) -> io::Result<Option<Positioned>> {
+        let Some(file) = file(path)? else { return Ok(None) };
+        let len = file.metadata().ok().map(|m| m.len());
+        Ok(Some(Positioned { file, at: 0, len }))
+    }
+
+    impl Read for Positioned {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.file.read_at(buf, self.at)?;
+            self.at += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Positioned {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let to = match pos {
+                SeekFrom::Start(n) => Some(n),
+                SeekFrom::Current(d) => self.at.checked_add_signed(d),
+                SeekFrom::End(d) => self.len.and_then(|l| l.checked_add_signed(d)),
+            };
+            self.at = to.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek out of the file"))?;
+            Ok(self.at)
+        }
+    }
+
+    impl super::Source for std::io::BufReader<Positioned> {
+        fn len(&self) -> Option<u64> {
+            self.get_ref().len
+        }
+    }
 }
 
 /// How [`Demuxer::seek`] lands.
