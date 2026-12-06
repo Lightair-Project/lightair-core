@@ -9,7 +9,8 @@
 //! before its media, nothing copied; a short one (or one whose index outgrew the room) is copied
 //! once more as `ftyp`, `moov`, one `mdat` (the chunk offsets moved to match).
 //!
-//! Sound tracks carry their priming in an edit list (and `iTunSMPB`, in MP4 and M4A); PCM is
+//! Sound tracks carry their priming in an edit list (and `iTunSMPB`, in MP4 and M4A; AAC its
+//! one-frame pre-roll as a `roll` sample group); PCM is
 //! stored as one sample per frame, as QuickTime's and ISO's PCM entries have it; subtitles are
 //! `tx3g` text samples with empty ones in the gaps.
 
@@ -549,6 +550,9 @@ impl Mp4Writer {
                             empty_tables(o);
                         } else {
                             tables(o, t, remap);
+                            if matches!(&t.spec.format, TrackFormat::Audio(a) if a.codec == AudioCodec::Aac) {
+                                aac_roll(o, t);
+                            }
                         }
                     });
                 });
@@ -1090,6 +1094,25 @@ fn tables(out: &mut Vec<u8>, t: &Track, remap: Remap<'_>) {
         }
     });
     co64(out, t, remap);
+}
+
+/// AAC's pre-roll as a sample group (`roll`, distance −1: each frame needs the one before it to
+/// decode), as Apple's own writer gives it. Without it AVFoundation takes a decoder delay of its
+/// own off the end of the sound on top of the edit list's priming (an A50s export of 480 048 samples
+/// decoded to 478 000).
+fn aac_roll(out: &mut Vec<u8>, t: &Track) {
+    fbx(out, b"sgpd", 1, 0, |o| {
+        o.bytes(b"roll");
+        o.u32(2);
+        o.u32(1);
+        o.i16(-1);
+    });
+    fbx(out, b"sbgp", 0, 0, |o| {
+        o.bytes(b"roll");
+        o.u32(1);
+        o.u32(t.sizes.len() as u32);
+        o.u32(1);
+    });
 }
 
 fn stsc(out: &mut Vec<u8>, t: &Track) {
