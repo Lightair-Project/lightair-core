@@ -174,11 +174,44 @@ fn make_device(adapter: Option<&IDXGIAdapter1>) -> windows::core::Result<ID3D11D
     device.ok_or_else(|| windows::core::Error::from(E_FAIL))
 }
 
+/// Windows' per-app graphics preference for this program (Settings › System › Display ›
+/// Graphics): 0 let Windows decide, 1 power saving, 2 high performance; `None` when not set.
+/// lightair-render's compositor asks for the integrated GPU on 1, else the fast one.
+pub fn user_gpu_preference() -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::{HSTRING, w};
+    let exe = std::env::current_exe().ok()?;
+    let mut text = vec![0u16; 256];
+    let mut bytes = (text.len() * 2) as u32;
+    // SAFETY: a buffer of `bytes` bytes for the value's text
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\DirectX\UserGpuPreferences"),
+            &HSTRING::from(exe.as_os_str()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    }
+    .ok()
+    .ok()?;
+    let len = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+    // "GpuPreference=1;" among other settings
+    String::from_utf16_lossy(&text[..len])
+        .split(';')
+        .find_map(|kv| kv.trim().strip_prefix("GpuPreference=")?.parse().ok())
+}
+
 /// A decoding device on the adapter lightair-render's compositor picks: wgpu's high-performance
 /// choice, the first hardware adapter in DXGI's order without unified memory (a discrete GPU),
-/// else the first hardware adapter. A decoded picture opens on the compositor's device only from
-/// the same adapter, and on a laptop with two GPUs the default adapter is the integrated one.
+/// else the first hardware adapter; with power saving chosen for the app
+/// ([`user_gpu_preference`]), the first with unified memory (an integrated GPU) instead. A
+/// decoded picture opens on the compositor's device only from the same adapter, and on a laptop
+/// with two GPUs the default adapter is the integrated one.
 fn compositors_adapter() -> Option<ID3D11Device> {
+    let integrated = user_gpu_preference() == Some(1);
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
     let mut first = None;
     for i in 0.. {
@@ -199,8 +232,8 @@ fn compositors_adapter() -> Option<ID3D11Device> {
         .is_ok()
             && options.UnifiedMemoryArchitecture.as_bool();
         let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
-        if !uma {
-            tracing::debug!(adapter = name, "decoding on the compositor's adapter (discrete)");
+        if uma == integrated {
+            tracing::debug!(adapter = name, integrated, "decoding on the compositor's adapter");
             return Some(device);
         }
         if first.is_none() {

@@ -630,6 +630,16 @@ pub fn set_backends(backends: wgpu::Backends) -> bool {
 /// adapter.
 static BASE: std::sync::OnceLock<Result<(wgpu::Instance, wgpu::Adapter), String>> = std::sync::OnceLock::new();
 
+/// The graphics processor asked for: the fast one, unless the user chose "Power saving" for
+/// this app in Windows' graphics settings (an explicit preference overrides theirs otherwise).
+fn power_preference() -> wgpu::PowerPreference {
+    #[cfg(windows)]
+    if lightair_media::decode::windows::device::user_gpu_preference() == Some(1) {
+        return wgpu::PowerPreference::LowPower;
+    }
+    wgpu::PowerPreference::HighPerformance
+}
+
 fn base() -> Result<&'static (wgpu::Instance, wgpu::Adapter), String> {
     BASE.get_or_init(|| {
         let tries: Vec<wgpu::Backends> = match (wgpu::Backends::from_env(), BACKENDS.get()) {
@@ -657,7 +667,7 @@ fn base() -> Result<&'static (wgpu::Instance, wgpu::Adapter), String> {
             desc.flags = desc.flags.with_env();
             let instance = wgpu::Instance::new(desc);
             match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: power_preference(),
                 ..Default::default()
             })) {
                 Ok(adapter) => {
