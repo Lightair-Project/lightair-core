@@ -256,7 +256,10 @@ impl TsDemuxer {
         // stays queued
     }
 
-    /// The end of the last timestamp in the final stretch of the file, from the origin.
+    /// Where the file ends, from the origin: the latest end among its streams in the final
+    /// stretch of the file. A video stream ends a frame after its latest time; a sound stream
+    /// where its last PES's frames end, since a PES often carries several (a time only for the
+    /// first), and the sound may run on past the pictures.
     fn tail_duration(&mut self, origin: i64) -> Option<i64> {
         let len = self.w.len()?;
         let saved = self.w.pos();
@@ -264,19 +267,14 @@ impl TsDemuxer {
         let from = len.saturating_sub(span).max(self.first_pos);
         let from = self.align(from);
         let first_abs = self.streams.iter().filter_map(|s| s.first_ts).min()?;
-        let mut best: Option<i64> = None;
+        // per stream: the latest time, and the last PES (its time and what's been read of it)
+        let mut latest: Vec<Option<i64>> = vec![None; self.streams.len()];
+        let mut last: Vec<Option<(i64, Vec<u8>)>> = vec![None; self.streams.len()];
         self.w.seek(from);
-        let pids: Vec<u16> = self.streams.iter().map(|s| s.pid).collect();
         while self.w.pos() + self.psize as u64 <= len {
-            let Some((pos, pkt)) = self.next_raw().ok().flatten() else { break };
-            let _ = pos;
-            if pkt[1] & 0x40 == 0 {
-                continue;
-            }
+            let Some((_, pkt)) = self.next_raw().ok().flatten() else { break };
             let pid = (((pkt[1] & 0x1F) as u16) << 8) | pkt[2] as u16;
-            if !pids.contains(&pid) {
-                continue;
-            }
+            let Some(si) = self.streams.iter().position(|s| s.pid == pid) else { continue };
             let afc = (pkt[3] >> 4) & 3;
             if afc & 1 == 0 {
                 continue;
@@ -285,15 +283,31 @@ impl TsDemuxer {
             if at >= 188 {
                 continue;
             }
-            if let Some((_, Some(p), _)) = pes_header(&pkt[at..]) {
+            let audio = self.tracks[self.streams[si].track].kind == TrackKind::Audio;
+            if pkt[1] & 0x40 != 0 {
+                let Some((hl, Some(p), _)) = pes_header(&pkt[at..]) else {
+                    last[si] = None;
+                    continue;
+                };
                 let v = unwrap_near_start(p, first_abs);
-                best = Some(best.map_or(v, |b| b.max(v)));
+                latest[si] = Some(latest[si].map_or(v, |b| b.max(v)));
+                if audio {
+                    last[si] = Some((v, pkt[at + hl.min(188 - at)..].to_vec()));
+                }
+            } else if let Some((_, data)) = last[si].as_mut() {
+                data.extend_from_slice(&pkt[at..]);
             }
         }
         self.w.seek(saved);
-        // one frame more than the last timestamp
-        let frame = self.streams.iter().map(|s| s.last_dur).max().unwrap_or(0).max(1);
-        best.map(|b| (b + frame - origin).max(0))
+        let ends = self.streams.iter().enumerate().filter_map(|(si, s)| {
+            let frame = s.last_dur.max(1);
+            let pes = last[si].as_ref().and_then(|(t, data)| {
+                let ticks = audio_ticks(s.kind, data);
+                (ticks > 0).then_some(t + ticks)
+            });
+            pes.into_iter().chain(latest[si].map(|t| t + frame)).max()
+        });
+        ends.max().map(|e| (e - origin).max(0))
     }
 
     /// The nearest packet boundary at or before `pos`.
@@ -1315,6 +1329,92 @@ fn sei_has_recovery_point(sei: &[u8]) -> bool {
         i += size;
     }
     false
+}
+
+/// How long the whole sound frames in `data` (a PES's payload) last, in 90 kHz ticks.
+fn audio_ticks(kind: Kind, data: &[u8]) -> i64 {
+    let ticks = |samples: u32, rate: u32| (samples as i64 * 90_000 + rate as i64 / 2) / rate.max(1) as i64;
+    let mut total = 0;
+    let mut i = 0;
+    match kind {
+        Kind::Aac => {
+            while i + 7 <= data.len() {
+                if data[i] != 0xFF || data[i + 1] & 0xF6 != 0xF0 {
+                    i += 1;
+                    continue;
+                }
+                let flen =
+                    (((data[i + 3] & 3) as usize) << 11) | ((data[i + 4] as usize) << 3) | (data[i + 5] as usize >> 5);
+                let Some(rate) = conf::aac_rate((data[i + 2] >> 2) & 0x0F) else {
+                    i += 1;
+                    continue;
+                };
+                if flen < 7 || i + flen > data.len() {
+                    break;
+                }
+                total += ticks(1024, rate);
+                i += flen;
+            }
+        }
+        Kind::Mpeg1Audio => {
+            while i + 4 <= data.len() {
+                let Some(h) = mpeg_audio_header(&data[i..]) else {
+                    i += 1;
+                    continue;
+                };
+                if i + h.len > data.len() {
+                    break;
+                }
+                total += ticks(h.samples, h.rate);
+                i += h.len;
+            }
+        }
+        Kind::Ac3 | Kind::Eac3 => {
+            while i + 8 <= data.len() {
+                let found = (data[i] == 0x0B && data[i + 1] == 0x77)
+                    .then(|| ac3_frame(&data[i..], kind == Kind::Eac3))
+                    .flatten();
+                let Some((len, rate, _, samples)) = found else {
+                    i += 1;
+                    continue;
+                };
+                if i + len > data.len() {
+                    break;
+                }
+                total += ticks(samples, rate);
+                i += len;
+            }
+        }
+        Kind::Opus => {
+            while i + 3 <= data.len() {
+                if data[i] != 0x7F || data[i + 1] & 0xE0 != 0xE0 {
+                    i += 1;
+                    continue;
+                }
+                let flags = data[i + 1];
+                let mut p = i + 2;
+                let mut size = 0usize;
+                loop {
+                    let Some(&b) = data.get(p) else { return total };
+                    p += 1;
+                    size += b as usize;
+                    if b != 255 {
+                        break;
+                    }
+                }
+                p += if flags & 0x10 != 0 { 2 } else { 0 } + if flags & 0x08 != 0 { 2 } else { 0 };
+                if flags & 0x04 != 0 {
+                    let Some(&l) = data.get(p) else { return total };
+                    p += 1 + l as usize;
+                }
+                let Some(au) = data.get(p..p + size) else { break };
+                total += ticks(crate::demux::ogg::opus_packet_samples(au).unwrap_or(960), 48_000);
+                i = p + size;
+            }
+        }
+        _ => {}
+    }
+    total
 }
 
 struct MpegAudioHeader {
