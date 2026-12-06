@@ -3,3 +3,7 @@
 c3f1279
 042f3ca
 5a922d4
+# lightair-core #3 and #5 (AMF fixes by a contributor, merged 6 December 2026 on the owner's
+# decision, with the CLA agreed privately): those two commits only, not the author.
+0f83c9b
+3ddbd54
