@@ -1,6 +1,10 @@
 # The contributor licence agreement (docs/CLA.md): a pull request's authors sign it once, by a
 # comment, for Lightair Core and Lightair both. Signatures are kept in this repository's
 # cla-signatures branch, which the desktop's own check reads and writes too.
+# GitHub blocks pull_request_target on public repositories unless an Actions policy allows it:
+# this repository's policy "CLA bot: pull_request_target for cla.yml only" (Settings › Actions ›
+# Policies) allows it, and issue_comment, for this workflow alone. The action runs no code from
+# the pull request, and is pinned to its v2.6.1 commit.
 name: CLA
 
 on:
@@ -20,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && (github.event.comment.body == 'recheck' || github.event.comment.body == 'I have read the Lightair CLA and I hereby sign it'))
     steps:
-      - uses: contributor-assistant/github-action@v2.6.1
+      - uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
