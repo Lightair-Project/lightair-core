@@ -251,6 +251,7 @@ fn unsigned_to_signed(s: u32) -> i32 {
 /// dequantised coefficient straight into its block's natural position: `out` is `num_blocks`
 /// blocks of 64 `f32`, zeroed on entry; `dq[position]` is the weight, quantiser scale and output
 /// scaling folded together. `has_ac[block]` is set for blocks with a nonzero AC coefficient.
+#[inline(always)]
 fn scanned_coefficients(
     data: &[u8],
     num_blocks: usize,
@@ -572,7 +573,9 @@ unsafe fn store_block(rows: &Rows, dst: *mut u8, pitch: usize, offset: f32, max:
     for (y, row) in rows.iter().enumerate() {
         let mut s = [0u16; 8];
         for x in 0..8 {
-            s[x] = (row[x] + offset + 0.5).max(0.0).min(max + 0.999) as u16;
+            // SAFETY: clamped into 0..=max + 1 first (`max` of a NaN gives 0), so the value is
+            // finite and in range: the plain truncating conversion, which vectorises
+            s[x] = unsafe { (row[x] + offset + 0.5).max(0.0).min(max + 0.999).to_int_unchecked::<i32>() } as u16;
         }
         unsafe { (dst.add(y * pitch) as *mut [u16; 8]).write_unaligned(s) };
     }
@@ -589,6 +592,37 @@ unsafe fn store_flat(dc: f32, dst: *mut u8, pitch: usize, offset: f32, max: f32)
 }
 
 fn decode_slice(sh: &Shared, task: &Task, scratch: &mut Scratch) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if wide() {
+        // SAFETY: the processor has every feature the function is compiled for (`wide`).
+        return unsafe { decode_slice_wide(sh, task, scratch) };
+    }
+    decode_slice_in(sh, task, scratch)
+}
+
+/// The processor has AVX2, FMA, BMI2 and LZCNT (asked once).
+#[cfg(target_arch = "x86_64")]
+fn wide() -> bool {
+    use std::sync::OnceLock;
+    static WIDE: OnceLock<bool> = OnceLock::new();
+    *WIDE.get_or_init(|| {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+    })
+}
+
+/// [`decode_slice_in`] compiled for 256-bit vectors and the bit-manipulation instructions: the
+/// IDCT eight lanes at a time, and the codes' leading-zero counts in one instruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn decode_slice_wide(sh: &Shared, task: &Task, scratch: &mut Scratch) -> Result<()> {
+    decode_slice_in(sh, task, scratch)
+}
+
+#[inline(always)]
+fn decode_slice_in(sh: &Shared, task: &Task, scratch: &mut Scratch) -> Result<()> {
     let hdr = sh.header;
     let pic = &sh.pictures[task.picture];
     let data = &sh.frame[task.start..task.end];
