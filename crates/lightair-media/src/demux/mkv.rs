@@ -429,6 +429,12 @@ struct TrackSt {
     /// `CodecDelay` and `SeekPreRoll` in ticks.
     delay: i64,
     preroll: i64,
+    /// `CodecDelay` as the file gives it.
+    delay_ns: u64,
+    /// The sound's rate when its packets come out timed in samples rather than ticks: a
+    /// `CodecDelay` that isn't a whole tick (Opus's 6.5 ms, AC-3's 5.33 ms against 1 ms ticks)
+    /// is taken off exactly, as an MP4's or Ogg's priming is. 0: in ticks.
+    exact_rate: u32,
     /// Bytes put back in front of every frame (header-stripping compression).
     strip: Option<Vec<u8>>,
     stage: Stage,
@@ -538,8 +544,10 @@ impl MkvDemuxer {
             d.duration_ticks = d.tail_duration();
         }
         if let Some(dt) = d.duration_ticks {
-            for t in &mut d.tracks {
-                t.t.duration = Some((dt - t.delay).max(0));
+            for i in 0..d.tracks.len() {
+                let t = &d.tracks[i];
+                let end = d.out_time(t, (dt - t.delay).max(0)).max(0);
+                d.tracks[i].t.duration = Some(end);
             }
         }
         d.sync_infos();
@@ -1179,6 +1187,8 @@ impl MkvDemuxer {
             default_dur,
             delay,
             preroll: self.ns_to_ticks_u(preroll_ns),
+            delay_ns,
+            exact_rate: 0,
             strip,
             stage: Stage::new(depth),
             selected: true,
@@ -1206,10 +1216,46 @@ impl MkvDemuxer {
                 t.stage = Stage::new(found.min(16));
             }
         }
-        let tb = self.tb;
+        let (tb, scale) = (self.tb, self.scale);
         for t in &mut self.tracks {
             t.t.timebase = tb;
+            let rate = t.t.audio.as_ref().map_or(0, |a| a.rate);
+            if rate > 0 && t.delay_ns % scale != 0 {
+                t.exact_rate = rate;
+                t.t.timebase = Timebase::new(1, rate);
+            }
         }
+    }
+
+    /// A time in ticks with the track's delay taken off, in the track's own timebase.
+    fn out_time(&self, t: &TrackSt, ticks: i64) -> i64 {
+        if t.exact_rate == 0 {
+            return ticks;
+        }
+        let rate = t.exact_rate as i128;
+        let raw_ns = ticks.saturating_add(t.delay) as i128 * self.scale as i128;
+        let samples = |ns: i128| (ns * rate + 500_000_000).div_euclid(1_000_000_000);
+        (samples(raw_ns) - samples(t.delay_ns as i128)).clamp(i64::MIN as i128 / 2, i64::MAX as i128 / 2) as i64
+    }
+
+    /// A length in ticks, in the track's own timebase.
+    fn out_len(&self, t: &TrackSt, ticks: i64) -> i64 {
+        if t.exact_rate == 0 {
+            return ticks;
+        }
+        let ns = ticks as i128 * self.scale as i128;
+        ((ns * t.exact_rate as i128 + 500_000_000) / 1_000_000_000).clamp(0, i64::MAX as i128 / 2) as i64
+    }
+
+    /// A time in the track's own timebase as ticks with its delay taken off.
+    fn in_time(&self, t: &TrackSt, time: i64) -> i64 {
+        if t.exact_rate == 0 {
+            return time;
+        }
+        let rate = t.exact_rate as i128;
+        let delay = (t.delay_ns as i128 * rate + 500_000_000).div_euclid(1_000_000_000);
+        let raw_ns = (time as i128 + delay) * 1_000_000_000 / rate;
+        self.ns_to_ticks(raw_ns.clamp(i64::MIN as i128 / 2, i64::MAX as i128 / 2) as i64).saturating_sub(t.delay)
     }
 
     /// The most pictures any one has that were decoded before it and show after it, among the
@@ -2163,7 +2209,11 @@ impl Demuxer for MkvDemuxer {
 
     fn read(&mut self) -> Result<Option<Packet>> {
         loop {
-            if let Some(p) = self.out.pop_front() {
+            if let Some(mut p) = self.out.pop_front() {
+                if let Some(t) = self.tracks.get(p.track).filter(|t| t.exact_rate > 0) {
+                    (p.pts, p.dts, p.duration) =
+                        (self.out_time(t, p.pts), self.out_time(t, p.dts), self.out_len(t, p.duration));
+                }
                 return Ok(Some(p));
             }
             if self.done {
@@ -2181,6 +2231,7 @@ impl Demuxer for MkvDemuxer {
 
     fn seek(&mut self, track: usize, ts: i64, mode: SeekMode) -> Result<i64> {
         let t = self.tracks.get(track).ok_or_else(|| invalid("no such track"))?;
+        let ts = self.in_time(t, ts);
         let (number, delay, video) = (t.number, t.delay, t.video);
         let roll = if t.t.kind == TrackKind::Audio { t.preroll } else { 0 };
         let target = ts.saturating_add(delay).saturating_sub(roll);
@@ -2223,7 +2274,7 @@ impl Demuxer for MkvDemuxer {
                         }
                     }
                     self.set_resume(b.resume);
-                    return Ok(b.time.saturating_sub(delay));
+                    return Ok(self.out_time(&self.tracks[track], b.time.saturating_sub(delay)));
                 }
                 None if attempt == 0 && !self.index_built => {
                     attempt += 1;
