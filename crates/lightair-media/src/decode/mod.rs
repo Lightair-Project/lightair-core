@@ -166,19 +166,27 @@ pub fn video_decoder(track: &Track, options: VideoOptions) -> Result<Box<dyn Vid
         Ok(d) => return Ok(d),
         Err(e) => tracing::debug!("VideoToolbox can't decode track {}: {e}", track.index),
     }
+    // the platform's reason, kept when software has no decoder either: it says more (a missing
+    // extension, a format the GPU doesn't take)
     #[cfg(windows)]
-    match windows::video_decoder(track, options) {
+    let platform = match windows::video_decoder(track, options) {
         Ok(d) => return Ok(d),
-        Err(e) => tracing::debug!("Media Foundation can't decode track {}: {e}", track.index),
-    }
+        Err(e) => {
+            tracing::debug!("Media Foundation can't decode track {}: {e}", track.index);
+            Some(e)
+        }
+    };
+    #[cfg(not(windows))]
+    let platform: Option<Error> = None;
     #[cfg(all(feature = "android", target_os = "android"))]
     match android::video_decoder(track, options) {
         Ok(d) => return Ok(d),
         Err(e) => tracing::debug!("MediaCodec can't decode track {}: {e}", track.index),
     }
-    soft::video_decoder(track, options).map_err(|e| match e {
-        Error::NoDecoder(_) => Error::NoDecoder(track.codec.name()),
-        e => e,
+    soft::video_decoder(track, options).map_err(|e| match (e, platform) {
+        (Error::NoDecoder(_), Some(p @ Error::NoDecoder(_))) => p,
+        (Error::NoDecoder(_), _) => Error::NoDecoder(track.codec.name()),
+        (e, _) => e,
     })
 }
 

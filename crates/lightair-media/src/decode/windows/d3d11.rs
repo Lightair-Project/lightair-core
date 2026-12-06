@@ -174,8 +174,16 @@ impl D3d11Decoder {
             }
         }
         let Some((guid, dxgi)) = chosen else {
+            // the stream's sampling and depth, as people know them: 4:2:2 and 4:4:4 first, since
+            // a GPU lacks those far more often than a depth
+            let sampling = match format.chroma_shift {
+                (1, 1) => "",
+                (1, 0) => " in 4:2:2",
+                (0, 0) => " in 4:4:4",
+                _ => " in this chroma layout",
+            };
             return Err(Error::NoDecoder(format!(
-                "{} at {}-bit (the GPU has no decoder for it)",
+                "{}{sampling} at {}-bit (the GPU has no decoder for it)",
                 self.codec.name(),
                 format.bit_depth
             )));

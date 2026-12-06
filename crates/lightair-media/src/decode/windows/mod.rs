@@ -235,7 +235,10 @@ pub fn video_decoder(track: &Track, options: VideoOptions) -> Result<Box<dyn Vid
         Ok(d) => Ok(d),
         Err(e) => {
             tracing::debug!("Media Foundation can't decode track {}: {e}", track.index);
+            // a 4:2:2 or 4:4:4 picture, alpha: the format is the reason, not a missing decoder
+            let plain = track.video.as_ref().is_some_and(|v| v.chroma_shift == (1, 1) && !v.alpha);
             Err(match track.codec {
+                _ if !plain && matches!(e, Error::NoDecoder(_)) => e,
                 Codec::Hevc => Error::NoDecoder(
                     "HEVC (this GPU has no HEVC decoder; Microsoft's \"HEVC Video Extensions\" would add one)".into(),
                 ),
