@@ -164,6 +164,8 @@ pub(super) struct Hardware {
     fence: ID3D12Fence,
     value: u64,
     drawn: VecDeque<Drawn>,
+    /// Where the time went: (converting, waiting for an input texture, handing pictures over).
+    pub(super) spent: (f64, f64, f64),
 }
 
 // SAFETY: Direct3D 12 fences are free-threaded; the encoder is Send.
@@ -171,18 +173,19 @@ unsafe impl Send for Hardware {}
 
 impl Hardware {
     /// The GPU's encoder for `settings` (its input set from `input`), on the adapter of
-    /// `device`; pictures to `sink`.
+    /// `device`; pictures to `sink`. `quick`: a working copy, made for speed.
     pub(super) fn open(
         device: &wgpu::Device,
         mut settings: VideoSettings,
         input: Input,
+        quick: bool,
         sink: VideoSink,
     ) -> Result<Hardware, String> {
         settings.input = input.encoder_input();
         let d3d11 = d3d11_beside(device)?;
         // the encoder's default pool (with room for its reordering): fewer than the pictures its
         // queue holds, so none is ever dropped
-        let options = Options { device: Some(d3d11), ..Options::default() };
+        let options = Options { device: Some(d3d11), quick, ..Options::default() };
         let encoder = VideoEncoder::with_options(settings, options, sink).map_err(|e| e.to_string())?;
         let fence = open_shared::<ID3D12Fence>(device, encoder.fence_handle())?;
         let handles = encoder.slot_handles();
@@ -200,6 +203,7 @@ impl Hardware {
             fence,
             value: 0,
             drawn: VecDeque::new(),
+            spent: (0.0, 0.0, 0.0),
         })
     }
 
@@ -285,7 +289,10 @@ impl Hardware {
         keyframe: bool,
         failed: &dyn Fn() -> Option<String>,
     ) -> Result<(), String> {
+        let t0 = Instant::now();
         let slot = self.acquire(failed)?;
+        self.spent.1 += t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
         let texture = match self.texture(&gpu.device, slot) {
             Ok(t) => t,
             Err(e) => {
@@ -320,13 +327,18 @@ impl Hardware {
             return Err("the export's device couldn't signal the encoder".into());
         }
         self.drawn.push_back(Drawn { slot, value: self.value, pts_ns, keyframe });
-        self.hand_over(BEHIND)
+        self.spent.0 += t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        let handed = self.hand_over(BEHIND);
+        self.spent.2 += t0.elapsed().as_secs_f64();
+        handed
     }
 
-    /// Every picture handed over and encoded: their packets have reached the sink.
-    pub(super) fn finish(mut self) -> Result<(), String> {
+    /// Every picture handed over and encoded: their packets have reached the sink. Gives where
+    /// the time went, as [`Hardware::spent`].
+    pub(super) fn finish(mut self) -> Result<(f64, f64, f64), String> {
         self.hand_over(0)?;
         self.encoder.flush();
-        Ok(())
+        Ok(self.spent)
     }
 }

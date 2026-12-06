@@ -19,6 +19,9 @@ use crate::media::{self, MediaError};
 /// The largest a proxy is.
 const PROXY_BOX: (u32, u32) = (1920, 1080);
 
+/// Decoded frames a proxy keeps while the GPU converts them, so decoding runs ahead.
+const HELD: usize = 3;
+
 fn even(v: f64) -> u32 {
     ((v.round() as u32).max(2)) & !1
 }
@@ -69,7 +72,9 @@ impl Frames {
     }
 
     /// `frame` turned upright and scaled to `size` on the GPU, at its precision, into a texture of
-    /// `format` (into `reuse` when it fits).
+    /// `format` (into `reuse` when it fits). The work is submitted, not done: on Windows the
+    /// decoder reuses the frame's texture once it's dropped, so keep `frame` until the GPU has
+    /// done it.
     fn texture(
         &self,
         frame: &lightair_media::decode::VideoFrame,
@@ -110,11 +115,7 @@ impl Frames {
             #[cfg(windows)]
             Pixels::D3d11(t) => {
                 let planes = crate::texture_win::planes(&gpu.device, t)?;
-                let converted = crate::convert::convert(&gpu.device, &gpu.queue, &planes, &spec, format, reuse);
-                // the decoder reuses its texture once the frame is dropped: wait until the GPU
-                // has read it
-                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-                converted
+                crate::convert::convert(&gpu.device, &gpu.queue, &planes, &spec, format, reuse)
             }
             #[allow(unreachable_patterns)]
             _ => None,
@@ -123,22 +124,31 @@ impl Frames {
 }
 
 /// The writer for `settings` (HEVC); on Windows, H.264 when the GPU has no HEVC encoder (or
-/// none for 10 bits). `sound` makes the sound each time it's asked.
+/// none for 10 bits). `sound` makes the sound each time it's asked; `quick`: a working copy
+/// (made for speed, no sound).
 fn open_writer(
     settings: &ExportSettings,
     size: (u32, u32),
     fps: (u32, u32),
     part: &Path,
     keyframe_s: f32,
+    quick: bool,
     sound: &dyn Fn() -> Result<Option<Box<dyn Sound>>, MediaError>,
 ) -> Result<Writer, MediaError> {
     let failed = |e: String| MediaError::Failed(e);
-    match Writer::open(settings, size, fps, part, keyframe_s, sound()?, Vec::new()) {
+    let open = |s: &ExportSettings| -> Result<Result<Writer, String>, MediaError> {
+        Ok(if quick {
+            Writer::open_quick(s, size, fps, part, keyframe_s)
+        } else {
+            Writer::open(s, size, fps, part, keyframe_s, sound()?, Vec::new())
+        })
+    };
+    match open(settings)? {
         Ok(w) => Ok(w),
         Err(e) if cfg!(windows) && settings.video == VideoCodec::Hevc => {
             tracing::info!(error = %e, "no HEVC encoder here; H.264 makes it");
             let h264 = ExportSettings { video: VideoCodec::H264, ten_bit: false, ..*settings };
-            Writer::open(&h264, size, fps, part, keyframe_s, sound()?, Vec::new()).map_err(failed)
+            open(&h264)?.map_err(failed)
         }
         Err(e) => Err(failed(e)),
     }
@@ -178,6 +188,7 @@ fn native_proxy(
     progress: &mut dyn FnMut(f32) -> bool,
 ) -> Result<(), (bool, MediaError)> {
     let early = |e: MediaError| (false, e);
+    let t0 = std::time::Instant::now();
     let probe = media::probe(file).map_err(early)?;
     let size = fit((probe.width, probe.height), PROXY_BOX);
     let fps = rate_of(if probe.fps > 0.0 { probe.fps } else { 30.0 });
@@ -190,11 +201,19 @@ fn native_proxy(
         std::fs::create_dir_all(d).map_err(|e| early(e.into()))?;
     }
     let part = out.with_extension("part.mp4");
+    let probed = t0.elapsed().as_secs_f64();
+    let t0 = std::time::Instant::now();
     let gpu = crate::compose::shared_gpu().map_err(|e| early(MediaError::Failed(e)))?;
-    let mut writer = open_writer(&settings, size, fps, &part, 0.5, &|| Ok(None)).map_err(early)?;
+    let gpu_s = t0.elapsed().as_secs_f64();
+    let t0 = std::time::Instant::now();
+    let mut writer = open_writer(&settings, size, fps, &part, 0.5, true, &|| Ok(None)).map_err(early)?;
+    let writer_s = t0.elapsed().as_secs_f64();
+    let t0 = std::time::Instant::now();
     let mut frames = Frames::open(file, 0).map_err(early)?;
+    let reader_s = t0.elapsed().as_secs_f64();
     let total_ns = (duration_ms.max(1) * 1_000_000) as f32;
     let mut reuse: Option<wgpu::Texture> = None;
+    let mut held = std::collections::VecDeque::new();
     let mut i = 0u64;
     let mut first_ns = None;
     let started = std::time::Instant::now();
@@ -213,6 +232,16 @@ fn native_proxy(
             let at = ns - *first_ns.get_or_insert(ns);
             writer.picture_at(&t, at, false).map_err(|e| (i > 0, MediaError::Failed(e)))?;
             reuse = Some(t);
+            // the frame kept until the GPU has done the work submitted with it, the next ones
+            // decoded meanwhile
+            held.push_back((f, gpu.queue.submit(std::iter::empty())));
+            if held.len() > HELD {
+                let t0 = std::time::Instant::now();
+                let (f, done) = held.pop_front().expect("there's one");
+                let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(done), timeout: None });
+                drop(f);
+                scale += t0.elapsed().as_secs_f64();
+            }
             i += 1;
             if !progress((ns as f32 / total_ns).min(1.0)) {
                 return Err((true, MediaError::Failed("stopped".into())));
@@ -221,18 +250,22 @@ fn native_proxy(
         if i == 0 {
             return Err((false, MediaError::Unreadable(file.to_path_buf())));
         }
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        held.clear();
         let times = writer.finish_timed().map_err(|e| (true, MediaError::Failed(e)))?;
         let total = started.elapsed().as_secs_f64();
-        tracing::debug!(?times, read, scale, total, "proxy times");
+        tracing::debug!(?times, probed, gpu_s, writer_s, reader_s, read, scale, total, "proxy times");
         if std::env::var_os("LIGHTAIR_EXPORT_PROFILE").is_some() {
             eprintln!(
-                "proxy {total:.3} s, {i} pictures ({:.0}/s): read {read:.3}, scale {scale:.3}, {times:?}",
+                "proxy {total:.3} s, {i} pictures ({:.0}/s), before them: probe {probed:.3}, GPU {gpu_s:.3}, \
+                 encoder {writer_s:.3}, reader {reader_s:.3}; read {read:.3}, scale {scale:.3}, {times:?}",
                 i as f64 / total.max(1e-9)
             );
         }
         std::fs::rename(&part, out).map_err(|e| (true, e.into()))
     })();
     if result.is_err() {
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let _ = std::fs::remove_file(&part);
     }
     result
@@ -285,7 +318,7 @@ fn native_reverse(
         ExportSettings { audio: sound.then_some(AudioCodec::Aac), audio_kbps: 256, ..hevc(ten, Rate::Quality(85)) };
     let gpu = crate::compose::shared_gpu().map_err(|e| early(MediaError::Failed(e)))?;
     let part = out.with_extension("part.mp4");
-    let mut writer = open_writer(&settings, size, fps, &part, 2.0, &sounds).map_err(early)?;
+    let mut writer = open_writer(&settings, size, fps, &part, 2.0, false, &sounds).map_err(early)?;
     // pictures kept between reads: 16-bit float for deep sources, else 8-bit
     let keep = if ten { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
     let step = 1000.0 / fps_f;
@@ -315,6 +348,9 @@ fn native_reverse(
                 let t = frames
                     .texture(&f, &gpu, size, keep, None)
                     .ok_or_else(|| (written > 0, MediaError::Failed("a picture couldn't be converted".into())))?;
+                // the frame goes next: the GPU has to have read it
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                drop(f);
                 held.push(t);
             }
             for t in held.iter().rev() {

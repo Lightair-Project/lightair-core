@@ -739,7 +739,12 @@ impl Job {
                 }
             }
             #[cfg(windows)]
-            Some(VideoOut::Hardware(hw)) => hw.finish()?,
+            Some(VideoOut::Hardware(hw)) => {
+                let (convert, behind, encode) = hw.finish()?;
+                self.times.convert += convert;
+                self.times.behind += behind;
+                self.times.encode += encode;
+            }
             Some(VideoOut::Vp9 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
             Some(VideoOut::Av1 { encoder, .. }) => encoder.finish().map_err(|e| e.to_string())?,
             Some(VideoOut::Ffv1 { mut encoder, opts, mut held, read, .. }) => {
@@ -1536,6 +1541,32 @@ impl Writer {
         sound: Option<Box<dyn Sound>>,
         cues: Vec<crate::subtitles::Cue>,
     ) -> Result<Writer, String> {
+        Writer::open_as(s, size, fps, target, keyframe_s, sound, cues, false)
+    }
+
+    /// [`Writer::open`] for a working copy (a proxy): made for speed where the encoder has a
+    /// choice (Windows: the GPU maker's encoder without look-ahead, on a quicker preset).
+    pub fn open_quick(
+        s: &ExportSettings,
+        size: (u32, u32),
+        fps: (u32, u32),
+        target: &Path,
+        keyframe_s: f32,
+    ) -> Result<Writer, String> {
+        Writer::open_as(s, size, fps, target, keyframe_s, None, Vec::new(), true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_as(
+        s: &ExportSettings,
+        size: (u32, u32),
+        fps: (u32, u32),
+        target: &Path,
+        keyframe_s: f32,
+        sound: Option<Box<dyn Sound>>,
+        cues: Vec<crate::subtitles::Cue>,
+        #[cfg_attr(not(windows), allow(unused_variables))] quick: bool,
+    ) -> Result<Writer, String> {
         supported(s)?;
         let s = s.migrated();
         let gpu = crate::compose::shared_gpu()?;
@@ -1612,7 +1643,7 @@ impl Writer {
                     v.keyframe_interval_s = keyframe_s;
                     v.quality = gpu_quality_of(codec, s.rate);
                     let m = muxer.as_ref().expect("a video container");
-                    let hw = win::Hardware::open(&gpu.device, v, input, sink_into(m))?;
+                    let hw = win::Hardware::open(&gpu.device, v, input, quick, sink_into(m))?;
                     Ok((VideoOut::Hardware(hw), input.coding(EXPORT_COLOR)))
                 });
             match opened {
