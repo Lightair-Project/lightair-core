@@ -12,7 +12,13 @@ fn no_preset_makes_dnxhr_or_mp3_and_every_one_fits_its_container() {
     for (name, _, s) in PRESETS {
         assert!(s.video != VideoCodec::DnxHr || !s.container.has_video(), "{name}");
         assert!(s.container != Container::Mp3 && s.audio != Some(AudioCodec::Mp3), "{name}");
-        assert_eq!(s.fixed(), *s, "{name}: its codecs belong in its container");
+        if s.alpha && !s.alpha_possible() {
+            // transparency this platform's encoder can't make (HEVC alpha off macOS): the preset
+            // loses its alpha and nothing else
+            assert_eq!(s.fixed(), ExportSettings { alpha: false, ..*s }, "{name}: only its alpha goes");
+        } else {
+            assert_eq!(s.fixed(), *s, "{name}: its codecs belong in its container");
+        }
     }
     assert!(!Container::ALL.contains(&Container::Mp3), "MP3 isn't offered as a container");
 }

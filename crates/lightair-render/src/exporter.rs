@@ -597,7 +597,13 @@ mod tests {
     #[test]
     fn presets_fit_their_containers() {
         for (name, _, p) in PRESETS {
-            assert_eq!(p.fixed(), *p, "{name}");
+            if p.alpha && !p.alpha_possible() {
+                // transparency this platform's encoder can't make (HEVC alpha off macOS): the
+                // preset loses its alpha and nothing else
+                assert_eq!(p.fixed(), ExportSettings { alpha: false, ..*p }, "{name}");
+            } else {
+                assert_eq!(p.fixed(), *p, "{name}");
+            }
         }
     }
 
