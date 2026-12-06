@@ -415,6 +415,42 @@ impl Settings {
         self.light.is_some() && self.light_amt > 0.0
     }
 
+    /// Whether the makeup look paints anything on the face (lips, blush, shadow, liner, contour,
+    /// highlight, brows): what of it follows the face.
+    fn makeup_paints(&self) -> bool {
+        let m = &self.makeup;
+        m.makeup_amt > 0.0
+            && (m.lip_opacity > 0.0
+                || m.blush_opacity > 0.0
+                || m.shadow_opacity > 0.0
+                || m.liner_style > 0
+                || m.contour > 0.0
+                || m.highlight > 0.0
+                || m.brow > 0.0)
+    }
+
+    /// Whether drawing needs the host's faces and masks: everything but a colour grade (the
+    /// filter, and the makeup look's own grade) follows the face or the skin. A grade alone asked
+    /// for both all the same, and on a Galaxy A50s the face and mask analysis cost about three of
+    /// its eight cores (the app at 386 % of a core with Mono on the camera, 65 % without), which
+    /// heated the phone to its thermal limit within a minute.
+    pub fn needs_analysis(&self) -> bool {
+        self.light_active()
+            || self.makeup_paints()
+            || self.pouch > 0.0
+            || self.teeth > 0.0
+            || self.eyelight > 0.0
+            || self.clarity > 0.0
+            || self.show_landmarks
+            || self.debug_view != 0
+            || self.shape.any()
+            || self.effect_shape.any()
+            || self.smooth > 0.0
+            || self.foundation > 0.0
+            || self.skin_tone != 0.0
+            || self.redness > 0.0
+    }
+
     /// Whether the makeup look draws anything (the `.cube` LUT aside).
     fn makeup_active(&self) -> bool {
         let m = &self.makeup;

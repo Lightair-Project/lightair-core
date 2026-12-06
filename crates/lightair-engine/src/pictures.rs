@@ -438,8 +438,11 @@ impl Frame<'_> {
         };
         let Feed::Video(v) = &*f else { return shot };
         let now = crate::clock::host_now_ns();
-        v.want_face(now);
-        v.want_mask(1, now);
+        // the host analyses faces and masks only for what follows them: a colour grade alone needs neither
+        if settings.needs_analysis() {
+            v.want_face(now);
+            v.want_mask(1, now);
+        }
         let frame_ns = v.at(self.host_ns).map_or(now, |(_, _, t)| t);
         let mut _kept: Option<Box<dyn std::any::Any>> = None;
         let texture = match &shot.picture {
