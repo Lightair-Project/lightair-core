@@ -128,6 +128,22 @@ pub fn message(step: u8) -> &'static str {
 mod tests {
     use super::*;
 
+    /// The step that cuts the stream's frame rate halves the project's own (a 30 fps project
+    /// streams at 15): its message said "30 frames a second" whatever the project ran at.
+    #[test]
+    fn the_frame_rate_step_says_what_it_does_to_any_project() {
+        let t0 = Instant::now();
+        let mut g = Governor::new(t0);
+        let mut said = None;
+        for (t, s) in [(Thermal::Fair, 0), (Thermal::Fair, 61), (Thermal::Serious, 62), (Thermal::Serious, 123)] {
+            said = g.update(t, 0.8, false, t0 + Duration::from_secs(s));
+        }
+        assert_eq!(g.effects(t0).encode_every, 2, "this is the step that halves the rate");
+        let said = said.expect("the step is said");
+        assert!(said.contains("half the frame rate"), "{said}");
+        assert!(!said.chars().any(|c| c.is_ascii_digit()), "no fixed rate named: {said}");
+    }
+
     #[test]
     fn heat_steps_down_in_order_and_cooling_undoes_one_at_a_time() {
         let t0 = Instant::now();

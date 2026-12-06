@@ -159,6 +159,26 @@ fn thumbnails_are_the_frames_at_every_step_or_the_sync_samples_before_them() {
     assert_eq!(keys, [0, 0, 10, 20], "at 0, 250, 500 and 750 ms");
 }
 
+/// The Editor's clip strips on Android (`media_strip`): one picture for each time asked, the
+/// sync sample at or before it, at the size asked.
+#[test]
+fn a_strip_of_sync_frames_has_the_key_picture_at_or_before_each_time() {
+    if !gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(path) = clip(dir.path(), "sync.mp4", 30, 10, (30, 1)) else { return };
+    // key frames at 0, 333.3 and 666.7 ms
+    let times = [0, 250, 333, 334, 999];
+    let strip = NativeBackend.sync_frames(&path, &times, (W, H)).unwrap();
+    assert_eq!(strip.len(), times.len(), "one picture a time");
+    assert!(strip.iter().all(|p| p.len() == (W * H * 4) as usize));
+    let numbers: Vec<usize> = strip.iter().map(|p| which(p, W as usize)).collect();
+    assert_eq!(numbers, [0, 0, 0, 10, 20], "at {times:?} ms");
+    let big = NativeBackend.sync_frames(&path, &[700], (128, 96)).unwrap();
+    assert_eq!((big[0].len(), which(&big[0], 128)), (128 * 96 * 4, 20), "scaled, still that frame");
+}
+
 #[test]
 fn a_format_lightair_doesnt_read_fails_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();

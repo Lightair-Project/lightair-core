@@ -1072,6 +1072,66 @@ mod tests {
         assert!(at.is_some_and(|s| s <= 8), "a size down at {at:?}");
     }
 
+    /// A server that comes and goes, as the test drives it.
+    struct Flaky(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Sink for Flaky {
+        fn parameter_sets(&mut self, _: &[Vec<u8>]) {}
+        fn video(&mut self, _: &[u8], _: NalFormat, _: u64, _: bool) {}
+        fn audio(&mut self, _: &[u8], _: u64) {}
+        fn status(&mut self) -> Status {
+            Status {
+                connected: self.0.load(std::sync::atomic::Ordering::Acquire),
+                sent_bytes: 0,
+                dropped: 0,
+                queued_bytes: 0,
+                error: None,
+                retry_in: None,
+            }
+        }
+        fn take_keyframe_request(&mut self) -> bool {
+            false
+        }
+    }
+
+    /// The encoder's first keyframe may go out before the server answers: the stream then
+    /// started with seconds of sound and no picture (Android, 6 December). A connection, and
+    /// each reconnection, asks for a keyframe; a stream that stays up doesn't keep asking.
+    #[test]
+    fn a_stream_asks_for_a_keyframe_when_it_connects_and_when_it_reconnects() {
+        use std::sync::atomic::Ordering::Release;
+        let o = Output::start(dest(None), 1, 2, None, Vec::new()).unwrap();
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *o.sink.lock() = Box::new(Flaky(up.clone()));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(!o.watch(at(1)).1, "nothing to ask while the server hasn't answered");
+        up.store(true, Release);
+        assert!(o.watch(at(2)).1, "connected");
+        assert!(!o.watch(at(3)).1, "still up: no new keyframe");
+        up.store(false, Release);
+        assert!(!o.watch(at(4)).1, "lost");
+        up.store(true, Release);
+        assert!(o.watch(at(5)).1, "reconnected");
+        assert!(!o.watch(at(6)).1);
+    }
+
+    /// "Give destinations the same quality to share one" is advice only where sharing would
+    /// fit: several encodes and room for at least one. With no room (a recording takes the
+    /// phone's only encoder) it would send people after a change that can't help.
+    #[test]
+    fn sharing_an_encode_is_advised_only_where_it_would_help() {
+        let d = |id: &str, kbps: u32| Destination { id: id.into(), video_kbps: kbps, ..dest(None) };
+        let two = [d("a", 6000), d("b", 3000)];
+        let advice = |p: StreamPlan| {
+            assert!(!p.allowed);
+            p.message.unwrap().contains("same quality")
+        };
+        assert!(advice(plan(&two, (1080, 1920), 30, 1, 0)), "two settings, room for one");
+        assert!(!advice(plan(&two, (1080, 1920), 30, 1, 1)), "two settings, no room beside the recording");
+        assert!(!advice(plan(&two[..1], (1080, 1920), 30, 1, 1)), "one stream, no room beside the recording");
+    }
+
     #[test]
     fn a_phone_drawing_one_format_is_told_so() {
         let d = |id: &str, format: Option<&str>| Destination {

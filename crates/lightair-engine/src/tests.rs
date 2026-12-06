@@ -35,6 +35,10 @@ struct FakeHost {
     ended: Arc<Mutex<Vec<u32>>>,
     /// Set by a test: start_recording doesn't return until it's cleared (a host call stuck).
     stuck: AtomicBool,
+    /// Set by a test: video encoders draw into their own surface, as Android's MediaCodec does.
+    native_window: AtomicBool,
+    /// request_keyframe calls, by encoder.
+    keyframes: Mutex<Vec<u32>>,
 }
 
 impl Host for FakeHost {
@@ -96,6 +100,10 @@ impl Host for FakeHost {
             // the loop is pulling before the open returns
             let _ = wait.recv();
         }
+        if self.native_window.load(Ordering::Acquire) {
+            // no window to draw into here: the encoder's frames go nowhere, its requests still come
+            return Ok(EncoderTarget::NativeWindow(0));
+        }
         Ok(EncoderTarget::PixelBufferPool(crate::gpu::apple::test_pool(c.width, c.height)))
     }
     fn set_video_bitrate(&self, e: u32, kbps: u32) {
@@ -123,6 +131,9 @@ impl Host for FakeHost {
         self.calls.lock().push(format!("stop_recording {id}"));
     }
     fn keep_screen_on(&self, _: bool) {}
+    fn request_keyframe(&self, encoder: u32) {
+        self.keyframes.lock().push(encoder);
+    }
 }
 
 #[derive(Default)]
@@ -1815,6 +1826,82 @@ fn both_cameras_run_at_once_where_the_phone_can() {
     assert!(!calls.iter().any(|c| c.starts_with("stop_camera")), "{calls:?}");
 }
 
+/// A phone that runs one camera at a time draws nothing for a second camera layer, and the layer
+/// under it shows through: the person is told which layer stays empty, and the line goes when
+/// the layer does.
+#[test]
+fn a_camera_layer_past_the_phones_limit_is_said_to_stay_empty() {
+    let Some(_turn) = gpu_turn() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let device = DeviceInfo { multi_camera: false, ..Default::default() };
+    let projects = Projects::open(tmp.path(), None, tmp.path(), device).unwrap();
+    let p = projects.create("One camera").unwrap();
+    let host = Arc::new(FakeHost::default());
+    let heard = Arc::new(Heard::default());
+    let session = projects.open_session(&p.id, host.clone(), heard.clone()).unwrap();
+    wait_for("the back camera", || host.calls.lock().iter().any(|c| c.starts_with("start_camera")));
+    let before: Vec<_> = session.state().scene().unwrap().objects.iter().map(|o| o.id).collect();
+    session.add_layer(NewLayer::Camera { facing: Facing::Front });
+    let added = || {
+        let st = session.state();
+        let o = st.scene().unwrap().objects.iter().find(|o| !before.contains(&o.id))?.clone();
+        Some((o.id, st.workspace.sources[&o.source?].name.clone()))
+    };
+    wait_for("the layer", || added().is_some());
+    let (layer, name) = added().unwrap();
+    let said = || {
+        heard.0.lock().iter().rev().find_map(|e| match e {
+            Event::Issue { id, text, .. } if id == "camera-limit" => Some(Some(text.clone())),
+            Event::IssueCleared { id } if id == "camera-limit" => Some(None),
+            _ => None,
+        })
+    };
+    wait_for("the line", || matches!(said(), Some(Some(_))));
+    let text = said().unwrap().unwrap();
+    assert!(text.contains(&name) && text.contains("one camera"), "{text}");
+    session.remove_layer(layer);
+    wait_for("the line cleared", || said() == Some(None));
+    session.close();
+}
+
+/// Android's encoder draws from its own surface, so the engine can't mark a frame as a keyframe
+/// itself: the host is asked, or a stream starts with seconds of sound alone (6 December).
+#[test]
+fn an_encoder_with_its_own_surface_is_asked_for_a_keyframe_when_its_stream_connects() {
+    let Some(_turn) = gpu_turn() else { return };
+    use crate::outputs::{Destination, DestinationKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let projects = Projects::open(tmp.path(), None, tmp.path(), DeviceInfo::default()).unwrap();
+    let p = projects.create("Surface").unwrap();
+    let host = Arc::new(FakeHost::default());
+    host.native_window.store(true, Ordering::Release);
+    let session = projects.open_session(&p.id, host.clone(), Arc::new(Heard::default())).unwrap();
+    session.go_live(
+        vec![Destination {
+            id: "test".into(),
+            name: "Test stream".into(),
+            kind: DestinationKind::Test { upload_kbps: None },
+            video_kbps: 2000,
+            audio_kbps: 128,
+            height: Some(360),
+            fps: None,
+            visibility: None,
+            network: None,
+            delay_s: None,
+            give_up_after_s: None,
+            format: None,
+        }],
+        false,
+    );
+    wait_for("the stream's encoder", || !host.opened.lock().is_empty());
+    let video = host.opened.lock()[0].0;
+    wait_for("live", || matches!(session.state().live, LiveState::Live { .. }));
+    wait_for("a keyframe asked of the host", || host.keyframes.lock().contains(&video));
+    session.end_live();
+    wait_for("off", || session.state().live == LiveState::Off);
+    session.close();
+}
+
 #[test]
 fn a_destination_streams_another_format_from_the_same_frames() {
     let Some(_turn) = gpu_turn() else { return };
@@ -2050,17 +2137,34 @@ fn a_format_of_any_size_is_made_active_and_its_frames_read_back_whole_with_their
     let c = session.state().workspace.canvas(id).cloned().unwrap();
     assert_eq!((c.width, c.height), (1920, 1080));
 
-    // red camera frames with their own times, then no more: the last one stays on screen
-    let pool = unsafe { crate::gpu::apple::PoolTarget::from_raw(crate::gpu::apple::test_pool(64, 36)) }.unwrap();
-    let mut last = 0;
-    for _ in 0..5 {
-        last = crate::clock::host_now_ns();
-        unsafe { ffi::push_pixel_buffer(studio, cam, buffer(&pool, [0, 0, 255, 255]), last) };
-    }
-    wait_for("the last camera frame drawn", || {
-        session.program_frame().is_some_and(|f| f.sources.iter().any(|s| s.feed == cam && s.host_ns == last))
+    // red camera frames with their own times, coming on as a phone's do (a camera quiet for half
+    // a second is dimmed, and a loaded machine's read-back can take that long)
+    let running = Arc::new(AtomicBool::new(true));
+    let pushed: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let pusher = {
+        let (running, pushed) = (running.clone(), pushed.clone());
+        std::thread::spawn(move || {
+            let pool =
+                unsafe { crate::gpu::apple::PoolTarget::from_raw(crate::gpu::apple::test_pool(64, 36)) }.unwrap();
+            while running.load(Ordering::Acquire) {
+                let now = crate::clock::host_now_ns();
+                pushed.lock().push(now);
+                unsafe { ffi::push_pixel_buffer(studio, cam, buffer(&pool, [0, 0, 255, 255]), now) };
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    // a frame with the camera in it, carrying the time of a frame the camera gave
+    let mut drawn = None;
+    wait_for("a camera frame drawn", || {
+        drawn = session
+            .program_frame()
+            .filter(|f| f.sources.iter().any(|s| s.feed == cam && pushed.lock().contains(&s.host_ns)));
+        drawn.is_some()
     });
-    let f = session.program_frame().unwrap();
+    running.store(false, Ordering::Release);
+    pusher.join().unwrap();
+    let f = drawn.unwrap();
     assert_eq!((f.width, f.height), (1920, 1080), "the format's own size, not scaled");
     assert_eq!(f.rgba.len(), 1920 * 1080 * 4);
     let mid = (540 * 1920 + 960) * 4;
