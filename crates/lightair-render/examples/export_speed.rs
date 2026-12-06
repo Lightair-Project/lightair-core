@@ -168,8 +168,28 @@ fn main() {
     );
 }
 
+/// This process's CPU time (user and kernel), seconds; Windows keeps no total for children.
+#[cfg(all(feature = "export", windows))]
+fn cpu_s() -> f64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(
+            process: isize,
+            created: *mut u64,
+            exited: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+    // SAFETY: the current process's pseudo-handle, four FILETIMEs (100 ns units) to fill
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    if ok == 0 { 0.0 } else { (kernel + user) as f64 / 1e7 }
+}
+
 /// This process's CPU time and its waited-for children's, seconds.
-#[cfg(feature = "export")]
+#[cfg(all(feature = "export", not(windows)))]
 fn cpu_s() -> f64 {
     #[repr(C)]
     #[derive(Default)]
