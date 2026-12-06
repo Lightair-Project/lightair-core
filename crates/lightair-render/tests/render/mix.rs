@@ -84,6 +84,7 @@ fn the_mix_is_as_loud_as_its_clips_faded_and_ducked() {
 #[test]
 fn ranged_reads_join_into_the_whole_track() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut files = vec![tone(dir.path(), "long.wav", 440.0, 25.0)];
     #[cfg(target_os = "macos")]
     files.push(aac(dir.path(), "long.m4a", &crate::support::both(&crate::support::sine(440.0, 0.125, 25.0, |_| 1.0))));

@@ -17,6 +17,7 @@ use lightair_render::sequence::Project;
 
 #[path = "../media/support.rs"]
 mod clips;
+#[allow(unused_imports)] // the render tests use it everywhere; the export tests only on macOS
 pub use clips::turned;
 
 /// Media read by Lightair's own reader alone, and one sound cache for the run (see

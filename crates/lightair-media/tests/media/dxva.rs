@@ -15,6 +15,7 @@ use lightair_media::decode::dxva::{self, BufferKind, Codec, Step};
 use crate::clips::{self, Clip, Spec};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Kind {
     H264,
     Hevc,
