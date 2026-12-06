@@ -85,6 +85,7 @@ pub fn open_with(codec: Box<dyn dxva::Codec>, track: &Track, options: VideoOptio
         steps: Vec::new(),
         ready: VecDeque::new(),
         failed: 0,
+        decoded: false,
         track: track.clone(),
         replay: Some(Vec::new()),
         fallback: None,
@@ -119,6 +120,8 @@ pub struct D3d11Decoder {
     steps: Vec<Step>,
     ready: VecDeque<VideoFrame>,
     failed: u64,
+    /// Whether the GPU has decoded a picture of this stream yet.
+    decoded: bool,
     track: Track,
     /// The packets sent since the start (or the last reset) while no picture has been shown:
     /// what a decoder taking over is given again. `None` once a picture was shown (or too many
@@ -288,6 +291,12 @@ impl D3d11Decoder {
                 Step::Configure(f) => self.configure(&f)?,
                 Step::Decode(job) => {
                     if let Err(e) = self.decode(&job) {
+                        // refused before it has decoded any picture: the GPU doesn't decode this
+                        // stream (NVIDIA's VP9 decoder refuses pictures under 128 lines), so the
+                        // next decoder takes it with the packets sent so far
+                        if !self.decoded && self.replay.is_some() {
+                            return Err(e);
+                        }
                         self.failed += 1;
                         tracing::warn!("{}: a picture couldn't be decoded, not shown: {e}", self.name);
                         if let Some(s) = self.session.as_mut()
@@ -295,6 +304,8 @@ impl D3d11Decoder {
                         {
                             *b = true;
                         }
+                    } else {
+                        self.decoded = true;
                     }
                 }
                 Step::Show(s) => match self.show(s) {
