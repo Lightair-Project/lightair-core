@@ -235,6 +235,8 @@ fn cost(frame: &VideoFrame) -> (usize, bool) {
         Pixels::PixelBuffer(_) => (frame.image.width as usize * frame.image.height as usize * 2, true),
         #[cfg(windows)]
         Pixels::D3d11(_) => (frame.image.width as usize * frame.image.height as usize * 3, true),
+        #[cfg(all(feature = "android", target_os = "android"))]
+        Pixels::HardwareBuffer(_) => (frame.image.width as usize * frame.image.height as usize * 3 / 2, true),
     }
 }
 
@@ -272,7 +274,12 @@ struct Cache {
 /// The cache's default size in bytes, for every file together.
 pub const CACHE_BYTES: usize = 512 << 20;
 /// The most decoder buffers the cache keeps alive (each is a picture in the decoder's own pool).
+#[cfg(not(target_os = "android"))]
 pub const CACHE_BUFFERS: usize = 48;
+/// The most decoder buffers the cache keeps alive: on Android an image reader lends out only a
+/// few (`decode::android`'s), and a decoder whose images are all held stops.
+#[cfg(target_os = "android")]
+pub const CACHE_BUFFERS: usize = 6;
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| {
     Mutex::new(Cache {
@@ -1102,7 +1109,10 @@ impl Media {
     /// whole decode gives. `None` when it isn't worth it or a part couldn't be read so.
     fn audio_in_parts(&self, track: usize, rate: u32, channels: u16) -> Option<Vec<f32>> {
         use crate::sniff::Format;
-        if !matches!(self.info.format, Format::Mp4 | Format::Mov | Format::Wav | Format::Aiff | Format::Caf | Format::Mp3) {
+        if !matches!(
+            self.info.format,
+            Format::Mp4 | Format::Mov | Format::Wav | Format::Aiff | Format::Caf | Format::Mp3
+        ) {
             return None;
         }
         let t = self.info.tracks.get(track)?;

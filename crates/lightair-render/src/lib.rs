@@ -11,6 +11,8 @@
 //! - [`zoom`]: automatic zooms from the take's clicks and typing, and the camera that follows
 //!   them (springs, evaluated deterministically).
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod compose;
 pub mod convert;
 pub mod duck;
@@ -52,4 +54,8 @@ pub mod timeline;
 pub mod to_yuv;
 pub mod tracking;
 pub mod unreadable;
+// Android's zero-copy import's shaders (built everywhere but iOS, where nothing imports buffers: the
+// engine's tests check them on the desktop)
+#[cfg(not(target_os = "ios"))]
+pub mod ycbcr_spirv;
 pub mod zoom;

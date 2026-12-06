@@ -26,7 +26,7 @@ async-trait = "0.1"
 bytes = "1"
 # clips: the last minute's packets into an MP4, not encoded again
 mp4 = "0.14"
-# Android's zero-copy camera import: its shaders built as SPIR-V
+# the camera import's shader tests (the shaders are lightair-render's, built with it)
 rspirv = "0.13"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 # only its error type (WHIP's requests go through lightair-live's network helpers, which set the TLS)
@@ -50,8 +50,6 @@ objc2-io-surface = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-sys = "0.6"
-# the zero-copy camera import: raw Vulkan beside wgpu's (the same ash as wgpu-hal)
-ash = "0.38"
 raw-window-handle = "0.6"
 
 [dev-dependencies]

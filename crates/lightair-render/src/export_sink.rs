@@ -1334,6 +1334,13 @@ fn audio_out(s: &ExportSettings, codec: AudioCodec, format: Format, target: &Pat
             a.channels = ch;
             AudioOut::Encoder(Box::new(lightair_encode::windows::AudioEncoder::new(a).map_err(e)?))
         }
+        #[cfg(all(feature = "android", target_os = "android"))]
+        (_, AudioCodec::Aac) => {
+            let mut a = lightair_encode::encoder::AudioSettings::aac(s.audio_kbps.clamp(64, 320));
+            a.sample_rate = rate;
+            a.channels = ch;
+            AudioOut::Encoder(Box::new(lightair_encode::android::AudioEncoder::new(&a).map_err(e)?))
+        }
         #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
         (_, codec) => return Err(format!("{} isn't encoded on this platform", codec.name())),
     })

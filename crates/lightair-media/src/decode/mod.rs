@@ -3,7 +3,8 @@
 //! Video and audio decoders take [`Packet`]s with their timestamps and give back frames with the
 //! same timestamps (in the track's timebase). Platform decoders come first (VideoToolbox and
 //! AudioToolbox on Apple platforms, Media Foundation's decoder MFTs on Windows); software
-//! decoders cover what a platform lacks. [`video_decoder`] and [`audio_decoder`] pick, trying
+//! decoders cover what a platform lacks; on Android (the `android` feature) the phone's
+//! MediaCodec decoders through the NDK. [`video_decoder`] and [`audio_decoder`] pick, trying
 //! each in order and falling back on failure.
 
 use bytes::Bytes;
@@ -11,6 +12,8 @@ use bytes::Bytes;
 use crate::packet::{Codec, Colour, Packet, Track};
 use crate::{Error, Result};
 
+#[cfg(all(feature = "android", target_os = "android"))]
+pub mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod apple;
 pub mod dxva;
@@ -83,6 +86,10 @@ pub enum Pixels {
     /// compositor.
     #[cfg(windows)]
     D3d11(windows::TextureRef),
+    /// Android: the decoder's own `AHardwareBuffer` (from its image reader), for the GPU to
+    /// sample with no copy.
+    #[cfg(all(feature = "android", target_os = "android"))]
+    HardwareBuffer(android::HardwareBufferRef),
 }
 
 /// A decoded video frame.
@@ -164,6 +171,11 @@ pub fn video_decoder(track: &Track, options: VideoOptions) -> Result<Box<dyn Vid
         Ok(d) => return Ok(d),
         Err(e) => tracing::debug!("Media Foundation can't decode track {}: {e}", track.index),
     }
+    #[cfg(all(feature = "android", target_os = "android"))]
+    match android::video_decoder(track, options) {
+        Ok(d) => return Ok(d),
+        Err(e) => tracing::debug!("MediaCodec can't decode track {}: {e}", track.index),
+    }
     soft::video_decoder(track, options).map_err(|e| match e {
         Error::NoDecoder(_) => Error::NoDecoder(track.codec.name()),
         e => e,
@@ -191,6 +203,11 @@ pub fn audio_decoder(track: &Track) -> Result<Box<dyn AudioDecoder>> {
     match windows::audio_decoder(track) {
         Ok(d) => return Ok(d),
         Err(e) => tracing::debug!("Media Foundation can't decode track {}: {e}", track.index),
+    }
+    #[cfg(all(feature = "android", target_os = "android"))]
+    match android::audio_decoder(track) {
+        Ok(d) => return Ok(d),
+        Err(e) => tracing::debug!("MediaCodec can't decode track {}: {e}", track.index),
     }
     if track.codec == Codec::Aac {
         match soft::audio_decoder_last_resort(track) {

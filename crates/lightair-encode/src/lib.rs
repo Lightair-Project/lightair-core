@@ -7,6 +7,9 @@
 //! - `windows` (Windows): `windows::VideoEncoder`, the GPU's Media Foundation encoder (H.264,
 //!   HEVC) fed the compositor's shared Direct3D 11 textures, and `windows::AudioEncoder`, AAC
 //!   through Media Foundation or Opus in software.
+//! - `android` (Android, the `android` feature): `android::VideoEncoder`, MediaCodec's H.264 or
+//!   HEVC encoder fed through its input surface, and `android::AudioEncoder`, AAC through
+//!   MediaCodec.
 //! - [`software`]: H.264 through OpenH264 on any platform (the `openh264` feature), and Opus
 //!   (Windows).
 //! - [`encoder`] (every platform): the settings and packets every backend shares, and the
@@ -31,6 +34,8 @@ pub mod stills;
 pub mod subtitles;
 pub mod video_config;
 
+#[cfg(all(feature = "android", target_os = "android"))]
+pub mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod apple;
 pub mod software;

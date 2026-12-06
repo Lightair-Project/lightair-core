@@ -19,6 +19,9 @@ default = ["native"]
 native = ["lightair-media/default", "stills"]
 # still pictures read through lightair-media (part of `native`)
 stills = ["lightair-media/stills"]
+# Android: media decoded by the phone's MediaCodec (lightair-media's `android`), their buffers drawn
+# with no copy; with `export`, exports encoded by MediaCodec from its input surface (android/export.rs)
+android = ["lightair-media/android", "lightair-encode?/android"]
 # Exports, proxies and reversed clips made by Lightair's own encoders (lightair-encode). Off by
 # default: the phone apps export through their platform's writer.
 export = ["dep:lightair-encode"]
@@ -77,6 +80,18 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+# Android: AHardwareBuffers (camera frames, decoded pictures) imported into Vulkan, raw beside
+# wgpu's (the same ash as wgpu-hal)
+[target.'cfg(target_os = "android")'.dependencies]
+ash = "0.38"
+ndk-sys = "0.6"
+# an encoder's input surface drawn into (android/encode.rs)
+raw-window-handle = "0.6"
+
+# the import's shaders, built as SPIR-V (ycbcr_spirv.rs; not on iOS, which imports nothing)
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+rspirv = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTPixelTransferSession", "VTPixelTransferProperties", "VTSession", "objc2-core-video"] }

@@ -1945,6 +1945,7 @@ dependencies = [
  "lightair-media",
  "lightair-svtav1",
  "lightair-vpx",
+ "ndk-sys",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
  "objc2-core-foundation",
@@ -1966,7 +1967,6 @@ dependencies = [
 name = "lightair-engine"
 version = "1.0.0"
 dependencies = [
- "ash",
  "async-trait",
  "base64 0.22.1",
  "bytes",
@@ -2091,6 +2091,7 @@ dependencies = [
  "lightair-svtav1",
  "lightair-vpx",
  "md-5",
+ "ndk-sys",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
  "objc2-core-foundation",
@@ -2241,6 +2242,7 @@ dependencies = [
 name = "lightair-render"
 version = "1.0.0"
 dependencies = [
+ "ash",
  "cosmic-text",
  "hound",
  "lightair-audio",
@@ -2253,6 +2255,7 @@ dependencies = [
  "lightair-store",
  "lightair-svtav1",
  "lightair-vpx",
+ "ndk-sys",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-video",
@@ -2261,6 +2264,8 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-video-toolbox",
  "pollster",
+ "raw-window-handle",
+ "rspirv",
  "rubato",
  "serde",
  "serde_json",

@@ -5,7 +5,9 @@
 //! - Video comes at the asked rate ([`reader::Paced`]: a frame held or skipped) and size,
 //!   exact frames from a seek. On macOS and iOS a hardware decoder's picture is handed on as it
 //!   is (`Picture::Buffer`, converted and scaled on the GPU when drawn: [`crate::convert`]);
-//!   a software decoder's is uploaded and converted on the GPU (`Picture::Texture`).
+//!   a software decoder's is uploaded and converted on the GPU (`Picture::Texture`). On Android
+//!   (the `android` feature) MediaCodec's picture, an `AHardwareBuffer`, is drawn by the GPU
+//!   with no copy ([`crate::android::decoded`]).
 //! - One frame (`frame_at`), filmstrips (sync samples only) and the check tool's thumbnails are
 //!   converted on the GPU and read back.
 //! - Sound at any rate and channel count, ranges decoded from a seek.
@@ -32,6 +34,15 @@ fn err(path: &Path, e: lightair_media::Error) -> MediaError {
 pub struct NativeBackend;
 
 fn open(path: &Path) -> Result<Arc<Media>, MediaError> {
+    // Android: decoders give GPU buffers once this device is known to draw them
+    #[cfg(all(feature = "android", target_os = "android"))]
+    {
+        static ENABLED: std::sync::Once = std::sync::Once::new();
+        ENABLED.call_once(|| {
+            let on = crate::android::enable_decoded_buffers();
+            tracing::info!(on, "decoded pictures stay in hardware buffers");
+        });
+    }
     reader::open(path).map_err(|e| err(path, e))
 }
 
@@ -81,6 +92,8 @@ fn picture_of(frame: &VideoFrame, track: &Track, size: (u32, u32)) -> Option<Pic
             let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
             converted.map(Picture::Texture)
         }
+        #[cfg(all(feature = "android", target_os = "android"))]
+        Pixels::HardwareBuffer(b) => crate::android::decoded(b, &spec).map(Picture::Texture),
         #[allow(unreachable_patterns)]
         _ => None,
     }

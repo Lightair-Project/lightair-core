@@ -29,6 +29,9 @@ stills = ["dep:image", "dep:gif", "dep:objc2-image-io", "dep:objc2-core-graphics
 net = ["dep:rustls", "dep:rustls-platform-verifier", "dep:ureq", "dep:srt-tokio", "dep:tokio", "dep:futures", "dep:socket2", "dep:md-5", "dep:sha2"]
 # Lightair's own ProRes decoder (SMPTE RDD 36), for platforms with no system decoder; on by default
 prores = []
+# Android: the phone's MediaCodec decoders through the NDK (video into AImageReader buffers the
+# GPU samples, AAC); nothing on other targets
+android = ["dep:ndk-sys"]
 
 [dependencies]
 thiserror.workspace = true
@@ -69,6 +72,10 @@ objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = 
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-image-io = { version = "0.3.2", optional = true, default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "ImageIOBase", "objc2-core-graphics"] }
 objc2-core-graphics = { version = "0.3.2", optional = true, default-features = false, features = ["std", "CGImage", "CGBitmapContext", "CGColorSpace", "CGContext"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# AMediaCodec, AImageReader, AHardwareBuffer (the `android` feature)
+ndk-sys = { version = "0.6", optional = true, features = ["media", "nativewindow"] }
 
 [target.'cfg(windows)'.dependencies]
 # Direct3D 11 video decoding (Lightair's own DXVA path) and Media Foundation's decoders

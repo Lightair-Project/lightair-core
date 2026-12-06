@@ -715,6 +715,11 @@ fn gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
             desc.memory_hints = wgpu::MemoryHints::MemoryUsage;
             desc.required_limits.max_non_sampler_bindings = desc.required_limits.max_non_sampler_bindings.min(100_000);
         }
+        // Android: with the Vulkan extensions decoded and camera buffers are drawn with, if it has them
+        #[cfg(target_os = "android")]
+        if let Some(made) = crate::android::open_device(&adapter) {
+            return Ok(made);
+        }
         pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no graphics device: {e}"))
     })
     .clone()
