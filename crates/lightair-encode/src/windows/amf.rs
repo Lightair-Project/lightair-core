@@ -416,6 +416,8 @@ struct Amf {
     ready: VecDeque<Coded>,
     inside: usize,
     drained: bool,
+    /// Coded pictures whose time matched no picture inside (dropped).
+    unmatched: u64,
 }
 
 // AMF's objects are free-threaded; the engine is used from one worker thread.
@@ -445,6 +447,7 @@ pub(crate) fn open(device: &ID3D11Device, adapter: &Adapter, mut plan: Plan) -> 
         ready: VecDeque::new(),
         inside: 0,
         drained: false,
+        unmatched: 0,
     };
     // from here a failure terminates what was made (Drop)
     let r = unsafe {
@@ -584,14 +587,17 @@ impl Amf {
             && p.bframes > 0
             && self.set(pattern, Variant::int(p.bframes as i64))
         {
-            bframes = p.bframes;
             match p.codec {
                 VideoCodec::H264 => {
-                    // the pattern alone leaves the most B-pictures in a row at its default, 0
-                    self.set("MaxConsecutiveBPictures", Variant::int(p.bframes as i64));
-                    self.set("BReferenceEnable", Variant::bool(p.b_pyramid));
+                    // the pattern alone leaves the most B-pictures in a row at its default, 0: an
+                    // encoder that won't take this makes none
+                    if self.set("MaxConsecutiveBPictures", Variant::int(p.bframes as i64)) {
+                        bframes = p.bframes;
+                        self.set("BReferenceEnable", Variant::bool(p.b_pyramid));
+                    }
                 }
                 _ => {
+                    bframes = p.bframes;
                     self.set("Av1MaxConsecutiveBPictures", Variant::int(p.bframes as i64));
                 }
             }
@@ -741,7 +747,14 @@ impl Amf {
         let kind = get_property(buffer, self.names.output_type).and_then(|v| v.as_int());
         release(buffer);
         self.inside = self.inside.saturating_sub(1);
-        let id = self.ids.remove(&pts)?;
+        let Some(id) = self.ids.remove(&pts) else {
+            // a time no picture inside has: the encoder's output times aren't the inputs'
+            self.unmatched += 1;
+            if self.unmatched.is_power_of_two() {
+                tracing::warn!(encoder = %self.name, pts, dropped = self.unmatched, "AMF coded a picture with a time no input had; dropped");
+            }
+            return None;
+        };
         let keyframe = kind == Some(self.names.output_key)
             || (self.plan.codec == VideoCodec::Av1 && tuning::av1_sequence_header(&bytes).is_some());
         Some(Coded { id, data: bytes, keyframe })
