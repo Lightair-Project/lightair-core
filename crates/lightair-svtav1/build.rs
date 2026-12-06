@@ -60,6 +60,13 @@ fn from_lib_dir() -> bool {
     let name = env::var("LIGHTAIR_SVTAV1_LIB_NAME").unwrap_or_else(|_| "SvtAv1Enc".into());
     println!("cargo:rustc-link-search=native={dir}");
     println!("cargo:rustc-link-lib=static={name}");
+    // the library is bundled into this crate when it's built: built again when the file changes
+    for file in [format!("{name}.lib"), format!("lib{name}.a")] {
+        let path = Path::new(&dir).join(file);
+        if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
     // vcpkg builds the encoder's corner detector as a library of its own (`fastfeat`), which
     // the encoder's static library then needs beside it
     let dir = Path::new(&dir);

@@ -99,7 +99,14 @@ impl VideoDecoder for VpxDecoder {
     }
 
     fn send(&mut self, packet: &Packet) -> Result<()> {
-        self.colour_decoder.decode(&packet.data).map_err(|e| Error::Invalid(format!("VP9 packet: {e}")))?;
+        self.colour_decoder.decode(&packet.data).map_err(|e| {
+            // a profile this libvpx wasn't built for (10- and 12-bit need its high bit depth)
+            if e.to_string().contains("Unsupported bitstream profile") {
+                Error::NoDecoder("VP9 at this profile (10- or 12-bit, or 4:4:4)".into())
+            } else {
+                Error::Invalid(format!("VP9 packet: {e}"))
+            }
+        })?;
         let with_alpha = match &packet.alpha {
             Some(alpha) if !alpha.is_empty() => {
                 if self.alpha_decoder.is_none() {

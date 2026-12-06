@@ -25,10 +25,7 @@ pub mod vp9;
 /// A software video decoder for the track, if there is one. (Each decoder adds its codec to the
 /// match.)
 #[allow(clippy::match_single_binding)]
-#[cfg_attr(
-    not(any(feature = "vpx", feature = "av1", feature = "mjpeg", feature = "prores")),
-    allow(unused_variables)
-)]
+#[cfg_attr(not(any(feature = "vpx", feature = "av1", feature = "mjpeg", feature = "prores")), allow(unused_variables))]
 pub fn video_decoder(track: &Track, options: VideoOptions) -> Result<Box<dyn VideoDecoder>> {
     match &track.codec {
         #[cfg(feature = "vpx")]
