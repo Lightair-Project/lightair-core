@@ -583,9 +583,9 @@ pub struct Compositor {
     bgra_out: bool,
     /// iOS, macOS: frames drawn into a wgpu surface on a `CAMetalLayer` the caller shows (a
     /// phone's player) and presented there, not read back; and the format frames are drawn in.
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     layer: Option<wgpu::Surface<'static>>,
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     layer_config: Option<wgpu::SurfaceConfiguration>,
     /// Picture layers blended in linear light into an sRGB target ([`Compositor::new_linear`]).
     linear: bool,
@@ -594,7 +594,7 @@ pub struct Compositor {
     /// The last frame was for a layer or visual that gave no texture to draw into: it wasn't
     /// shown, and the caller should draw it again ([`Compositor::missed`]).
     missed: bool,
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     out_format: wgpu::TextureFormat,
     /// Frames start transparent instead of black (an export that keeps transparency).
     transparent: bool,
@@ -678,7 +678,7 @@ fn base() -> Result<&'static (wgpu::Instance, wgpu::Adapter), String> {
     .map_err(String::clone)
 }
 
-#[cfg(any(target_os = "ios", target_os = "macos", windows))]
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android", windows))]
 fn instance() -> &'static wgpu::Instance {
     &base().expect("an instance is only asked for once a compositor exists").0
 }
@@ -839,14 +839,16 @@ impl Compositor {
     fn new_in(size: (u32, u32), look: Look, bgra: bool, linear: bool, float: bool) -> Result<Compositor, String> {
         let (device, queue) = gpu()?;
         // BGRA where the GPU draws and reads it back; OpenGL ES (which says it can, then reads
-        // BGRA back as zeros) and any that can't: RGBA, the bytes swapped as it's read back
+        // BGRA back as zeros) and any that can't: RGBA, the bytes swapped as it's read back. And
+        // Android, whose surfaces take no BGRA (a player presents into one)
         let wanted = if linear { wgpu::TextureFormat::Bgra8UnormSrgb } else { wgpu::TextureFormat::Bgra8Unorm };
         let swap = bgra
-            && !ADAPTER.get().is_some_and(|a| {
-                let usage = a.get_texture_format_features(wanted).allowed_usages;
-                a.get_info().backend != wgpu::Backend::Gl
-                    && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
-            });
+            && (cfg!(target_os = "android")
+                || !ADAPTER.get().is_some_and(|a| {
+                    let usage = a.get_texture_format_features(wanted).allowed_usages;
+                    a.get_info().backend != wgpu::Backend::Gl
+                        && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
+                }));
         let out_format = match (bgra && !swap, linear) {
             _ if float => wgpu::TextureFormat::Rgba16Float,
             (true, false) => wgpu::TextureFormat::Bgra8Unorm,
@@ -1013,14 +1015,14 @@ impl Compositor {
             visual_config: None,
             #[cfg(windows)]
             bgra_out: bgra,
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             layer: None,
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             layer_config: None,
             missed: false,
             linear,
             swap,
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             out_format,
             transparent: false,
         };
@@ -1447,25 +1449,38 @@ impl Compositor {
         self.surface.as_ref()?.frame()
     }
 
-    /// iOS, macOS: draws frames into `layer` (a `CAMetalLayer*` the caller keeps alive and shows)
-    /// and presents them there instead of reading them back; [`Compositor::layers`] then returns
+    /// iOS, macOS, Android: draws frames into `layer` (a `CAMetalLayer*`, or an `ANativeWindow*`
+    /// on Android, the caller keeps alive and shows) and presents them there instead of reading
+    /// them back; [`Compositor::layers`] then returns
     /// nothing. The layer's drawable is the compositor's size, in its format.
     ///
     /// # Safety
-    /// `layer` must be a valid `CAMetalLayer` for as long as this compositor draws into it.
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    /// `layer` must be a valid `CAMetalLayer` (`ANativeWindow`) for as long as this compositor
+    /// draws into it.
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pub unsafe fn attach_layer(&mut self, layer: *mut std::ffi::c_void) -> bool {
         if layer.is_null() {
             return false;
         }
-        let surface =
-            match unsafe { instance().create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)) } {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(%e, "the player's layer");
-                    return false;
-                }
-            };
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer);
+        // Android: an `ANativeWindow*` (a SurfaceView's), the caller's reference
+        #[cfg(target_os = "android")]
+        let target = {
+            use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
+            let Some(window) = std::ptr::NonNull::new(layer) else { return false };
+            wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
+                raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window)),
+            }
+        };
+        let surface = match unsafe { instance().create_surface_unsafe(target) } {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(%e, "the player's layer");
+                return false;
+            }
+        };
         let Some(adapter) = ADAPTER.get() else { return false };
         let caps = surface.get_capabilities(adapter);
         if !caps.formats.contains(&self.out_format) {
@@ -1496,7 +1511,7 @@ impl Compositor {
     }
 
     /// iOS, macOS: back to reading frames back.
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pub fn detach_layer(&mut self) {
         self.layer = None;
         self.layer_config = None;
@@ -1510,7 +1525,7 @@ impl Compositor {
     }
 
     /// iOS, macOS: whether frames are presented into a layer.
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     pub fn presents_into_layer(&self) -> bool {
         self.layer.is_some()
     }
@@ -1615,12 +1630,12 @@ impl Compositor {
 
     fn draw(&mut self, draws: Vec<Draw>) -> Vec<u8> {
         // a layer's drawable, when frames are presented into one
-        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         let drawable = match (&self.layer, &self.layer_config) {
             (Some(s), Some(c)) if !self.keep => acquire(s, &self.device, c),
             _ => None,
         };
-        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         {
             self.missed = !self.keep && self.layer.is_some() && drawable.is_none();
         }
@@ -1630,7 +1645,7 @@ impl Compositor {
             (None, Some(s)) if !self.keep => s.texture.create_view(&Default::default()),
             (None, _) => self.target.create_view(&Default::default()),
         };
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let view = match &drawable {
             Some(d) => d.texture.create_view(&Default::default()),
             None => self.target.create_view(&Default::default()),
@@ -1649,7 +1664,7 @@ impl Compositor {
             Some(frame) => frame.texture.create_view(&Default::default()),
             None => self.target.create_view(&Default::default()),
         };
-        #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", windows)))]
         let view = self.target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // a layer with a blend mode reads what's under it: the frame is drawn apart (`work`),
@@ -1791,10 +1806,11 @@ impl Compositor {
                 p.draw(0..6, 0..1);
             }
         }
-        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         if let Some(d) = drawable {
             self.queue.submit([encoder.finish()]);
             self.queue.present(d);
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
             self.release_held();
             return Vec::new();
         }
@@ -1866,7 +1882,7 @@ impl Compositor {
 
 /// Configures `surface`, false when it can't be now (the GPU too busy to wait for, a layer
 /// gone): an error caught here, not wgpu's panic.
-#[cfg(any(target_os = "ios", target_os = "macos", windows))]
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android", windows))]
 fn configure(surface: &wgpu::Surface<'static>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> bool {
     // a GPU busy with other work (an export drawing) can time out the wait a configure makes:
     // what's queued is let finish, and it's tried again, a little longer each time
@@ -1897,7 +1913,7 @@ fn configure(surface: &wgpu::Surface<'static>, device: &wgpu::Device, config: &w
 /// quietly: the screen would keep the one before (as when a clip's first effect is added, its
 /// passes built while the layer waits). So it asks again after a timeout, and reconfigures and
 /// asks again when the surface is outdated; `None` only when there's still none.
-#[cfg(any(target_os = "ios", target_os = "macos", windows))]
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "android", windows))]
 fn acquire(
     surface: &wgpu::Surface<'static>,
     device: &wgpu::Device,
