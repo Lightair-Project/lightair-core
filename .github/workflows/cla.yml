@@ -1,6 +1,6 @@
-# The contributor licence agreement (docs/CLA.md): a pull request's authors sign it once, by a
-# comment, for Lightair Core and Lightair both. Signatures are kept in this repository's
-# cla-signatures branch, which the desktop's own check reads and writes too.
+# The contributor licence agreement (docs/CLA.md): a pull request's authors sign it once in this
+# repository, by a comment. Signatures are kept in this repository's cla-signatures branch (the
+# desktop repository keeps its own).
 # GitHub blocks pull_request_target on public repositories unless an Actions policy allows it:
 # this repository's policy "CLA bot: pull_request_target for cla.yml only" (Settings › Actions ›
 # Policies) allows it, and issue_comment, for this workflow alone. The action runs no code from
