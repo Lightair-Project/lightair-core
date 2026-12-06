@@ -1353,6 +1353,17 @@ impl Engine for Nvenc {
 
 impl Drop for Nvenc {
     fn drop(&mut self) {
+        // given up with pictures still inside (B-frames waiting for their reference: an export
+        // cancelled): the stream finished and its pictures thrown away first, or unmapping their
+        // textures waits for the GPU forever
+        if !self.queue.is_empty() && self.drain().is_ok() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !self.queue.is_empty() && std::time::Instant::now() < deadline {
+                if self.collect(50).is_err() {
+                    break;
+                }
+            }
+        }
         let api = self.api;
         let ids: Vec<u64> = self.mapped.keys().copied().collect();
         for id in ids {
