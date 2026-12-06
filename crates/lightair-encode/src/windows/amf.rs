@@ -257,6 +257,8 @@ struct Names {
     /// Where the encoder writes its parameter sets.
     header_mode: Option<(&'static str, bool)>,
     b_pattern: Option<&'static str>,
+    /// How long `QueryOutput` blocks waiting for a picture (ms).
+    query_timeout: &'static str,
 }
 
 const H264: Names = Names {
@@ -298,6 +300,7 @@ const H264: Names = Names {
     // parameter sets every GOP (a count of frames)
     header_mode: Some(("HeaderInsertionSpacing", false)),
     b_pattern: Some("BPicturesPattern"),
+    query_timeout: "QueryTimeout",
 };
 
 const HEVC: Names = Names {
@@ -339,6 +342,7 @@ const HEVC: Names = Names {
     // IDR-aligned headers
     header_mode: Some(("HevcHeaderInsertionMode", true)),
     b_pattern: None,
+    query_timeout: "HevcQueryTimeout",
 };
 
 const AV1: Names = Names {
@@ -380,6 +384,7 @@ const AV1: Names = Names {
     // the sequence header with every key frame
     header_mode: Some(("Av1HeaderInsertionMode", true)),
     b_pattern: Some("Av1BPicturesPattern"),
+    query_timeout: "Av1QueryTimeout",
 };
 
 fn names(codec: VideoCodec) -> Option<&'static Names> {
@@ -530,6 +535,10 @@ impl Amf {
             // an older runtime without the high-quality usage: transcoding's
             self.require(n.usage, Variant::int(0))?;
         }
+        // QueryOutput returns at once when no picture is ready: the worker polls it itself, and
+        // the high-quality usages' own default (50 ms) held each picture that long, so live
+        // encodes kept up with about 18 frames a second
+        self.set(n.query_timeout, Variant::int(0));
         let profile = match p.codec {
             VideoCodec::H264 => match p.h264_profile {
                 H264Profile::Baseline => 66,
