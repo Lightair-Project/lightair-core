@@ -18,6 +18,7 @@ use lightair_render::exporter::{Container, ExportSettings, PRESETS, Rate, VideoC
 use crate::lightair::Res;
 use crate::paths::video::{gif_quality, gif_references, scale_linear};
 use crate::paths::{av, run_ff, s, size_mb, work_dir};
+use crate::platform;
 use crate::proc::{self, Meas, self_cpu_ms, self_rss_mb};
 
 fn e<T: std::fmt::Display>(x: T) -> String {
@@ -172,15 +173,7 @@ fn quality_of(path: &Path, reference: &Path, size: (u32, u32)) -> Option<Quality
     let dis = work_dir().join("export_lightair_dis.yuv");
     raw_yuv(path, &dis).ok()?;
     let json = work_dir().join("export_lightair_vmaf.json");
-    let ok = std::process::Command::new("vmaf")
-        .args(["--reference", &s(reference), "--distorted", &s(&dis), "--width", &size.0.to_string()])
-        .args(["--height", &size.1.to_string(), "--pixel_format", "420", "--bitdepth", "8"])
-        .args(["--model", "version=vmaf_v0.6.1", "--feature", "psnr", "--feature", "float_ssim"])
-        .args(["--threads", "4", "--json", "--output", &s(&json)])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let ok = proc::vmaf_json(reference, &dis, size, &["psnr", "float_ssim"], &json);
     let j = ok
         .then(|| std::fs::read(&json).ok())
         .flatten()
@@ -292,18 +285,14 @@ pub fn export_meas(preset: &str, out: &Path) -> Res<Meas> {
     let quiet = |p: ExportSettings| ExportSettings { audio: None, size: None, fps: None, ..p };
     // (settings, today's encoder arguments without their quality)
     let (settings, today): (ExportSettings, Vec<&str>) = match preset {
-        "H.264" => (
-            quiet(PRESETS[0].2),
-            vec!["-c:v", "h264_videotoolbox", "-pix_fmt", "yuv420p", "-profile:v", "high", "-g", "60"],
-        ),
+        "H.264" => (quiet(PRESETS[0].2), platform::EXPORT_H264_NO_RATE.to_vec()),
         "HEVC Main10" => (
             ExportSettings { video: VideoCodec::Hevc, ten_bit: true, rate: Rate::Quality(70), ..quiet(PRESETS[0].2) },
-            vec!["-c:v", "hevc_videotoolbox", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-g", "60"],
+            platform::EXPORT_HEVC10_NO_RATE.to_vec(),
         ),
-        "ProRes 422 HQ" => (
-            ExportSettings { container: Container::Mov, ..quiet(PRESETS[4].2) },
-            vec!["-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le"],
-        ),
+        "ProRes 422 HQ" => {
+            (ExportSettings { container: Container::Mov, ..quiet(PRESETS[4].2) }, platform::EXPORT_PRORES.to_vec())
+        }
         p => return Err(format!("no Lightair preset for {p}")),
     };
     let mut m = encode(&settings, (W, H), 30, &textures, TOTAL, out)?;

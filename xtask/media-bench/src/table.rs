@@ -169,7 +169,16 @@ pub fn markdown(rows: &[Value]) -> String {
 }
 
 /// Today's date, `YYYY-MM-DD`, local time.
+#[cfg(not(windows))]
 pub fn today() -> String {
     let out = std::process::Command::new("date").arg("+%F").output();
     out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+/// Today's date, `YYYY-MM-DD`, local time.
+#[cfg(windows)]
+pub fn today() -> String {
+    // SAFETY: no arguments; it returns the local time by value
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
 }

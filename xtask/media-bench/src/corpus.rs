@@ -1,8 +1,15 @@
 //! The corpus (plan §12): short files made with FFmpeg run as a program, and by this tool's own
 //! code where a file needs exact content (colour bars, EXIF rotation, truncation). Lives in
-//! `~/Library/Caches/lightair-media-corpus/`, never in a repo.
+//! `~/Library/Caches/lightair-media-corpus/` on macOS and `%LOCALAPPDATA%\lightair-media-corpus\`
+//! on Windows, never in a repo.
+//!
+//! The same files on both: what macOS encodes with VideoToolbox, Windows encodes in software
+//! (`libx265` for HEVC, `prores_ks` for ProRes) with the same names, sizes, lengths, rates and
+//! tags. HEVC with alpha and the HEIC still have no encoder on Windows: they're left out there,
+//! and the rows that use them say the file is missing.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 use anyhow::Result;
@@ -10,9 +17,39 @@ use serde_json::json;
 
 use crate::proc::{self, ffmpeg_owned, run_ok};
 
+#[cfg(not(windows))]
 pub fn dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("Library/Caches/lightair-media-corpus")
+}
+
+#[cfg(windows)]
+pub fn dir() -> PathBuf {
+    let local = std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into());
+    PathBuf::from(local).join("lightair-media-corpus")
+}
+
+/// The HEVC encoder arguments for an 8-bit (`main`) or 10-bit (`main10`) file at a bitrate:
+/// VideoToolbox on macOS.
+#[cfg(not(windows))]
+fn hevc(bitrate: &str, ten_bit: bool) -> Vec<String> {
+    if ten_bit {
+        s(&["-c:v", "hevc_videotoolbox", "-b:v", bitrate, "-pix_fmt", "p010le", "-profile:v", "main10"])
+    } else {
+        s(&["-c:v", "hevc_videotoolbox", "-b:v", bitrate, "-pix_fmt", "yuv420p"])
+    }
+}
+
+/// The HEVC encoder arguments: `libx265` on Windows (its quick preset; 10-bit as planar
+/// `yuv420p10le`, the software form of `p010le`).
+#[cfg(windows)]
+fn hevc(bitrate: &str, ten_bit: bool) -> Vec<String> {
+    let base = s(&["-c:v", "libx265", "-preset", "veryfast", "-x265-params", "log-level=error", "-b:v", bitrate]);
+    if ten_bit {
+        cat(&[base, s(&["-pix_fmt", "yuv420p10le", "-profile:v", "main10"])])
+    } else {
+        cat(&[base, s(&["-pix_fmt", "yuv420p"])])
+    }
 }
 
 type Make = Box<dyn Fn(&Path, &Path) -> Result<()>>;
@@ -181,19 +218,8 @@ fn items() -> Vec<Item> {
         || {
             cat(&[
                 video("3840x2160", 60, 3),
-                s(&[
-                    "-c:v",
-                    "hevc_videotoolbox",
-                    "-b:v",
-                    "40M",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-tag:v",
-                    "hvc1",
-                    "-an",
-                    "-movflags",
-                    "+faststart",
-                ]),
+                hevc("40M", false),
+                s(&["-tag:v", "hvc1", "-an", "-movflags", "+faststart"]),
             ])
         },
     ));
@@ -205,21 +231,8 @@ fn items() -> Vec<Item> {
         || {
             cat(&[
                 video("3840x2160", 60, 3),
-                s(&[
-                    "-c:v",
-                    "hevc_videotoolbox",
-                    "-b:v",
-                    "50M",
-                    "-pix_fmt",
-                    "p010le",
-                    "-profile:v",
-                    "main10",
-                    "-tag:v",
-                    "hvc1",
-                    "-an",
-                    "-movflags",
-                    "+faststart",
-                ]),
+                hevc("50M", true),
+                s(&["-tag:v", "hvc1", "-an", "-movflags", "+faststart"]),
             ])
         },
     ));
@@ -255,13 +268,19 @@ fn items() -> Vec<Item> {
         false,
         |_, out| {
             let base = cat(&[video("3840x2160", 60, 2)]);
-            let hw = cat(&[
-                base.clone(),
-                s(&["-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le", "-an"]),
-            ]);
-            ff(hw, out).or_else(|_| {
-                ff(cat(&[base, s(&["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-an"])]), out)
-            })
+            let soft =
+                || cat(&[base.clone(), s(&["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-an"])]);
+            // VideoToolbox's ProRes encoder where there is one, else the software encoder
+            #[cfg(not(windows))]
+            {
+                let hw = cat(&[
+                    base.clone(),
+                    s(&["-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le", "-an"]),
+                ]);
+                ff(hw, out).or_else(|_| ff(soft(), out))
+            }
+            #[cfg(windows)]
+            ff(soft(), out)
         },
     ));
     let alpha_src = || {
@@ -284,6 +303,8 @@ fn items() -> Vec<Item> {
             ])
         },
     ));
+    // VideoToolbox's alpha HEVC encoder has no counterpart on Windows
+    #[cfg(not(windows))]
     v.push(simple(
         "hevc_alpha.mov",
         "HEVC with alpha (VideoToolbox)",
@@ -519,7 +540,7 @@ fn items() -> Vec<Item> {
         v.push(simple(name, if trc == "smpte2084" { "HDR10 (PQ, BT.2020) HEVC Main10 1080p30" } else { "HLG (BT.2020) HEVC Main10 1080p30" }, &["probe", "decode", "colour", "hdr"], false, move || {
             cat(&[
                 video("1920x1080", 30, 3),
-                s(&["-vf", &format!("format=yuv420p10le,setparams=range=tv:color_primaries={prim}:color_trc={trc}:colorspace=bt2020nc"), "-c:v", "hevc_videotoolbox", "-b:v", "20M", "-pix_fmt", "p010le", "-profile:v", "main10", "-tag:v", "hvc1"]),
+                s(&["-vf", &format!("format=yuv420p10le,setparams=range=tv:color_primaries={prim}:color_trc={trc}:colorspace=bt2020nc")]), hevc("20M", true), s(&["-tag:v", "hvc1"]),
                 s(&["-color_primaries", prim, "-color_trc", trc, "-colorspace", "bt2020nc", "-color_range", "tv", "-an", "-movflags", "+faststart"]),
             ])
         }));
@@ -803,6 +824,8 @@ fn items() -> Vec<Item> {
     v.push(simple("anim.gif", "Animated GIF 320x180, 20 frames", &["still", "gif"], true, || {
         s(&["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=2", "-frames:v", "20"])
     }));
+    // made with macOS's image tool; Windows has no HEIC encoder to make it with
+    #[cfg(not(windows))]
     v.push(item("still.heic", "HEIC still (made with sips)", &["still"], true, |dir, out| {
         let png = dir.join("still.png");
         let mut c = Command::new("/usr/bin/sips");
@@ -879,5 +902,5 @@ pub fn path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn has_ffmpeg() -> bool {
-    Path::new(proc::FFMPEG).exists()
+    Path::new(proc::ffmpeg_bin()).exists()
 }

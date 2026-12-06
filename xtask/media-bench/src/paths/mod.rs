@@ -1,7 +1,8 @@
 //! The §3.3 paths: each section times Lightair's side and FFmpeg's two ways on the same files.
-//! FFmpeg "best" is its best settings for the job (`-hwaccel videotoolbox`, `-threads 0`, no
-//! output conversion, minimal probe flags); "today" is Lightair's current command lines
-//! (`lightair-render/src/media.rs`, `sound.rs`, `exporter.rs`).
+//! FFmpeg "best" is its best settings for the job (`-hwaccel videotoolbox` on macOS, `d3d11va`
+//! on Windows, as `crate::platform` sets; `-threads 0`, no output conversion, minimal probe
+//! flags); "today" is Lightair's current command lines (`lightair-render/src/media.rs`,
+//! `sound.rs`, `exporter.rs`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,7 +110,7 @@ pub fn ff_median(args: &[String], n: usize) -> Result<Meas> {
 }
 
 pub fn ffprobe_json(path: &Path, args: &[&str]) -> Result<Value> {
-    let mut c = Command::new(proc::FFPROBE);
+    let mut c = Command::new(proc::ffprobe_bin());
     c.args(["-v", "error"]).args(args).args(["-of", "json"]).arg(path);
     let out = proc::capture(c)?;
     Ok(serde_json::from_slice(&out)?)
@@ -151,7 +152,7 @@ pub fn vinfo(path: &Path) -> Result<VInfo> {
 
 /// Presentation times (seconds) of every video frame, sorted.
 pub fn frame_times(path: &Path) -> Result<Vec<f64>> {
-    let mut c = Command::new(proc::FFPROBE);
+    let mut c = Command::new(proc::ffprobe_bin());
     c.args([
         "-v",
         "error",

@@ -1,6 +1,7 @@
 //! `cargo xtask media-bench [corpus|run|table] [--only <path>] [--quick]`
 //!
-//! - `corpus [--quick] [--force]`: makes the corpus in `~/Library/Caches/lightair-media-corpus/`.
+//! - `corpus [--quick] [--force]`: makes the corpus in `~/Library/Caches/lightair-media-corpus/`
+//!   (macOS) or `%LOCALAPPDATA%\lightair-media-corpus\` (Windows).
 //! - `run [--only <path>] [--quick]`: times each §3.3 path (Lightair, FFmpeg's best settings,
 //!   FFmpeg as Lightair runs it today), prints the table and writes `results-<date>.json`.
 //! - `table`: prints the latest results as the Markdown table for the plan.
@@ -15,6 +16,7 @@ mod lightair;
 mod lightair_real;
 mod metrics;
 mod paths;
+mod platform;
 mod proc;
 mod table;
 
@@ -28,6 +30,35 @@ fn sh(cmd: &str, args: &[&str]) -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// The machine the results were measured on.
+#[cfg(not(windows))]
+fn machine() -> Value {
+    json!({
+        "cpu": sh("sysctl", &["-n", "machdep.cpu.brand_string"]),
+        "macos": sh("sw_vers", &["-productVersion"]),
+        "ffmpeg": sh(proc::ffmpeg_bin(), &["-version"]).lines().next().unwrap_or("").to_string(),
+    })
+}
+
+/// The machine the results were measured on: the processor's name from the registry, the
+/// graphics cards and the Windows version.
+#[cfg(windows)]
+fn machine() -> Value {
+    let reg =
+        sh("reg", &["query", r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "/v", "ProcessorNameString"]);
+    let cpu = reg.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+    let gpu = sh("powershell", &["-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name -join ' + '"]);
+    // "Microsoft Windows [Version 10.0.26100.1234]"
+    let ver = sh("cmd", &["/c", "ver"]);
+    let ver = ver.rsplit_once("Version ").map_or(ver.as_str(), |(_, v)| v.trim_end_matches(']')).to_string();
+    json!({
+        "cpu": cpu,
+        "gpu": gpu,
+        "windows": ver,
+        "ffmpeg": sh(proc::ffmpeg_bin(), &["-version"]).lines().next().unwrap_or("").to_string(),
+    })
 }
 
 fn latest_results() -> Option<std::path::PathBuf> {
@@ -45,10 +76,14 @@ fn latest_results() -> Option<std::path::PathBuf> {
 
 fn print_table(v: &Value) {
     let m = &v["machine"];
+    // results made on Windows name the OS and the graphics cards under their own keys
+    let os = match m["windows"].as_str() {
+        Some(w) => format!("{}, Windows {w}", m["gpu"].as_str().unwrap_or("?")),
+        None => format!("macOS {}", m["macos"].as_str().unwrap_or("?")),
+    };
     println!(
-        "Machine: {}, macOS {}, {}; date {}.",
+        "Machine: {}, {os}, {}; date {}.",
         m["cpu"].as_str().unwrap_or("?"),
-        m["macos"].as_str().unwrap_or("?"),
         m["ffmpeg"].as_str().unwrap_or("?"),
         v["date"].as_str().unwrap_or("?")
     );
@@ -65,7 +100,7 @@ fn main() -> anyhow::Result<()> {
     let only = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).cloned();
     match args.first().map(String::as_str) {
         Some("corpus") => {
-            anyhow::ensure!(corpus::has_ffmpeg(), "{} not found", proc::FFMPEG);
+            anyhow::ensure!(corpus::has_ffmpeg(), "{} not found", proc::ffmpeg_bin());
             corpus::make(flag("--quick"), flag("--force"))
         }
         Some("table") => {
@@ -75,7 +110,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some("run") => {
-            anyhow::ensure!(corpus::has_ffmpeg(), "{} not found", proc::FFMPEG);
+            anyhow::ensure!(corpus::has_ffmpeg(), "{} not found", proc::ffmpeg_bin());
             anyhow::ensure!(
                 corpus::dir().join("manifest.json").exists(),
                 "no corpus: run `cargo xtask media-bench corpus` first"
@@ -102,11 +137,7 @@ fn main() -> anyhow::Result<()> {
             let v = json!({
                 "date": table::today(),
                 "quick": ctx.quick,
-                "machine": {
-                    "cpu": sh("sysctl", &["-n", "machdep.cpu.brand_string"]),
-                    "macos": sh("sw_vers", &["-productVersion"]),
-                    "ffmpeg": sh(proc::FFMPEG, &["-version"]).lines().next().unwrap_or("").to_string(),
-                },
+                "machine": machine(),
                 "lightair_linked": cfg!(feature = "lightair"),
                 "rows": rows_json,
             });

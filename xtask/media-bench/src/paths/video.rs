@@ -10,6 +10,7 @@ use super::*;
 use crate::colour_ref::{self, Signal, Spec};
 use crate::lightair;
 use crate::metrics;
+use crate::platform;
 use crate::table::Verdict;
 
 fn today_scale(v: &VInfo) -> String {
@@ -59,12 +60,11 @@ pub fn decode(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             a.extend(av(&["-i", &s(&p), "-an", "-f", "null", "-"]));
             a
         };
+        let (hw_threads, hw_gpu) =
+            (format!("{}, threads auto", platform::DECODER), format!("{}, frames stay on the GPU", platform::DECODER));
         let variants = [
-            ("VideoToolbox, threads auto", null(&["-hwaccel", "videotoolbox", "-threads", "0"])),
-            (
-                "VideoToolbox, frames stay on the GPU",
-                null(&["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]),
-            ),
+            (hw_threads.as_str(), null(&["-hwaccel", platform::HWACCEL, "-threads", "0"])),
+            (hw_gpu.as_str(), null(&["-hwaccel", platform::HWACCEL, "-hwaccel_output_format", platform::GPU_FRAMES])),
             ("software, threads auto", null(&["-threads", "0"])),
         ];
         let today = av(&[
@@ -102,7 +102,7 @@ pub fn playback(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
         let expected = (secs * v.fps).round() as u64;
         let mut r = Row::new("playback", "Playback CPU at real time", name, "real time, no drops, <= 1/2 today's CPU");
         let t = format!("{secs}");
-        let best = av(&["-re", "-hwaccel", "videotoolbox", "-t", &t, "-i", &s(&p), "-an", "-f", "null", "-"]);
+        let best = av(&["-re", "-hwaccel", platform::HWACCEL, "-t", &t, "-i", &s(&p), "-an", "-f", "null", "-"]);
         let today = av(&[
             "-re",
             "-hwaccel",
@@ -147,6 +147,18 @@ const SCRUB: (u32, u32) = (480, 270);
 /// Two frames are the same when their times agree to this (the first frame of an edit that
 /// starts inside a frame is shown from time 0 though it began a little earlier).
 const AVF_TOLERANCE_MS: f64 = 2.0;
+
+/// The scrub row's note when the AVFoundation oracle didn't answer, and what its exact-frame
+/// count is against. Off macOS there is no AVFoundation: the count falls back to FFmpeg's frame
+/// numbers, checked by the luma planes.
+#[cfg(target_os = "macos")]
+const AVF_MISSING: &str = "; AVFoundation oracle not available";
+#[cfg(not(target_os = "macos"))]
+const AVF_MISSING: &str = "; AVFoundation oracle not available on this platform (macOS only)";
+#[cfg(target_os = "macos")]
+const EXACT_AGAINST: &str = "against AVFoundation, the OS";
+#[cfg(not(target_os = "macos"))]
+const EXACT_AGAINST: &str = "against FFmpeg's frame numbers, AVFoundation being macOS only";
 
 pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
     for name in [
@@ -222,7 +234,7 @@ pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
                 a.extend(av(&["-ss", &ss, "-i", &s(&p), "-frames:v", "1", "-f", "null", "-"]));
                 a
             };
-            best_vt.push(run_ff(best(&["-hwaccel", "videotoolbox", "-threads", "0"]), Options::default())?.0);
+            best_vt.push(run_ff(best(&["-hwaccel", platform::HWACCEL, "-threads", "0"]), Options::default())?.0);
             best_sw.push(run_ff(best(&["-threads", "0"]), Options::default())?.0);
         }
         let summarise = |runs: &[Meas], extra: String| {
@@ -243,7 +255,7 @@ pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             format!("; exact frame {exact}/{} (worst PSNR {worst:.1} dB)", picks.len()),
         ));
         let (mv, ms) = (median_of(best_vt.clone()).wall_ms, median_of(best_sw.clone()).wall_ms);
-        let (runs, label) = if mv < ms { (best_vt, "VideoToolbox") } else { (best_sw, "software, threads auto") };
+        let (runs, label) = if mv < ms { (best_vt, platform::DECODER) } else { (best_sw, "software, threads auto") };
         r.best = Cell::Meas(summarise(&runs, format!("; {label}; exactness not checked")));
         match lightair::scrub(&p, &at_ms, &times, SCRUB) {
             Ok(res) => {
@@ -318,7 +330,7 @@ pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
                             picks.len()
                         );
                     }
-                    None => avf_note = "; AVFoundation oracle not available".to_string(),
+                    None => avf_note = AVF_MISSING.to_string(),
                 }
                 if worst_y < 40.0 && matches_os == Some(picks.len()) {
                     off_by.push_str("; matches the OS (AVFoundation); FFmpeg differs by its edit-list handling");
@@ -334,7 +346,7 @@ pub fn scrub(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
                 r.lightair = Cell::Meas(summarise(
                     &cold,
                     format!(
-                        "; picture ready (a GPU picture counts), cold; exact frame {exact}/{} (against AVFoundation, the OS; FFmpeg's frame number {by_index}/{}, luma plane against FFmpeg's frame worst {worst_y:.0} dB{off_by}{avf_note}); the same seek again {med_cached:.3} ms (a frame is {frame_ms:.1} ms); as RGBA at {}x{} through the Editor's frame_at: median {med_rgba:.0} ms",
+                        "; picture ready (a GPU picture counts), cold; exact frame {exact}/{} ({EXACT_AGAINST}; FFmpeg's frame number {by_index}/{}, luma plane against FFmpeg's frame worst {worst_y:.0} dB{off_by}{avf_note}); the same seek again {med_cached:.3} ms (a frame is {frame_ms:.1} ms); as RGBA at {}x{} through the Editor's frame_at: median {med_rgba:.0} ms",
                         picks.len(),
                         picks.len(),
                         SCRUB.0,
@@ -368,35 +380,12 @@ pub fn filmstrip(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
     Ok(())
 }
 
-/// VMAF (the `vmaf` tool), when it's there, between two raw yuv420p files of the same size.
+/// VMAF (the `vmaf` tool, else FFmpeg's libvmaf), between two raw yuv420p files of the same
+/// size.
 pub fn vmaf(reference: &Path, distorted: &Path, w: u32, h: u32) -> Option<f64> {
     let out = work_dir().join("vmaf.json");
-    let mut c = Command::new("vmaf");
-    c.args([
-        "--reference",
-        &s(reference),
-        "--distorted",
-        &s(distorted),
-        "--width",
-        &w.to_string(),
-        "--height",
-        &h.to_string(),
-    ])
-    .args([
-        "--pixel_format",
-        "420",
-        "--bitdepth",
-        "8",
-        "--model",
-        "version=vmaf_v0.6.1",
-        "--threads",
-        "4",
-        "--json",
-        "--output",
-        &s(&out),
-    ]);
-    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    if !c.status().ok()?.success() {
+    let _ = std::fs::remove_file(&out);
+    if !crate::proc::vmaf_json(reference, distorted, (w, h), &[], &out) {
         return None;
     }
     let v: Value = serde_json::from_slice(&std::fs::read(&out).ok()?).ok()?;
@@ -447,14 +436,14 @@ pub fn proxy(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             name,
             ">= 2x faster than today; tagged, real 10-bit if the source is",
         );
-        let enc = ["-c:v", "h264_videotoolbox", "-b:v", "4000k", "-pix_fmt", "yuv420p", "-g", "15"];
+        let enc = platform::PROXY_H264;
         let scale = "scale=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2";
         let (out_t, out_b) = (wd.join("proxy_today.mp4"), wd.join("proxy_best.mp4"));
         let mut today = av(&["-y", "-hwaccel", "auto", "-i", &s(&p), "-an", "-vf", scale]);
-        today.extend(av(&enc));
+        today.extend(av(enc));
         today.extend(av(&["-progress", "pipe:1", "-nostats", &s(&out_t)]));
-        let mut best = av(&["-y", "-hwaccel", "videotoolbox", "-threads", "0", "-i", &s(&p), "-an", "-vf", scale]);
-        best.extend(av(&enc));
+        let mut best = av(&["-y", "-hwaccel", platform::HWACCEL, "-threads", "0", "-i", &s(&p), "-an", "-vf", scale]);
+        best.extend(av(enc));
         best.push(s(&out_b));
         let mut mt = run_ff(today, Options::default())?.0;
         let mut mb = run_ff(best, Options::default())?.0;
@@ -505,27 +494,9 @@ pub fn export(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
     std::fs::write(&ref_yuv, gen_frames("yuv420p", &size, nframes)?)?;
     // (id, input format of the best path, its frame bytes, encoder arguments, container)
     let presets: [(&str, &str, usize, Vec<String>, &str); 3] = [
-        (
-            "H.264",
-            "nv12",
-            w * h * 3 / 2,
-            av(&["-c:v", "h264_videotoolbox", "-pix_fmt", "yuv420p", "-profile:v", "high", "-q:v", "76", "-g", "60"]),
-            "mp4",
-        ),
-        (
-            "HEVC Main10",
-            "p010le",
-            w * h * 3,
-            av(&["-c:v", "hevc_videotoolbox", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-q:v", "76", "-g", "60"]),
-            "mp4",
-        ),
-        (
-            "ProRes 422 HQ",
-            "p210le",
-            w * h * 4,
-            av(&["-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le"]),
-            "mov",
-        ),
+        ("H.264", "nv12", w * h * 3 / 2, av(platform::EXPORT_H264), "mp4"),
+        ("HEVC Main10", "p010le", w * h * 3, av(platform::EXPORT_HEVC10), "mp4"),
+        ("ProRes 422 HQ", platform::PRORES_INPUT, w * h * 4, av(platform::EXPORT_PRORES), "mov"),
     ];
     for (label, in_pix, in_bytes, vargs, ext) in presets {
         let mut r = Row::new(
@@ -993,18 +964,19 @@ pub fn correctness(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
         };
         let sw = hash("none")?;
         // a hardware decode FFmpeg can't do for this codec is just left out
-        let vt = hash("videotoolbox").ok();
+        let vt = hash(platform::HWACCEL).ok();
+        let hw = platform::DECODER;
         let mut r = Row::new("correct", "Decode correctness (YUV hash)", name, "identical to FFmpeg's software decode");
         r.best = Cell::Text(match &vt {
-            Some(v) => format!("VideoToolbox {v}"),
-            None => "no VideoToolbox decode for this file".into(),
+            Some(v) => format!("{hw} {v}"),
+            None => format!("no {hw} decode for this file"),
         });
         r.today = Cell::Text(format!(
             "software {sw}{}",
             match &vt {
-                Some(v) if *v == sw => " (VideoToolbox identical)",
-                Some(_) => " (VideoToolbox DIFFERS)",
-                None => "",
+                Some(v) if *v == sw => format!(" ({hw} identical)"),
+                Some(_) => format!(" ({hw} DIFFERS)"),
+                None => String::new(),
             }
         ));
         let soft = lightair::decode_hash_soft(&p);
@@ -1060,13 +1032,13 @@ pub fn correctness(ctx: &Ctx, rows: &mut Vec<Row>) -> Result<()> {
             "prores_422hq_1080p30.mov",
             &format!("every plane >= {PRORES_MIN_DB:.0} dB (ProRes is not bit-exact by its specification)"),
         );
-        let (vt_text, _) = plane_psnr_text(&raw("videotoolbox")?, &reference, w, h);
-        r.best = Cell::Text(format!("FFmpeg's VideoToolbox: {vt_text}"));
+        let (vt_text, _) = plane_psnr_text(&raw(platform::HWACCEL)?, &reference, w, h);
+        r.best = Cell::Text(format!("{}: {vt_text}", platform::PRORES_HW));
         r.today = Cell::Text(format!("software decode is the reference ({PRORES_FRAMES} frames)"));
         let mut parts = Vec::new();
         let mut all = true;
         let mut any = false;
-        for (label, soft) in [("the reader's decoder (VideoToolbox)", false), ("Lightair's software decoder", true)] {
+        for (label, soft) in [(platform::PRORES_READER, false), ("Lightair's software decoder", true)] {
             match lightair::decode_raw(&p, soft, PRORES_FRAMES) {
                 Ok(got) => {
                     let (t, ok) = plane_psnr_text(&got, &reference, w, h);

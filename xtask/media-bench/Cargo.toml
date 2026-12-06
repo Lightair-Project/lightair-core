@@ -13,10 +13,22 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
-libc = "0.2"
 lightair-media = { workspace = true, optional = true }
 lightair-render = { workspace = true, optional = true, features = ["export"] }
 sha2 = { version = "0.10", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# the kernel's accounting of each measured child (`wait4`, `getrusage`)
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# each measured child's CPU time and peak working set, from its process handle
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
 
 [features]
 # Lightair's side of the bench; without it every Lightair column reads "not built".

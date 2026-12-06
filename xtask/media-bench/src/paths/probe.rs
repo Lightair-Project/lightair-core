@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use super::*;
 use crate::lightair::{self, Facts};
-use crate::proc::FFPROBE;
+use crate::proc::ffprobe_bin;
 
 const FILES: &[&str] = &[
     "h264_1080p30_bf.mp4",
@@ -24,7 +24,7 @@ const FILES: &[&str] = &[
 ];
 
 fn ffprobe_cmd(path: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(FFPROBE);
+    let mut c = Command::new(ffprobe_bin());
     c.args(["-v", "error"]).args(args).arg(path);
     c
 }
