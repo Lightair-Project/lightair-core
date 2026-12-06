@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use lightair_encode::encoder::{EncodedVideo, InputFormat, VideoOutput, VideoSettings};
 use lightair_encode::software::{av1, vp9};
-use lightair_encode::{AlphaMode, Container, Recorder, RecorderOptions, TrackFormat, TrackSpec, VideoCodec};
+use lightair_encode::{AlphaMode, Color, Container, Recorder, RecorderOptions, TrackFormat, TrackSpec, VideoCodec};
 use lightair_media::decode::soft;
 use lightair_media::decode::{CpuImage, Pixels, VideoFrame, VideoOptions};
 use lightair_media::{Packet, Track};
@@ -87,11 +87,24 @@ pub struct Spec {
     pub film_grain: u32,
     /// Pseudo-random luma noise of up to this many steps (8-bit), for streams with grain.
     pub noise: u16,
+    /// No colour in the stream or the file: primaries, transfer and matrix all unspecified (2).
+    pub untagged: bool,
 }
 
 impl Spec {
     pub fn new(frames: usize, gop: u32) -> Spec {
-        Spec { w: 160, h: 96, frames, gop, depth: 8, alpha: false, reorder: true, film_grain: 0, noise: 0 }
+        Spec {
+            w: 160,
+            h: 96,
+            frames,
+            gop,
+            depth: 8,
+            alpha: false,
+            reorder: true,
+            film_grain: 0,
+            noise: 0,
+            untagged: false,
+        }
     }
 }
 
@@ -106,6 +119,9 @@ fn settings(codec: VideoCodec, s: &Spec) -> VideoSettings {
     }
     if s.alpha {
         v.alpha = Some(AlphaMode::Straight);
+    }
+    if s.untagged {
+        v.color = Color { primaries: 2, transfer: 2, matrix: 2, full_range: false };
     }
     v
 }

@@ -116,6 +116,50 @@ fn av1_ten_bit_pictures_keep_their_precision() {
     av1_check(10);
 }
 
+/// A clip whose stream and file say nothing about colour decodes as unspecified (2/2/2), as the
+/// hardware decoders report it, so the one default where pictures are drawn decides: not a
+/// default by picture size filled in by the software decoder (BT.601 at this size).
+fn assert_untagged_stays_unspecified(clip: &Clip, what: &str) {
+    let tagged = clip.track.video.as_ref().unwrap().colour;
+    assert_eq!(tagged, Colour::UNSPECIFIED, "{what}: the file says nothing about colour");
+    let frames = decode(&clip.track, &clip.packets, eight());
+    assert!(!frames.is_empty(), "{what}: pictures");
+    for (i, f) in frames.iter().enumerate() {
+        assert_eq!(f.image.colour, Colour::UNSPECIFIED, "{what}: picture {i}");
+    }
+}
+
+#[test]
+fn an_untagged_av1_stream_decodes_in_software_as_unspecified_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = Spec { untagged: true, ..Spec::new(3, 3) };
+    let Some(clip) = clips::av1(dir.path(), "untagged.mp4", &spec) else { return };
+    assert_untagged_stays_unspecified(&clip, "AV1");
+}
+
+#[test]
+fn an_untagged_vp9_stream_decodes_in_software_as_unspecified_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = Spec { untagged: true, ..Spec::new(3, 3) };
+    let Some(clip) = clips::vp9(dir.path(), "untagged.mp4", &spec) else { return };
+    assert_untagged_stays_unspecified(&clip, "VP9");
+}
+
+#[test]
+fn unspecified_colour_is_drawn_as_bt709_in_hd_and_bt601_below_and_tagged_colour_is_kept() {
+    for (w, h) in [(1920, 1080), (1280, 720), (720, 1280)] {
+        assert_eq!(Colour::UNSPECIFIED.or_default_for(w, h), Colour::BT709, "{w}x{h}");
+    }
+    for (w, h) in [(720, 576), (640, 480), (160, 96)] {
+        assert_eq!(Colour::UNSPECIFIED.or_default_for(w, h), Colour::BT601, "{w}x{h}");
+    }
+    let pq = Colour { full_range: true, ..Colour::BT2100_PQ };
+    assert_eq!(pq.or_default_for(640, 480), pq, "a tagged colour stays as tagged");
+    let only_matrix = Colour { matrix: 9, ..Colour::UNSPECIFIED };
+    let filled = only_matrix.or_default_for(1920, 1080);
+    assert_eq!((filled.primaries, filled.transfer, filled.matrix), (1, 1, 9), "only what's unspecified is filled");
+}
+
 fn video_track(codec: Codec, w: u32, h: u32) -> Track {
     Track {
         index: 0,

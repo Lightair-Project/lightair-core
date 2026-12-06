@@ -2,7 +2,7 @@
 
 use lightair_encode::audio_config::opus_head;
 use lightair_media::packet::{Codec, TrackKind};
-use lightair_media::{Format, SeekMode};
+use lightair_media::{Format, SeekMode, Timebase};
 
 use crate::support::ebml::*;
 use crate::support::{open, read_all};
@@ -222,4 +222,122 @@ fn garbage_between_clusters_is_skipped_said_and_reading_goes_on() {
     assert_eq!(packets.len(), 30, "every picture is still found");
     assert!(!d.warnings().is_empty(), "the damage is said");
     assert_eq!(packets.last().unwrap().pts, 2900);
+}
+
+/// A sound track at 48 kHz stereo whose `CodecDelay` isn't a whole millisecond, as FFmpeg writes
+/// them: Opus's 312-sample pre-skip (6.5 ms) and AC-3's 256-sample encoder delay (5.333 ms).
+fn sub_tick_delay_track(number: u64, codec_id: &str, delay_ns: u64, private: Option<Vec<u8>>) -> Vec<u8> {
+    let mut extra = vec![audio_settings(48000.0, 2), uint(id::CODEC_DELAY, delay_ns)];
+    if let Some(p) = private {
+        extra.push(el(id::CODEC_PRIVATE, &p));
+        extra.push(uint(id::SEEK_PRE_ROLL, 80_000_000));
+    }
+    track(number, 2, codec_id, &extra)
+}
+
+#[test]
+fn a_codec_delay_that_isnt_a_whole_tick_is_taken_off_exactly_in_samples_and_pictures_stay_in_ticks() {
+    // (codec, delay, its samples, a frame's ticks and samples, CodecPrivate)
+    let cases = [
+        ("A_OPUS", 6_500_000u64, 312i64, 20i16, 960i64, Some(opus_head(2, 312, 48000))),
+        ("A_AC3", 5_333_333, 256, 32, 1536, None),
+    ];
+    for (codec, delay_ns, delay, frame_ms, frame, private) in cases {
+        let sound = sub_tick_delay_track(2, codec, delay_ns, private);
+        let mut blocks: Vec<Blk> = (0..10).map(|i| Blk::new(1, i * 100, i == 0, &[i as u8])).collect();
+        blocks.extend((0..1000 / frame_ms).map(|k| Blk::new(2, k * frame_ms, true, &[0xFC, 0x0B, 0x77, k as u8])));
+        blocks.sort_by_key(|b| b.rel);
+        let mkv = Mkv::new(vec![vp8_track(), sound], vec![Cluster { time: 0, blocks }]).duration(1000.0);
+        let mut d = open(mkv.build());
+        let (v, a) = (d.tracks()[0].clone(), d.tracks()[1].clone());
+        assert_eq!(a.timebase, Timebase::per_second(48_000), "{codec}: the sound is timed in samples");
+        assert_eq!(a.duration, Some(48_000 - delay), "{codec}: its length in samples, the delay taken off");
+        assert_eq!(v.timebase, Timebase::MILLIS, "{codec}: the pictures stay in the file's ticks");
+        let packets = read_all(&mut *d);
+        let sound: Vec<(i64, i64)> = packets.iter().filter(|p| p.track == 1).map(|p| (p.pts, p.duration)).collect();
+        let want: Vec<(i64, i64)> = (0..sound.len() as i64).map(|k| (k * frame - delay, frame)).collect();
+        assert_eq!(sound, want, "{codec}: the first frame at exactly -{delay} samples, each a frame after the last");
+        let pictures: Vec<i64> = packets.iter().filter(|p| p.track == 0).map(|p| p.pts).collect();
+        assert_eq!(pictures, (0..10).map(|i| i * 100).collect::<Vec<i64>>(), "{codec}");
+    }
+}
+
+#[test]
+fn seeking_a_track_timed_in_samples_takes_and_gives_samples_and_reading_carries_on_from_there() {
+    let sound = sub_tick_delay_track(1, "A_OPUS", 6_500_000, Some(opus_head(2, 312, 48000)));
+    let frame = [0xFC, 1, 2, 3];
+    let clusters: Vec<Cluster> = (0..5)
+        .map(|c| Cluster {
+            time: c * 1000,
+            blocks: (0..50).map(|i| Blk::new(1, (i * 20) as i16, true, &frame)).collect(),
+        })
+        .collect();
+    let mut d = open(Mkv::new(vec![sound], clusters).cues(&[1]).duration(5000.0).webm().build());
+    // 2.5 s; the 80 ms the decoder warms up for comes before it
+    let at = d.seek(0, 120_000, SeekMode::SyncBefore).unwrap();
+    assert!((120_000 - 100 * 48..=120_000 - 80 * 48).contains(&at), "landed at {at}, not in samples before 2.5 s");
+    assert_eq!((at + 312) % 960, 0, "landed on a packet's own time: {at}");
+    assert_eq!(d.read().unwrap().unwrap().pts, at, "reading carries on from where the seek said");
+}
+
+/// 20 ms Opus packets, mono at 48 kHz, of `source` (then silence, for the encoder's look-ahead).
+fn opus_packets(source: &[f32]) -> Vec<Vec<u8>> {
+    use unsafe_libopus::*;
+    let mut err = 0;
+    // SAFETY: plain calls on an encoder made and destroyed here; buffers are as large as the
+    // calls are told.
+    unsafe {
+        let enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_AUDIO, &mut err);
+        assert!(!enc.is_null() && err == 0);
+        let mut out = Vec::new();
+        for k in 0..source.len().div_ceil(960) + 1 {
+            let pcm: Vec<f32> = (0..960).map(|i| source.get(k * 960 + i).copied().unwrap_or(0.0)).collect();
+            let mut buf = vec![0u8; 1500];
+            let n = opus_encode_float(enc, pcm.as_ptr(), 960, buf.as_mut_ptr(), buf.len() as i32);
+            assert!(n > 0, "encoder said {n}");
+            buf.truncate(n as usize);
+            out.push(buf);
+        }
+        opus_encoder_destroy(enc);
+        out
+    }
+}
+
+#[test]
+fn opus_in_webm_with_ffmpegs_6_5_ms_codec_delay_plays_in_step_with_its_source() {
+    // a second of a rising sweep: it matches itself only in step, so the decoded sound lines up
+    // with the source at one offset alone
+    let source: Vec<f32> = (0..48_000)
+        .map(|n| {
+            let t = n as f64 / 48_000.0;
+            (0.5 * (std::f64::consts::TAU * (200.0 * t + 4000.0 * t * t)).sin()) as f32
+        })
+        .collect();
+    // libopus's encoder runs 312 samples behind: the pre-skip, 6.5 ms, as FFmpeg writes it
+    let track = track(
+        1,
+        2,
+        "A_OPUS",
+        &[
+            audio_settings(48000.0, 1),
+            el(id::CODEC_PRIVATE, &opus_head(1, 312, 48000)),
+            uint(id::CODEC_DELAY, 6_500_000),
+        ],
+    );
+    let blocks = opus_packets(&source).iter().enumerate().map(|(k, p)| Blk::new(1, k as i16 * 20, true, p)).collect();
+    let bytes = Mkv::new(vec![track], vec![Cluster { time: 0, blocks }]).duration(1000.0).webm().build();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sweep.webm");
+    std::fs::write(&path, bytes).unwrap();
+    let m = lightair_media::reader::open(&path).unwrap();
+    let t = m.audio_tracks().next().unwrap().index;
+    let got = m.audio(t, 48_000, 1).unwrap();
+    let lag = (-60i64..=60)
+        .max_by(|&a, &b| {
+            let c =
+                |l: i64| (4800..40_000).map(|n| source[n] as f64 * got[(n as i64 + l) as usize] as f64).sum::<f64>();
+            c(a).total_cmp(&c(b))
+        })
+        .unwrap();
+    assert_eq!(lag, 0, "the decoded sound is {lag} samples off its source");
 }

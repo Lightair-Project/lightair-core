@@ -1,6 +1,7 @@
 //! lightair-media's behaviour through its public surface: the files it reads, the times it gives
 //! them, what it says about each track, and the sound its software decoders make. Inputs are
-//! built in the tests (see `support`), never read from a corpus.
+//! built in the tests (see `support`), never read from a corpus; the few files that must come
+//! from FFmpeg's encoders are tiny, made here, and kept in `fixtures` with how each was made.
 
 mod support;
 
@@ -28,3 +29,5 @@ mod time;
 mod ts;
 #[cfg(target_os = "macos")]
 mod vt;
+#[cfg(windows)]
+mod windows_sound;

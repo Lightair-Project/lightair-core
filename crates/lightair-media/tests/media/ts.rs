@@ -195,3 +195,26 @@ fn hevc_in_a_transport_stream_gets_an_hvcc_built_from_the_streams_parameter_sets
     assert!(packets[0].keyframe && !packets[1].keyframe);
     assert_eq!(&packets[1].data[..], &[0, 0, 0, 5, 1 << 1, 1, 1, 0x77, 0x77][..]);
 }
+
+/// FFmpeg's TS where the sound runs on past the pictures and the last sound PES holds 17 AAC
+/// frames with a time only for the first. Made with:
+/// `ffmpeg -f lavfi -i testsrc2=s=64x36:r=10:d=1 -f lavfi -i sine=f=440:r=48000:d=1.05
+///  -c:v libx264 -g 10 -c:a aac -ac 1 -b:a 32k -t 1.06 sound-past-pictures.ts`
+/// (FFmpeg 9.0). ffprobe: sound from 142080 (90 kHz), its last frame at 238080, 51 frames of 1024.
+const SOUND_PAST_PICTURES: &str = "sound-past-pictures.ts";
+
+#[test]
+fn a_files_length_runs_to_the_end_of_its_last_sound_frame_when_a_pes_holds_several() {
+    let d = lightair_media::demux::open(&crate::support::fixture(SOUND_PAST_PICTURES)).unwrap();
+    // from the earliest start (the sound's, 142080) to the end of its last frame (238080 + 1920)
+    assert_eq!(d.duration_ns(), Some(1_088_000_000));
+}
+
+#[test]
+fn the_reader_gives_every_sample_ffmpeg_decodes_from_a_ts_whose_sound_outlasts_its_pictures() {
+    let m = lightair_media::reader::open(&crate::support::fixture(SOUND_PAST_PICTURES)).unwrap();
+    let t = m.audio_tracks().next().expect("a sound track").index;
+    let got = m.audio(t, 48_000, 1).unwrap();
+    // `ffmpeg -i sound-past-pictures.ts -map 0:a -f s16le -` gives 104448 bytes: 52224 samples
+    assert_eq!(got.len(), 52_224);
+}

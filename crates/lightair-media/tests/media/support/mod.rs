@@ -15,6 +15,12 @@ pub mod mp4;
 pub mod ogg;
 pub mod ts;
 
+/// A file in `tests/media/fixtures`: the few made with FFmpeg's encoders where the behaviour
+/// is how a file from FFmpeg reads (each test says how its file was made).
+pub fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/fixtures").join(name)
+}
+
 /// A demuxer over bytes held in memory.
 pub fn open(bytes: Vec<u8>) -> Box<dyn Demuxer> {
     lightair_media::demux::open_source(Box::new(Cursor::new(bytes))).expect("the file opens")

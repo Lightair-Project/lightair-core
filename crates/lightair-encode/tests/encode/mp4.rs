@@ -453,3 +453,66 @@ fn a_container_refuses_a_codec_it_cant_carry_before_writing_anything() {
         assert!(!path.exists(), "{container:?}: nothing written");
     }
 }
+
+/// The payloads of every box of type `kind` inside `data` whose size fits where it is.
+fn all_boxes<'a>(data: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(b) = find_box(&data[from..], kind) {
+        let at = b.as_ptr() as usize - data.as_ptr() as usize;
+        out.push(&data[at..at + b.len()]);
+        from = at;
+    }
+    out
+}
+
+/// User-data text as QuickTime and FFmpeg read it: a 16-bit length, the language (0x55C4,
+/// undetermined), then the UTF-8 text. Bare text there is taken for a length and garbled.
+fn quicktime_text(text: &str) -> Vec<u8> {
+    let mut v = (text.len() as u16).to_be_bytes().to_vec();
+    v.extend_from_slice(&0x55C4u16.to_be_bytes());
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+#[test]
+fn the_title_and_track_names_are_written_as_quicktime_user_data_text_in_mp4_and_mov() {
+    let dir = tempfile::tempdir().unwrap();
+    let title = "Évening show ☕";
+    for (container, title_box) in [(Container::Mp4, *b"name"), (Container::Mov, *b"\xA9nam")] {
+        let path = dir.path().join(format!("titled.{}", container.extension()));
+        let video = TrackSpec::new(TrackFormat::Video(picture_format(container, Color::BT709)));
+        let sound = TrackSpec::new(TrackFormat::Audio(AudioFormat::pcm(Pcm::S16, 48000, 2))).named("Program");
+        let options = RecorderOptions { title: Some(title.into()), ..support::options() };
+        let mut rec = Recorder::create(&path, container, vec![video, sound], options).unwrap();
+        for i in 0..3 {
+            rec.write(0, EncPacket::video(&picture(i), NalLayout::Raw, frame_ns(i), i == 0)).unwrap();
+            rec.write(1, EncPacket::audio(&[0u8; 1600 * 4], frame_ns(i))).unwrap();
+        }
+        rec.finish().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let moov = moov(&bytes);
+        let titles = all_boxes(moov, &title_box);
+        assert!(titles.contains(&&quicktime_text(title)[..]), "{container:?}: the title, as text: {titles:?}");
+        let names = all_boxes(moov, b"name");
+        assert!(names.contains(&&quicktime_text("Program")[..]), "{container:?}: the track's name: {names:?}");
+        let t = track(&*open(&path), TrackKind::Audio);
+        assert_eq!(t.title.as_deref(), Some("Program"), "{container:?}: Lightair reads the name back");
+    }
+}
+
+#[test]
+fn a_track_name_too_long_for_user_data_text_is_cut_on_a_character_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.mp4");
+    // 35 000 two-byte characters: 70 000 bytes, and byte 65 535 falls inside one
+    let long = "é".repeat(35_000);
+    let sound = TrackSpec::new(TrackFormat::Audio(AudioFormat::pcm(Pcm::S16, 48000, 2))).named(long.clone());
+    let mut rec = Recorder::create(&path, Container::Mp4, vec![sound], support::options()).unwrap();
+    rec.write(0, EncPacket::audio(&[0u8; 1600 * 4], 0)).unwrap();
+    rec.finish().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let names = all_boxes(moov(&bytes), b"name");
+    let kept = &long[..65_534];
+    assert!(names.contains(&&quicktime_text(kept)[..]), "the name cut to 65 534 bytes, whole characters only");
+}
