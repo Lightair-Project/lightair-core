@@ -326,6 +326,19 @@ impl Plan {
         }
     }
 
+    /// The plan for a working copy (a proxy): an export's, made for speed. No look-ahead (the
+    /// encoder's extra GPU work and the pictures it holds) and a quicker preset; measured on a
+    /// GTX 1050 Ti, the preset itself hardly changes the time, the look-ahead does.
+    pub fn quick(mut self) -> Plan {
+        if self.purpose == Use::Export {
+            self.effort = self.effort.min(4);
+            self.lookahead = 0;
+            self.temporal_aq = false;
+            self.multipass = Multipass::Quarter;
+        }
+        self
+    }
+
     /// Fits the plan to what the encoder can do; `Err` names what it can't (the next encoder is
     /// tried).
     pub fn fit(&mut self, caps: &Caps) -> Result<(), String> {

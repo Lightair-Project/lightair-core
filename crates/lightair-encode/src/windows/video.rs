@@ -94,11 +94,15 @@ pub struct Options {
     pub pool_size: u32,
     /// Try this maker's encoder first; `None`: the device's GPU's.
     pub vendor: Option<Vendor>,
+    /// A working copy (a proxy) rather than a finished export: speed first (no look-ahead, a
+    /// quicker preset). Followed by the GPU makers' own encoders (NVENC, AMF, oneVPL); Media
+    /// Foundation's keep their settings.
+    pub quick: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { device: None, rate_control: None, pool_size: 4, vendor: None }
+        Options { device: None, rate_control: None, pool_size: 4, vendor: None, quick: false }
     }
 }
 
@@ -882,7 +886,16 @@ fn start_any(
             continue;
         }
         let outlet = outlet(shared);
-        match Session::start(backend, device, settings, options.rate_control, kbps, options.pool_size, outlet) {
+        match Session::start(
+            backend,
+            device,
+            settings,
+            options.rate_control,
+            kbps,
+            options.pool_size,
+            options.quick,
+            outlet,
+        ) {
             Ok(session) => return Ok(Engine::Sdk(session)),
             Err(e) => {
                 tracing::warn!(error = %e, encoder = backend.name(), "the GPU maker's encoder didn't start; trying the next");

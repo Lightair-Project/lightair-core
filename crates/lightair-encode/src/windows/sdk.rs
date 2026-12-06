@@ -170,7 +170,9 @@ unsafe impl Send for Session {}
 unsafe impl Sync for Session {}
 
 impl Session {
-    /// Opens `backend`'s encoder for `settings` on `device` and starts its worker.
+    /// Opens `backend`'s encoder for `settings` on `device` and starts its worker (`quick`: a
+    /// working copy's plan, [`Plan::quick`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         backend: Backend,
         device: &ID3D11Device,
@@ -178,6 +180,7 @@ impl Session {
         choice: Option<RateControl>,
         kbps: u32,
         pool_size: u32,
+        quick: bool,
         outlet: Outlet,
     ) -> Result<Session, Error> {
         if settings.alpha.is_some() {
@@ -192,6 +195,9 @@ impl Session {
             RateControl::Vbr => RateChoice::Vbr,
         });
         let mut plan = Plan::new(settings, choice);
+        if quick {
+            plan = plan.quick();
+        }
         plan.rate = plan.rate.with_kbps(kbps, settings.max_bitrate_kbps);
         // BGRA is converted to NV12 here, so the encoder sees NV12
         let engine = open_engine(backend, device, &adapter, plan.clone())?;
@@ -422,6 +428,7 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => break,
                 }
             };
+            let took = matches!(msg, Some(Msg::Frame(_)));
             match msg {
                 Some(Msg::Frame(job)) => self.submit(job),
                 Some(Msg::Flush(done)) => {
@@ -431,13 +438,21 @@ impl Worker {
                 }
                 Some(Msg::Wake) | None => {}
             }
-            // what's ready; when the encoder is full, wait for its oldest picture
+            // what's ready; when the encoder is full, wait for its oldest picture. Right after
+            // a picture, no wait: the next may be queued already (an export's are), and the
+            // encoder holds a few before any comes out
             let Some(engine) = self.engine.as_mut() else { continue };
             let pending = engine.pending();
             if pending == 0 {
                 continue;
             }
-            let wait = if pending >= engine.capacity() { 100 } else { 2 };
+            let wait = if pending >= engine.capacity() {
+                100
+            } else if took {
+                0
+            } else {
+                2
+            };
             self.collect(wait);
         }
         // stopped: whatever is inside is let go without output
