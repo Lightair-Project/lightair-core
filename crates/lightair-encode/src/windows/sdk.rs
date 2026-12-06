@@ -161,6 +161,9 @@ pub(crate) struct Session {
     info: EncoderInfo,
     backend: Backend,
     rate_control: RateControl,
+    /// Live: a picture the worker has no room for is dropped. Otherwise (an export) the caller
+    /// waits for room, since an export can't lose a picture.
+    realtime: bool,
 }
 
 unsafe impl Send for Session {}
@@ -241,6 +244,7 @@ impl Session {
             info,
             backend,
             rate_control,
+            realtime: settings.realtime,
         })
     }
 
@@ -302,7 +306,12 @@ impl Session {
             self.holder.release(&job);
             return Ok(false);
         };
-        match tx.try_send(Msg::Frame(job)) {
+        let sent = if self.realtime {
+            tx.try_send(Msg::Frame(job))
+        } else {
+            tx.send(Msg::Frame(job)).map_err(|e| TrySendError::Disconnected(e.0))
+        };
+        match sent {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(msg)) => {
                 if let Msg::Frame(job) = msg {
