@@ -218,10 +218,22 @@ impl AacEncoder {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
+        let channels = self.format.channels as usize;
+        let sound = self.given + (self.pending.len() / channels) as i64;
         if !self.pending.is_empty() {
             let mut frames = std::mem::take(&mut self.pending);
             frames.resize(self.per_packet(), 0.0);
             self.give(&frames, &mut out)?;
+        }
+        // the transform makes a packet for each packet given and its drain gives nothing more,
+        // so the sound's last frames (held back by the priming) come out only when silence
+        // follows them: enough packets to hold the priming and all the sound (the file is cut
+        // at the sound's own length)
+        let fpp = self.format.frames_per_packet() as i64;
+        let needed = (sound + AAC_PRIMING as i64 + fpp - 1) / fpp;
+        let silence = vec![0.0f32; self.per_packet()];
+        while self.given / fpp < needed {
+            self.give(&silence, &mut out)?;
         }
         self.ended = true;
         unsafe {
