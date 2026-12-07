@@ -11,13 +11,13 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
-    D3D11_FENCE_FLAG_NONE, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
-    ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11Query, ID3D11Texture2D, ID3D11VideoContext,
-    ID3D11VideoDevice,
+    D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2,
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_FENCE_FLAG_NONE, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11Query,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_Y210,
@@ -264,10 +264,11 @@ impl Device {
         }
     }
 
-    /// A texture for a decoded picture. It's bound as a decoder's output as well as a shader
-    /// resource: a video processor (the desktop's conversion of a picture to BGRA) takes an input
-    /// view only on a YUV texture with a decoder or render target binding; a driver that
-    /// refuses the pair gets a shader resource alone.
+    /// A texture for one decoded picture. A video processor (the desktop's conversion of a
+    /// picture to BGRA) takes no input view of an NV12 or P010 texture bound only as a shader
+    /// resource (E_INVALIDARG), so it's also bound as a render target where the driver allows
+    /// it (tested on Radeon RX 9070 XT, Radeon Vega and RTX 2060), else as a decoder's output
+    /// (tested on Radeon Vega, RTX 2060, GTX 1050 Ti and UHD 630), else as a shader resource alone.
     fn texture(&self, width: u32, height: u32, format: DXGI_FORMAT, shared: bool) -> Result<ID3D11Texture2D> {
         let shader = D3D11_BIND_SHADER_RESOURCE.0 as u32;
         let mut desc = D3D11_TEXTURE2D_DESC {
@@ -278,7 +279,7 @@ impl Device {
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: shader | D3D11_BIND_DECODER.0 as u32,
+            BindFlags: shader,
             CPUAccessFlags: 0,
             MiscFlags: if shared {
                 (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32
@@ -286,12 +287,19 @@ impl Device {
                 0
             },
         };
-        let mut out = None;
-        if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }.is_err() || out.is_none() {
-            desc.BindFlags = shader;
-            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }
-                .map_err(platform("Direct3D 11 wouldn't make a texture for a decoded picture"))?;
+        for bind in [shader | D3D11_BIND_RENDER_TARGET.0 as u32, shader | D3D11_BIND_DECODER.0 as u32] {
+            desc.BindFlags = bind;
+            let mut out = None;
+            if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }.is_ok()
+                && let Some(texture) = out
+            {
+                return Ok(texture);
+            }
         }
+        desc.BindFlags = shader;
+        let mut out = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }
+            .map_err(platform("Direct3D 11 wouldn't make a texture for a decoded picture"))?;
         out.ok_or_else(|| Error::Invalid("no texture".into()))
     }
 
