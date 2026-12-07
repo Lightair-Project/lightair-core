@@ -22,8 +22,8 @@
 //! by the app (the Keychain): [`set_store`].
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::OnceLock;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -198,7 +198,12 @@ pub fn open_browser(url: &str) {
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
 }
 
-/// Waits for the browser to come back to `listener` with `?code=…&state=…`: the code.
+/// The browser's request that brought a code back, by its sign-in's state: held open until the
+/// sign-in is finished, so its page can say how it went ([`answer_held`]).
+static HELD: Mutex<Vec<(String, TcpStream)>> = Mutex::new(Vec::new());
+
+/// Waits for the browser to come back to `listener` with `?code=…&state=…`: the code. The tab
+/// that brought it waits for [`answer_held`]; one that came back cancelled is answered at once.
 fn wait_for_code(listener: &TcpListener, state: &str, timeout: Duration) -> Result<String, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let started = Instant::now();
@@ -222,29 +227,139 @@ fn wait_for_code(listener: &TcpListener, state: &str, timeout: Duration) -> Resu
         let path = req.split_whitespace().nth(1).unwrap_or("");
         let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
         let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(decode);
-        let (page, result) = match (param("code"), param("state"), param("error")) {
+        match (param("code"), param("state"), param("error")) {
             (Some(code), Some(s), _) if s == state => {
-                ("You're signed in. You can close this tab and go back to Lightair.", Ok(code))
+                HELD.lock().unwrap_or_else(|e| e.into_inner()).push((state.to_string(), stream));
+                return Ok(code);
             }
-            (_, _, Some(e)) => {
-                ("The sign-in was cancelled. You can close this tab.", Err(format!("the sign-in was cancelled ({e})")))
+            (_, Some(s), Some(e)) if s == state => {
+                respond(&mut stream, 200, &landing(None, "", "The sign-in was cancelled."));
+                return Err(format!("the sign-in was cancelled ({e})"));
             }
-            _ => ("Nothing to do here.", Err(String::new())),
-        };
-        let body = format!(
-            "<!doctype html><meta charset=utf-8><title>Lightair</title><body style=\"font:16px -apple-system,sans-serif;padding:40px\">{page}</body>"
-        );
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        match result {
-            Err(e) if e.is_empty() => continue,
-            r => return r,
+            // something else (the browser's icon, an old tab): not this sign-in
+            _ => respond(&mut stream, 404, ""),
         }
     }
 }
+
+/// Answers the tab held for the sign-in `state` with how it went: the account's name, or why
+/// not. Nothing when no tab is held (the code came another way).
+fn answer_held(state: &str, provider: &str, result: &Result<String, String>) {
+    let held = {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter().position(|(s, _)| s == state).map(|i| held.swap_remove(i).1)
+    };
+    let Some(mut stream) = held else { return };
+    let page = match result {
+        Ok(name) => landing(Some(name), provider, ""),
+        Err(e) => landing(None, provider, &sentence(e)),
+    };
+    respond(&mut stream, 200, &page);
+}
+
+fn respond(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let kind = if body.is_empty() { "text/plain" } else { "text/html; charset=utf-8" };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// "the sign-in was cancelled" → "The sign-in was cancelled." (a reason as a sentence).
+fn sentence(e: &str) -> String {
+    let e = e.trim();
+    let mut c = e.chars();
+    let mut out: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+fn escape(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '&' => "&amp;".to_string(),
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            '"' => "&quot;".to_string(),
+            '\'' => "&#39;".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// The page the browser shows when it comes back to Lightair: signed in to `provider` as `name`
+/// (`Some`), or not, and why (`reason`). Self-contained (no fonts, scripts or images to load),
+/// light or dark as the system is, centred at any size.
+fn landing(name: Option<&str>, provider: &str, reason: &str) -> String {
+    let platform = match provider {
+        "youtube" => "YouTube",
+        "twitch" => "Twitch",
+        "kick" => "Kick",
+        "x" => "X",
+        _ => "",
+    };
+    let to = if platform.is_empty() { String::new() } else { format!(" to {platform}") };
+    let (title, icon, title_text, sub, next) = match name {
+        Some(name) => (
+            "Signed in",
+            LANDING_OK,
+            format!("Signed in{to}"),
+            if name.is_empty() {
+                "Your account is connected.".to_string()
+            } else {
+                format!("as <b>{}</b>", escape(name))
+            },
+            "You can close this tab and go back to Lightair.",
+        ),
+        None => (
+            "Didn't sign in",
+            LANDING_ERROR,
+            format!("Didn't sign in{to}"),
+            escape(reason),
+            "Go back to Lightair and try again.",
+        ),
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>{title} · Lightair</title>\
+         <style>{LANDING_STYLE}</style></head><body><main class=\"card\">{LANDING_MARK}\
+         <h1>{icon}<span>{title_text}</span></h1><p class=\"sub\">{sub}</p><p class=\"next\">{next}</p>\
+         </main></body></html>"
+    )
+}
+
+const LANDING_STYLE: &str = "\
+:root{--bg:#FFFFFF;--card:#F7F7F8;--line:#DADADF;--text:#17171A;--soft:#54545D;--ok:#12A150;--err:#DC2626;--on:#FFFFFF;--tile:#141414}\
+@media (prefers-color-scheme:dark){:root{--bg:#141414;--card:#1B1B1C;--line:#2A2A2D;--text:#EDEDED;--soft:#A1A1A6;--ok:#34D399;--err:#F87171;--on:#0E0E0F;--tile:#262628}}\
+*{box-sizing:border-box}html,body{height:100%;margin:0}\
+body{display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--text);\
+font:15px/1.5 -apple-system,BlinkMacSystemFont,\"Segoe UI\",system-ui,sans-serif;-webkit-font-smoothing:antialiased}\
+.card{width:100%;max-width:400px;padding:32px 32px 28px;border-radius:14px;background:var(--card);border:1px solid var(--line);text-align:center}\
+.mark{display:block;width:56px;height:56px;margin:0 auto 24px}\
+h1{margin:0;font-size:20px;line-height:28px;font-weight:600;letter-spacing:-0.01em;text-wrap:balance}\
+.icon{display:inline-block;width:20px;height:20px;margin-right:10px;vertical-align:-3px}\
+@media (max-width:380px){body{padding:16px}.card{padding:28px 20px 24px}}\
+.sub{margin:6px 0 0;font-size:15px;line-height:22px;color:var(--soft);overflow-wrap:anywhere}.sub b{color:var(--text);font-weight:600}\
+.next{margin:24px 0 0;padding-top:20px;border-top:1px solid var(--line);font-size:13px;line-height:20px;color:var(--soft)}";
+
+/// Lightair's mark (its tile follows the colour scheme).
+const LANDING_MARK: &str = "<svg class=\"mark\" viewBox=\"100 100 824 824\" aria-hidden=\"true\">\
+<path d=\"M627.36 100C731.19 100 783.11 100 822.77 120.21A185.4 185.4 0 0 1 903.79 201.23C924 240.89 924 292.81 924 396.64L924 627.36C924 731.19 924 783.11 903.79 822.77A185.4 185.4 0 0 1 822.77 903.79C783.11 924 731.19 924 627.36 924L396.64 924C292.81 924 240.89 924 201.23 903.79A185.4 185.4 0 0 1 120.21 822.77C100 783.11 100 731.19 100 627.36L100 396.64C100 292.81 100 240.89 120.21 201.23A185.4 185.4 0 0 1 201.23 120.21C240.89 100 292.81 100 396.64 100Z\" fill=\"var(--tile)\"/>\
+<rect x=\"306\" y=\"273.04\" width=\"164.8\" height=\"477.92\" rx=\"82.4\" fill=\"#fff\"/>\
+<rect x=\"306\" y=\"586.16\" width=\"412\" height=\"164.8\" rx=\"82.4\" fill=\"#fff\"/>\
+<circle cx=\"639.72\" cy=\"380.16\" r=\"103\" fill=\"#FF3B4A\"/></svg>";
+
+const LANDING_OK: &str = "<svg class=\"icon\" viewBox=\"0 0 20 20\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"10\" fill=\"var(--ok)\"/>\
+<path d=\"M5.8 10.4l2.7 2.7 5.7-5.9\" fill=\"none\" stroke=\"var(--on)\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
+
+const LANDING_ERROR: &str = "<svg class=\"icon\" viewBox=\"0 0 20 20\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"10\" fill=\"var(--err)\"/>\
+<path d=\"M10 5.5v5.5\" stroke=\"var(--on)\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"10\" cy=\"14.4\" r=\"1.2\" fill=\"var(--on)\"/></svg>";
 
 pub(crate) fn decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -424,7 +539,9 @@ fn code_flow(provider: &str, prompt: &Prompt) -> Result<String, String> {
     prompt("Finish signing in in your browser…");
     open_browser(&url);
     let code = wait_for_code(&listener, &pending.state, Duration::from_secs(300))?;
-    complete(&pending, &code, &pending.state.clone())
+    let result = complete(&pending, &code, &pending.state.clone());
+    answer_held(&pending.state, provider, &result);
+    result
 }
 
 /// Twitch's device code flow, started: the code to show and the page to open.
