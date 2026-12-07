@@ -112,7 +112,14 @@ pub struct PtzCamera {
 
 impl PtzCamera {
     pub fn new(name: impl Into<String>, host: impl Into<String>) -> Self {
-        Self { id: Id::new(), name: name.into(), host: host.into(), port: 52381, protocol: "visca-ip".into(), scene_presets: BTreeMap::new() }
+        Self {
+            id: Id::new(),
+            name: name.into(),
+            host: host.into(),
+            port: 52381,
+            protocol: "visca-ip".into(),
+            scene_presets: BTreeMap::new(),
+        }
     }
 }
 
@@ -149,7 +156,15 @@ fn full() -> f32 {
 
 impl Pad {
     pub fn new(name: impl Into<String>, file: impl Into<String>) -> Self {
-        Self { id: Id::new(), name: name.into(), file: file.into(), volume: 100.0, hotkey: String::new(), color: 0x5B8DEF, looped: false }
+        Self {
+            id: Id::new(),
+            name: name.into(),
+            file: file.into(),
+            volume: 100.0,
+            hotkey: String::new(),
+            color: 0x5B8DEF,
+            looped: false,
+        }
     }
 }
 
@@ -1333,6 +1348,9 @@ pub struct NetworkOptions {
     /// going live since addresses change; `None`: whichever the system picks.
     pub interface: Option<String>,
     pub ip_family: IpFamily,
+    /// How its server's name is looked up; `Auto`: as the app is set.
+    #[serde(skip_serializing_if = "Dns::is_auto")]
+    pub dns: Dns,
 }
 
 /// Which kind of address a destination connects with.
@@ -1344,6 +1362,43 @@ pub enum IpFamily {
     Auto,
     V4,
     V6,
+}
+
+/// How a server's name is looked up: as the system does, or over encrypted DNS (DNS over
+/// HTTPS) at a provider, which a network that blocks or rewrites a platform's name can't change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dns {
+    /// As the app is set (for a destination); the system's (for the app).
+    #[default]
+    Auto,
+    /// The system's lookup, as the computer is set up.
+    System,
+    Cloudflare,
+    Google,
+    Quad9,
+    Mullvad,
+    /// Another provider's DNS-over-HTTPS address (`https://…/dns-query`).
+    Custom(String),
+}
+
+impl Dns {
+    pub fn is_auto(&self) -> bool {
+        *self == Dns::Auto
+    }
+
+    /// Its name, as a menu shows it.
+    pub fn label(&self) -> &str {
+        match self {
+            Dns::Auto => "As in Settings",
+            Dns::System => "System",
+            Dns::Cloudflare => "Cloudflare",
+            Dns::Google => "Google",
+            Dns::Quad9 => "Quad9",
+            Dns::Mullvad => "Mullvad",
+            Dns::Custom(_) => "Custom",
+        }
+    }
 }
 
 /// A delay before a destination's stream goes out.

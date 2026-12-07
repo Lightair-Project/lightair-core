@@ -14,6 +14,8 @@ pub mod images;
 pub mod integrations;
 pub mod log;
 pub mod net;
+/// How names are looked up (the system, or encrypted DNS), for apps that use this crate.
+pub use lightair_dns as dns;
 pub mod pages;
 mod proto;
 pub mod rules;

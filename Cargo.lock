@@ -1937,6 +1937,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightair-dns"
+version = "1.0.0"
+dependencies = [
+ "lightair-model",
+ "parking_lot",
+ "rustls",
+ "tracing",
+ "ureq",
+ "webpki-roots",
+]
+
+[[package]]
 name = "lightair-encode"
 version = "1.0.0"
 dependencies = [
@@ -2014,6 +2026,7 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "libc",
+ "lightair-dns",
  "lightair-encode",
  "lightair-media",
  "objc2-core-foundation",
@@ -2066,6 +2079,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
+ "lightair-dns",
  "parking_lot",
  "rustls",
  "rustls-platform-verifier",

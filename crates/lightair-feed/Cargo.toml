@@ -13,6 +13,8 @@ publish.workspace = true
 ffmpeg-oracle = []
 
 [dependencies]
+# a server's name looked up as the app (or its destination) is set: the system, or encrypted DNS
+lightair-dns.workspace = true
 tracing.workspace = true
 parking_lot = "0.12"
 # a destination's network: sockets bound to an interface before they connect

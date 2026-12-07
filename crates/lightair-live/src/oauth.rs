@@ -502,7 +502,24 @@ pub fn exchange_code(pending: &Pending, code: &str, state: &str) -> Result<Value
 /// Finishes a sign-in with the code the platform sent back (checked against its state):
 /// exchanges it, finds who signed in and keeps the token. The account's name.
 pub fn complete(pending: &Pending, code: &str, state: &str) -> Result<String, String> {
-    keep_token(&pending.provider, exchange_code(pending, code, state)?)
+    keep_token(&pending.provider, exchange_code(pending, code, state)?).map_err(|e| unanswered(&pending.provider, e))
+}
+
+/// A platform that didn't answer, said so with what to try (its name blocked by the network:
+/// encrypted DNS gets past that).
+fn unanswered(provider: &str, e: String) -> String {
+    let lower = e.to_ascii_lowercase();
+    if !(lower.contains("timeout") || lower.contains("timed out") || lower.contains("host not found")) {
+        return e;
+    }
+    let name = match provider {
+        "youtube" => "YouTube",
+        "twitch" => "Twitch",
+        "kick" => "Kick",
+        "x" => "X",
+        other => other,
+    };
+    format!("{name} didn't answer. If this network blocks it, choose encrypted DNS in Lightair's Settings › Streaming")
 }
 
 /// A token answer kept, with when it runs out and who it's for: the account's name.

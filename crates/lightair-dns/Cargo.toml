@@ -1,0 +1,18 @@
+[package]
+name = "lightair-dns"
+description = "Finding a server's addresses: as the system does, or over encrypted DNS (DNS over HTTPS) where a network blocks or rewrites a platform's names"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lightair-model.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+# The provider is reached by its IP address over HTTPS, its certificate checked against the
+# Mozilla roots (as lightair-feed's RTMPS is), so nothing here needs the system's DNS. Quad9
+# and Mullvad answer DNS over HTTPS on HTTP/2 only, so they're asked over TLS instead (port 853).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+webpki-roots = "1"

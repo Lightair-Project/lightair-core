@@ -909,10 +909,9 @@ impl Write for Conn {
 }
 
 fn open(url: &Url, bind: Option<&crate::net::Bind>) -> Result<Conn, String> {
-    use std::net::ToSocketAddrs;
-    let addr = (url.host.as_str(), url.port)
-        .to_socket_addrs()
+    let addr = lightair_dns::lookup(&url.host, url.port, &lightair_dns::Dns::Auto)
         .map_err(|e| format!("Can't find {}: {e}", url.host))?
+        .into_iter()
         .next()
         .ok_or_else(|| format!("Can't find {}.", url.host))?;
     let tcp = crate::net::tcp_connect(&addr, Duration::from_secs(5), bind)

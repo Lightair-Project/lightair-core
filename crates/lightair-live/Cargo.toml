@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+# names looked up as the app is set: the system, or encrypted DNS (net.rs)
+lightair-dns.workspace = true
 serde_json.workspace = true
 base64 = "0.22"
 # official sign-in (oauth.rs): PKCE

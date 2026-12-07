@@ -59,13 +59,16 @@ impl SrtTarget {
 
 /// An SRT address's parts: host:port, stream id, passphrase, latency.
 pub fn parse_url(url: &str) -> Result<SrtTarget, String> {
-    use std::net::ToSocketAddrs;
     let rest = url.strip_prefix("srt://").ok_or("The address has to start with srt://.")?;
     let (authority, query) = rest.split_once('?').unwrap_or((rest, ""));
     let authority = authority.trim_end_matches('/');
-    let address = authority
-        .to_socket_addrs()
+    let (host, port) = authority
+        .rsplit_once(':')
+        .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
+        .ok_or_else(|| format!("{authority} needs a port (srt://host:port)"))?;
+    let address = lightair_dns::lookup(host, port, &lightair_dns::Dns::Auto)
         .map_err(|e| format!("{authority} can't be found: {e}"))?
+        .into_iter()
         .next()
         .ok_or_else(|| format!("{authority} can't be found"))?;
     let mut target = SrtTarget {

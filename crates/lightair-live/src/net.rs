@@ -53,12 +53,22 @@ fn rustls_client() -> Result<Arc<rustls::ClientConfig>, String> {
 }
 
 pub fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(tls_config())
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
-        .build()
-        .into()
+        .build();
+    with_dns(config)
+}
+
+/// An agent that looks names up as the app is set (the system, or encrypted DNS: a network
+/// that blocks a platform by its name can't stop it).
+pub fn with_dns(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::new(),
+        lightair_dns::resolver(lightair_dns::Dns::Auto),
+    )
 }
 
 /// GET as text; an error for anything but 2xx.
@@ -113,7 +123,8 @@ pub fn connect_with(url: &str, headers: &[(&'static str, &str)], tick: Duration)
     let host =
         uri.host().ok_or_else(|| format!("{url}: no host"))?.trim_start_matches('[').trim_end_matches(']').to_string();
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
-    let stream = TcpStream::connect((host.as_str(), port)).map_err(|e| format!("{url}: {e}"))?;
+    let addrs = lightair_dns::lookup(&host, port, &lightair_dns::Dns::Auto).map_err(|e| format!("{url}: {e}"))?;
+    let stream = TcpStream::connect(&addrs[..]).map_err(|e| format!("{url}: {e}"))?;
     let connector = tungstenite::Connector::Rustls(rustls_client()?);
     let (socket, _) = tungstenite::client_tls_with_config(request, stream, None, Some(connector))
         .map_err(|e| format!("{url}: {e}"))?;
@@ -157,12 +168,13 @@ pub fn yt_text(v: &serde_json::Value) -> String {
 
 /// The bytes at `url` (redirects followed; GitHub's release downloads), up to `limit` bytes.
 pub fn download(url: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls_config())
-        .timeout_global(Some(Duration::from_secs(600)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = with_dns(
+        ureq::Agent::config_builder()
+            .tls_config(tls_config())
+            .timeout_global(Some(Duration::from_secs(600)))
+            .http_status_as_error(false)
+            .build(),
+    );
     let mut res = agent.get(url).header("User-Agent", USER_AGENT).call().map_err(|e| format!("{url}: {e}"))?;
     if !res.status().is_success() {
         return Err(format!("{url}: HTTP {}", res.status().as_u16()));
