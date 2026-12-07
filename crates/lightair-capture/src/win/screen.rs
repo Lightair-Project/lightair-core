@@ -245,11 +245,10 @@ unsafe impl Send for Listed {}
 
 /// Every visible top-level window someone might capture, front to back: not a tool window, not
 /// owned by another window (dialogs and pop-ups go with their owner), not cloaked (another
-/// virtual desktop, a suspended app), not Lightair's own.
+/// virtual desktop, a suspended app). Lightair's own are in it (to record Lightair itself).
 pub(crate) fn top_windows() -> Vec<Listed> {
     let mut handles: Vec<HWND> = Vec::new();
     let _ = unsafe { EnumWindows(Some(add_window), LPARAM(&mut handles as *mut _ as isize)) };
-    let own = std::process::id();
     handles
         .into_iter()
         .filter_map(|hwnd| {
@@ -262,9 +261,6 @@ pub(crate) fn top_windows() -> Vec<Listed> {
             }
             let mut pid = 0u32;
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-            if pid == own {
-                return None;
-            }
             let mut title = [0u16; 512];
             let len = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
             let title = String::from_utf16_lossy(&title[..len]);

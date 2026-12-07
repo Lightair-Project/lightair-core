@@ -56,6 +56,9 @@ pub fn running() -> Vec<Game> {
     let mut games: Vec<(Game, u64)> = Vec::new();
     for listed in top_windows() {
         let (Some(exe), Some(pid)) = (listed.exe.clone(), listed.window.pid) else { continue };
+        if pid as u32 == std::process::id() {
+            continue;
+        }
         let area = listed.window.size.0 as u64 * listed.window.size.1 as u64;
         let game = Game {
             name: stem(&exe),

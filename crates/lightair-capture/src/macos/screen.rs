@@ -195,13 +195,9 @@ fn window_of(window: &SCWindow) -> Window {
 
 pub fn shareable() -> Result<Shareable, Error> {
     let content = content(true)?;
-    let own = own_pid();
-    let windows = unsafe { content.windows() }.iter().map(|w| window_of(&w)).filter(|w| w.pid != Some(own)).collect();
-    let mut apps: Vec<App> = unsafe { content.applications() }
-        .iter()
-        .map(|a| app_of(&a))
-        .filter(|a| a.pid != own && !a.bundle.is_empty())
-        .collect();
+    let windows = unsafe { content.windows() }.iter().map(|w| window_of(&w)).collect();
+    let mut apps: Vec<App> =
+        unsafe { content.applications() }.iter().map(|a| app_of(&a)).filter(|a| !a.bundle.is_empty()).collect();
     apps.sort_by_key(|a| a.name.to_lowercase());
     Ok(Shareable { displays: displays(), windows, apps })
 }

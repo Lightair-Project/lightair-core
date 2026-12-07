@@ -9,8 +9,9 @@ pub struct App {
     pub id: String,
 }
 
-/// Whether a window in a capture's window list is one to leave out: Lightair's own (a mirror),
-/// or the system's (the Dock, the menu bar, Control Centre, the desktop…). `window` is the value
+/// Whether a window in a capture's window list is one to leave out: the system's (the Dock, the
+/// menu bar, Control Centre, the desktop…). Lightair's own stay in, to record Lightair itself
+/// (its preview then shows itself, a mirror, as any screen recorder's does). `window` is the value
 /// the platform's window capture lists: macOS, the window's number; Windows, OBS's
 /// `title:class:exe` window string. Decided by the window's owner (its process, its kind of app,
 /// its program file), never by the names people see, which change with the language.
@@ -78,9 +79,6 @@ mod imp {
     pub fn hide_window(window: &str) -> bool {
         let Ok(number) = window.parse::<u32>() else { return false };
         let Some(pid) = window_owner(number) else { return false };
-        if pid as u32 == std::process::id() {
-            return true;
-        }
         // a regular app (in the Dock) is one to capture; the rest are the system's
         let Some(class) = AnyClass::get(c"NSRunningApplication") else { return false };
         unsafe {
@@ -201,8 +199,7 @@ mod imp {
     pub fn hide_window(window: &str) -> bool {
         // OBS's `title:class:exe` window string, `#3A` for ":" and `#22` for "#" inside each part
         let exe = window.rsplit(':').next().unwrap_or("").replace("#3A", ":").replace("#22", "#").to_lowercase();
-        let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-        SHELL.contains(&exe.as_str()) || own.as_deref() == Some(exe.as_str())
+        SHELL.contains(&exe.as_str())
     }
 
     pub fn running() -> Vec<App> {

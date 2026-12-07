@@ -68,9 +68,9 @@ pub struct Window {
 #[derive(Debug, Clone, Default)]
 pub struct Shareable {
     pub displays: Vec<Display>,
-    /// On-screen windows, front to back, Lightair's own left out.
+    /// On-screen windows, front to back, Lightair's own included (to record Lightair itself).
     pub windows: Vec<Window>,
-    /// Apps with windows, Lightair left out.
+    /// Apps with windows, Lightair included.
     pub apps: Vec<App>,
 }
 
