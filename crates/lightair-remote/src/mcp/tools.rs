@@ -189,7 +189,7 @@ pub(crate) const TOOLS: &[Tool] = &[
         name: "add_object",
         method: "object.add",
         title: "Add an object to a scene",
-        description: "Adds an object in front of the others, centred and fitted to the canvas unless x/y/width/height are given. Kinds and their settings: text (text), image (file: a path), video (local_file: a path; looping), color (color: a number in OBS's colour order, 0xAABBGGRR: opaque red is 0xFF0000FF), browser (url, width, height), display / window / app (display / window / app: a value from list_capture_targets), camera (device from list_capture_targets), microphone (device), timer (seconds), phone_camera (none: a Phone camera layer, paired from Lightair Live with phone_camera pair), widget (widget: one of Lightair's widgets: alerts, chat, scoreboard, lower-third, web-data, input-overlay, captions, visualiser, …; or package: an installed package's id with widget: its widget's name or folder, from plugins list), or another source kind (Lightair keeps the OBS-compatible kind names for its sources). With `source`, shows an existing source again instead of making a new one.",
+        description: "Adds an object in front of the others, centred and fitted to the canvas unless x/y/width/height are given. Kinds and their settings: text (text), image (file: a path), video (local_file: a path; looping), color (color: \"#RRGGBB\", or \"#RRGGBBAA\" with transparency), browser (url, width, height), display / window / app (display / window / app: a value from list_capture_targets), camera (device from list_capture_targets), microphone (device), timer (seconds), phone_camera (none: a Phone camera layer, paired from Lightair Live with phone_camera pair), widget (widget: one of Lightair's widgets: alerts, chat, scoreboard, lower-third, web-data, input-overlay, captions, visualiser, …; or package: an installed package's id with widget: its widget's name or folder, from plugins list), or another source kind (Lightair keeps the OBS-compatible kind names for its sources). With `source`, shows an existing source again instead of making a new one. Colours (color; text's color1 and outline_color) are \"#RRGGBB\" or \"#RRGGBBAA\"; get_source reads them back as numbers in OBS's order, 0xAABBGGRR.",
         properties: r#"{"kind": {"type": "string", "description": "text, image, video, color, browser, display, window, app, camera, microphone, timer, phone_camera, widget, or another source kind"}, "scene": {"type": "string", "description": "Scene id or name (default: the scene being edited)"}, "name": {"type": "string"}, "settings": {"type": "object", "description": "The source's settings (see the kinds)"}, "source": {"type": "string", "description": "An existing source's id or name to show again (kind and settings are then ignored)"}, "x": {"type": "number"}, "y": {"type": "number"}, "width": {"type": "number"}, "height": {"type": "number"}}"#,
         ..BASE
     },
@@ -197,7 +197,7 @@ pub(crate) const TOOLS: &[Tool] = &[
         name: "update_object",
         method: "object.update",
         title: "Change an object",
-        description: "Changes an object's name, position, size, rotation, opacity, visibility or lock, and/or its source's settings (merged into the current ones). Only what's given changes.",
+        description: "Changes an object's name, position, size, rotation, opacity, visibility or lock, and/or its source's settings (merged into the current ones; colours as \"#RRGGBB\"). Only what's given changes.",
         properties: r#"{"object": {"type": "string", "description": "Object id or name"}, "scene": {"type": "string", "description": "Scene id or name (default: the scene being edited)"}, "name": {"type": "string"}, "visible": {"type": "boolean"}, "locked": {"type": "boolean"}, "x": {"type": "number"}, "y": {"type": "number"}, "width": {"type": "number"}, "height": {"type": "number"}, "rotation": {"type": "number", "description": "Degrees"}, "opacity": {"type": "number", "description": "0 to 1"}, "settings": {"type": "object", "description": "Source settings to merge"}}"#,
         required: &["object"],
         idempotent: true,
@@ -260,7 +260,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "effects",
         title: "Video and audio effects",
-        description: "Effects on an object's source (video: colour, keying, blur, beauty, background removal, shaders, …) or on a mixer strip (audio: EQ, compressor, gate, limiter, noise removal, voice, reverb, VST3 and Audio Unit plugins, …). kinds: every effect kind with its settings (`for`: video or audio), and the audio plugins installed; list: the effects on a target; add: adds one (`kind`, `settings`); update: changes one (`effect`: its id, name or kind; `settings` merged, `enabled`); remove: removes one. Name the target with one of object, source, track, bus, mix or master.",
+        description: "Effects on an object's source (video: colour, keying, blur, beauty, background removal, shaders, …) or on a mixer strip (audio: EQ, compressor, gate, limiter, noise removal, voice, reverb, VST3 and Audio Unit plugins, …). kinds: every effect kind with its settings (`for`: video or audio), and the audio plugins installed; list: the effects on a target; add: adds one (`kind`, `settings`; colours as \"#RRGGBB\"); update: changes one (`effect`: its id, name or kind; `settings` merged, `enabled`); remove: removes one. Name the target with one of object, source, track, bus, mix or master.",
         actions: &[
             ("kinds", "effects.kinds", ""),
             ("list", "effects.list", ""),
@@ -282,7 +282,7 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("off", "effects.update", r#"{"enabled": false, "studio": true}"#),
             ("remove", "effects.remove", r#"{"studio": true}"#),
         ],
-        properties: r#"{"object": {"type": "string", "description": "An object's id or name (a camera, usually)"}, "scene": {"type": "string"}, "source": {"type": "string", "description": "Or the source's id or name"}, "look": {"type": "string", "enum": ["beauty", "bg_blur", "bg_remove", "bg_replace", "light", "grade", "stickers", "motion", "ambience"]}, "settings": {"type": "object", "description": "set: the look's settings (bg_blur: {bg_blur: 0-100}; bg_replace: {bg_mode, bg_color, bg_image}; light: {light_preset, light_amt}; beauty: {smooth, …})"}}"#,
+        properties: r#"{"object": {"type": "string", "description": "An object's id or name (a camera, usually)"}, "scene": {"type": "string"}, "source": {"type": "string", "description": "Or the source's id or name"}, "look": {"type": "string", "enum": ["beauty", "bg_blur", "bg_remove", "bg_replace", "light", "grade", "stickers", "motion", "ambience"]}, "settings": {"type": "object", "description": "set: the look's settings (bg_blur: {bg_blur: 0-100}; bg_replace: {bg_mode, bg_color (#RRGGBB), bg_image}; light: {light_preset, light_amt}; beauty: {smooth, …})"}}"#,
         ..BASE
     },
     Tool {
