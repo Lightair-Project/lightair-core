@@ -2,7 +2,6 @@
 //! decoded pictures (pooled, shareable), copies out of a decoder's surfaces, and reading a
 //! picture back into memory.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
     D3D11_FENCE_FLAG_NONE, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
     D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
@@ -53,8 +52,6 @@ pub struct Device {
     /// Signalled after each picture copied out, so the decoding goes on while the GPU finishes
     /// it (whoever reads the picture waits for its value); `None` when the device has no fences.
     fence: Option<Fence>,
-    /// The driver refused a picture texture bound for decoding too: shader resource alone.
-    shader_only: AtomicBool,
 }
 
 /// A fence and the last value signalled on it.
@@ -118,16 +115,7 @@ fn wrap(device: ID3D11Device, engine: bool) -> Result<Device> {
     let video: ID3D11VideoDevice = device.cast().map_err(platform(what))?;
     let video_context: ID3D11VideoContext = context.cast().map_err(platform(what))?;
     let fence = Fence::new(&device, &context);
-    Ok(Device {
-        device,
-        context,
-        video,
-        video_context,
-        engine,
-        query: Mutex::new(None),
-        fence,
-        shader_only: AtomicBool::new(false),
-    })
+    Ok(Device { device, context, video, video_context, engine, query: Mutex::new(None), fence })
 }
 
 /// The device to decode on: the engine's when it was given and decodes video, else one of the
@@ -276,13 +264,8 @@ impl Device {
         }
     }
 
-    /// A texture for a decoded picture, read by shaders and by a video processor. A video
-    /// processor's input view needs a YUV texture bound for decoding or rendering (some drivers
-    /// refuse it on one bound as a shader resource alone, and nothing is drawn), so it's bound
-    /// for decoding too; a driver that won't make that gets a shader resource alone, from then on.
     fn texture(&self, width: u32, height: u32, format: DXGI_FORMAT, shared: bool) -> Result<ID3D11Texture2D> {
-        let shader = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-        let mut desc = D3D11_TEXTURE2D_DESC {
+        let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
@@ -290,7 +273,7 @@ impl Device {
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: shader | D3D11_BIND_DECODER.0 as u32,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: if shared {
                 (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32
@@ -299,14 +282,6 @@ impl Device {
             },
         };
         let mut out = None;
-        if !self.shader_only.load(Ordering::Relaxed) {
-            if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }.is_ok() && out.is_some() {
-                return out.ok_or_else(|| Error::Invalid("no texture".into()));
-            }
-            self.shader_only.store(true, Ordering::Relaxed);
-            tracing::debug!(?format, "Direct3D 11 won't bind a picture texture for decoding: a shader resource alone");
-        }
-        desc.BindFlags = shader;
         unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out)) }
             .map_err(platform("Direct3D 11 wouldn't make a texture for a decoded picture"))?;
         out.ok_or_else(|| Error::Invalid("no texture".into()))
