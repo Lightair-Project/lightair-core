@@ -966,7 +966,8 @@ impl Default for Reconnect {
     }
 }
 
-/// Which video encoder. The hardware ones are Apple's (VideoToolbox).
+/// Which video encoder: the hardware ones are Apple's (VideoToolbox) on macOS, the graphics
+/// card's on Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoEncoder {
@@ -977,6 +978,9 @@ pub enum VideoEncoder {
     Hevc,
     /// ProRes 422: editing quality, large files, MOV only, no bitrate.
     ProRes,
+    /// AV1 on the graphics card (Windows: NVIDIA RTX 40, AMD RX 7000, Intel Arc and later):
+    /// the smallest files; recordings only.
+    Av1,
     /// x264 in software: uses the CPU.
     X264,
 }
@@ -987,6 +991,7 @@ impl VideoEncoder {
             VideoEncoder::H264 => "H.264",
             VideoEncoder::Hevc => "HEVC",
             VideoEncoder::ProRes => "ProRes 422",
+            VideoEncoder::Av1 => "AV1",
             VideoEncoder::X264 => "x264",
         }
     }
@@ -1110,6 +1115,9 @@ pub struct RecordingSettings {
     pub canvases: Vec<Id>,
     #[serde(default)]
     pub encoder: VideoEncoder,
+    /// Record HEVC and AV1 in 10 bits (HEVC Main 10): smoother gradients. Ignored by the others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ten_bit: bool,
     /// Recorded height; the width follows the canvas. `None`: the canvas's own size.
     #[serde(default)]
     pub height: Option<u32>,
@@ -1173,6 +1181,7 @@ impl Default for RecordingSettings {
             canvas: None,
             canvases: Vec::new(),
             encoder: VideoEncoder::H264,
+            ten_bit: false,
             height: None,
             audio_kbps: 192,
             split_minutes: None,

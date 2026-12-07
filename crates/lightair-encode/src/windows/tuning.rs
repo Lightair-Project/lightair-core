@@ -299,7 +299,7 @@ impl Plan {
         };
         let ten_bit = match settings.codec {
             VideoCodec::Hevc { main10 } => main10,
-            VideoCodec::Av1 => settings.input == InputFormat::P010,
+            VideoCodec::Av1 => settings.av1_ten_bit || settings.input == InputFormat::P010,
             _ => false,
         };
         Plan {

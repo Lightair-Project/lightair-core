@@ -146,6 +146,9 @@ pub struct VideoSettings {
     /// H.264's profile (HEVC's is the codec's `main10`). Apple's encoders follow it; the others
     /// keep their own.
     pub h264_profile: H264Profile,
+    /// AV1 in 10 bits from 8-bit pictures (HEVC's is the codec's `main10`; 10-bit input is always
+    /// encoded in 10 bits). Windows' hardware encoders follow it.
+    pub av1_ten_bit: bool,
     /// Constant quality instead of an average bitrate, 0.0 (smallest) to 1.0 (best), under
     /// `max_bitrate_kbps` when one is given; `None`: the bitrate. Apple's encoders follow it.
     pub quality: Option<f32>,
@@ -178,6 +181,7 @@ impl VideoSettings {
             color: Color::BT709,
             hardware: Hardware::Prefer,
             h264_profile: H264Profile::High,
+            av1_ten_bit: false,
             quality: None,
             spatial_aq: None,
             alpha: None,
