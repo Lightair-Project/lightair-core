@@ -7,3 +7,7 @@ c3f1279
 # decision, with the CLA agreed privately): those two commits only, not the author.
 0f83c9b
 3ddbd54
+# lightair-core #14 and #16 (Windows media-source fixes by contributors, merged 7 December 2026 on
+# the owner's decision): those two commits only, not the authors.
+cc999d2
+f0fa5d5
