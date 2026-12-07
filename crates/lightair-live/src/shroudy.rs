@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::oauth::{encode, post_form};
 
 /// Lightair's Kick client at the owner's shroudy.
-pub const KICK: &str = "https://shroudy.bregas-sat1.workers.dev/v1/lightair/oauth/kick";
+pub const KICK: &str = "https://shroudy.lightair.app/v1/lightair/oauth/kick";
 
 /// The return addresses shroudy's Kick client knows (its `src/apps.ts`), by name: where the
 /// browser is sent after signing in.
