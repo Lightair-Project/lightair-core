@@ -238,12 +238,16 @@ pub fn ship(args: &[String]) -> anyhow::Result<()> {
             if app.name == "desktop" {
                 run(app.name, &mut xtask(&app.dir, &["check"]))?;
             }
+            // only what the pin wrote: another session's edits in the same checkout stay theirs
             run(
                 app.name,
                 Command::new("git").arg("-C").arg(&app.dir).args([
                     "commit",
-                    "-am",
+                    "-m",
                     &format!("Pin lightair-core {short}"),
+                    "--",
+                    "Cargo.toml",
+                    "Cargo.lock",
                 ]),
             )?;
         }
