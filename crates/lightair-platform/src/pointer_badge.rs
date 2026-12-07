@@ -1,7 +1,8 @@
 //! A small badge by the real pointer, on the user's screen only, while what viewers see is
 //! zoomed in (the live follow-zoom, `lightair_engine::pointer::live_zoom`): a static magnifier in
-//! a small dark circle, nothing that changes with the zoom so it doesn't draw the eye. Clicks go
-//! through it, it never takes focus, and it's on every Space.
+//! a small dark circle with a white edge, close by the arrow, nothing that changes with the zoom
+//! so it doesn't draw the eye. Clicks go through it, it never takes focus, and it's on every
+//! Space.
 //!
 //! Kept out of the picture: the window is marked not to be shared (NSWindowSharingNone), and
 //! ScreenCaptureKit leaves it out of display streams, OBS's screen capture's included, even
@@ -81,9 +82,9 @@ mod imp {
 
     /// Its size (points, a circle), and where it sits from the pointer's tip (below right of the
     /// arrow).
-    const W: f64 = 22.0;
-    const H: f64 = 22.0;
-    const OFFSET: (f64, f64) = (16.0, 20.0);
+    const W: f64 = 16.0;
+    const H: f64 = 16.0;
+    const OFFSET: (f64, f64) = (11.0, 13.0);
 
     pub struct Badge {
         panel: Retained<AnyObject>,
@@ -125,13 +126,13 @@ mod imp {
                 let _: () = msg_send![&*content, setWantsLayer: Bool::YES];
                 let layer: Option<Retained<AnyObject>> = msg_send![&*content, layer];
                 if let (Some(layer), Some(fill), Some(edge)) =
-                    (layer, color(0.08, 0.08, 0.09, 0.86), color(1.0, 0.565, 0.0, 1.0))
+                    (layer, color(0.08, 0.08, 0.09, 0.86), color(1.0, 1.0, 1.0, 1.0))
                 {
                     let fill: *mut CgColor = msg_send![&*fill, CGColor];
                     let edge: *mut CgColor = msg_send![&*edge, CGColor];
                     let _: () = msg_send![&*layer, setBackgroundColor: fill];
                     let _: () = msg_send![&*layer, setBorderColor: edge];
-                    let _: () = msg_send![&*layer, setBorderWidth: 1.5f64];
+                    let _: () = msg_send![&*layer, setBorderWidth: 1.25f64];
                     let _: () = msg_send![&*layer, setCornerRadius: H / 2.0];
                 }
                 let white = color(1.0, 1.0, 1.0, 1.0)?;
@@ -143,7 +144,7 @@ mod imp {
                         msg_send![image_class, imageWithSystemSymbolName: &*name, accessibilityDescription: nil];
                     if let (Some(image), Some(view_class)) = (image, AnyClass::get(c"NSImageView")) {
                         let view: Retained<AnyObject> = msg_send![view_class, imageViewWithImage: &*image];
-                        let _: () = msg_send![&*view, setFrame: rect((W - 14.0) / 2.0, (H - 14.0) / 2.0, 14.0, 14.0)];
+                        let _: () = msg_send![&*view, setFrame: rect((W - 10.0) / 2.0, (H - 10.0) / 2.0, 10.0, 10.0)];
                         let _: () = msg_send![&*view, setContentTintColor: &*white];
                         let _: () = msg_send![&*content, addSubview: &*view];
                     }
