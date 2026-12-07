@@ -1,6 +1,7 @@
 //! A small badge by the real pointer, on the user's screen only, while what viewers see is
-//! zoomed in (the live follow-zoom, `lightair_engine::pointer::live_zoom`): a magnifier and how
-//! far ("2×"). Clicks go through it, it never takes focus, and it's on every Space.
+//! zoomed in (the live follow-zoom, `lightair_engine::pointer::live_zoom`): a static magnifier in
+//! a small dark circle, nothing that changes with the zoom so it doesn't draw the eye. Clicks go
+//! through it, it never takes focus, and it's on every Space.
 //!
 //! Kept out of the picture: the window is marked not to be shared (NSWindowSharingNone), and
 //! ScreenCaptureKit leaves it out of display streams, OBS's screen capture's included, even
@@ -21,16 +22,10 @@ impl Badge {
         imp::Badge::new().map(|imp| Badge { imp })
     }
 
-    /// Shows it by the pointer with the zoom it's at, or hides it (`None`).
-    pub fn show(&mut self, zoom: Option<f32>) {
-        self.imp.show(zoom)
+    /// Shows it by the pointer (following it while shown), or hides it.
+    pub fn show(&mut self, shown: bool) {
+        self.imp.show(shown)
     }
-}
-
-/// The zoom as the badge says it: "2×", "1.5×".
-pub fn label(zoom: f32) -> String {
-    let z = (zoom * 10.0).round() / 10.0;
-    if (z - z.round()).abs() < 0.05 { format!("{}×", z.round() as i64) } else { format!("{z:.1}×") }
 }
 
 #[cfg(target_os = "macos")]
@@ -80,19 +75,18 @@ mod imp {
         const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
     }
 
-    // NSPanel, NSTextField, NSImageView
+    // NSPanel, NSImageView
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
 
-    /// Its size (points), and where it sits from the pointer's tip (below right of the arrow).
-    const W: f64 = 58.0;
-    const H: f64 = 24.0;
+    /// Its size (points, a circle), and where it sits from the pointer's tip (below right of the
+    /// arrow).
+    const W: f64 = 22.0;
+    const H: f64 = 22.0;
     const OFFSET: (f64, f64) = (16.0, 20.0);
 
     pub struct Badge {
         panel: Retained<AnyObject>,
-        label: Retained<AnyObject>,
-        text: String,
         shown: bool,
     }
 
@@ -126,7 +120,7 @@ mod imp {
                 // NSWindowSharingNone: never in a screen capture
                 let _: () = msg_send![&*panel, setSharingType: 0usize];
 
-                // a dark pill
+                // a dark circle
                 let content: Retained<AnyObject> = msg_send![&*panel, contentView];
                 let _: () = msg_send![&*content, setWantsLayer: Bool::YES];
                 let layer: Option<Retained<AnyObject>> = msg_send![&*content, layer];
@@ -149,38 +143,22 @@ mod imp {
                         msg_send![image_class, imageWithSystemSymbolName: &*name, accessibilityDescription: nil];
                     if let (Some(image), Some(view_class)) = (image, AnyClass::get(c"NSImageView")) {
                         let view: Retained<AnyObject> = msg_send![view_class, imageViewWithImage: &*image];
-                        let _: () = msg_send![&*view, setFrame: rect(8.0, 4.0, 16.0, 16.0)];
+                        let _: () = msg_send![&*view, setFrame: rect((W - 14.0) / 2.0, (H - 14.0) / 2.0, 14.0, 14.0)];
                         let _: () = msg_send![&*view, setContentTintColor: &*white];
                         let _: () = msg_send![&*content, addSubview: &*view];
                     }
                 }
-                // how far
-                let field_class = AnyClass::get(c"NSTextField")?;
-                let empty = NSString::from_str("");
-                let label: Retained<AnyObject> = msg_send![field_class, labelWithString: &*empty];
-                let font: Retained<AnyObject> =
-                    msg_send![AnyClass::get(c"NSFont")?, monospacedDigitSystemFontOfSize: 12.0f64, weight: 0.4f64];
-                let _: () = msg_send![&*label, setFont: &*font];
-                let _: () = msg_send![&*label, setTextColor: &*white];
-                let _: () = msg_send![&*label, setFrame: rect(26.0, 4.0, W - 30.0, 16.0)];
-                let _: () = msg_send![&*content, addSubview: &*label];
-                Some(Badge { panel, label, text: String::new(), shown: false })
+                Some(Badge { panel, shown: false })
             }
         }
 
-        pub fn show(&mut self, zoom: Option<f32>) {
-            let Some(zoom) = zoom else {
+        pub fn show(&mut self, shown: bool) {
+            if !shown {
                 if self.shown {
                     self.shown = false;
                     let _: () = unsafe { msg_send![&*self.panel, orderOut: std::ptr::null_mut::<AnyObject>()] };
                 }
                 return;
-            };
-            let text = super::label(zoom);
-            if text != self.text {
-                let s = NSString::from_str(&text);
-                let _: () = unsafe { msg_send![&*self.label, setStringValue: &*s] };
-                self.text = text;
             }
             // global points (top-left origin) → AppKit's (bottom-left of the main display)
             let (px, py) = crate::input::pointer();
@@ -212,6 +190,6 @@ mod imp {
             None
         }
 
-        pub fn show(&mut self, _: Option<f32>) {}
+        pub fn show(&mut self, _: bool) {}
     }
 }
