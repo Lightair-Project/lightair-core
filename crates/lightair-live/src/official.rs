@@ -967,6 +967,62 @@ fn twitch_key_of(v: &Value) -> Result<String, String> {
         .ok_or_else(|| "Twitch didn't give the stream key".into())
 }
 
+/// Where the signed-in Kick channel streams: its stream URL and key (`GET channels`, scope
+/// `streamkey:read`; an older sign-in without it is asked to sign in again).
+pub fn kick_ingest() -> Result<Ingest, String> {
+    let v = call("kick", "GET", &format!("{KICK}/channels"), None)?;
+    kick_ingest_of(&v)
+}
+
+fn kick_ingest_of(v: &Value) -> Result<Ingest, String> {
+    let s = &v["data"][0]["stream"];
+    let text = |k: &str| s[k].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+    match (text("url"), text("key")) {
+        (Some(url), Some(key)) => Ok(Ingest { url, key, broadcast: None }),
+        _ => Err("Kick needs you to sign in again to give Lightair your stream key.".into()),
+    }
+}
+
+/// Where the signed-in X account streams: its source named Lightair, else its first, else one
+/// made now (`GET`/`POST 2/sources`), at the source's RTMPS address with its key
+/// (`GET 2/sources/:id/stream_key`; `broadcast.read` and `broadcast.write`).
+pub fn x_ingest() -> Result<Ingest, String> {
+    let v = call("x", "GET", &format!("{XAPI}/sources"), None)?;
+    let (id, url) = match x_source_of(&v) {
+        Some(found) => found,
+        None => {
+            let made = call(
+                "x",
+                "POST",
+                &format!("{XAPI}/sources"),
+                Some(json!({"name": "Lightair", "region": "us-east-1"})),
+            )?;
+            let d = &made["data"];
+            let (id, url) = x_source_fields(d).ok_or("X didn't make a stream source")?;
+            // the new source's answer carries its key
+            if let Some(key) = d["stream_key"].as_str().filter(|k| !k.is_empty()) {
+                return Ok(Ingest { url, key: key.to_string(), broadcast: None });
+            }
+            (id, url)
+        }
+    };
+    let k = call("x", "GET", &format!("{XAPI}/sources/{}/stream_key", oauth::encode(&id)), None)?;
+    let key = k["data"]["stream_key"].as_str().filter(|k| !k.is_empty()).ok_or("X didn't give the stream key")?;
+    Ok(Ingest { url, key: key.to_string(), broadcast: None })
+}
+
+/// A source's id and ingest address (RTMPS where given).
+fn x_source_fields(s: &Value) -> Option<(String, String)> {
+    let url = s["rtmps_url"].as_str().filter(|u| !u.is_empty()).or(s["rtmp_url"].as_str()).filter(|u| !u.is_empty())?;
+    Some((s["id"].as_str().filter(|i| !i.is_empty())?.to_string(), url.to_string()))
+}
+
+/// The source to stream to in a `GET 2/sources` answer: Lightair's, else the first.
+fn x_source_of(v: &Value) -> Option<(String, String)> {
+    let list = v["data"].as_array()?;
+    list.iter().find(|s| s["name"].as_str() == Some("Lightair")).or(list.first()).and_then(x_source_fields)
+}
+
 /// The channel's reusable stream (made once if there's none): its id and where it ingests.
 pub fn youtube_ingest() -> Result<(String, Ingest), String> {
     let v = call(

@@ -318,9 +318,10 @@ pub fn authorize(provider: &str, redirect: &str) -> Result<(String, Pending), St
         "x" => {
             ("https://x.com/i/oauth2/authorize", "broadcast.read broadcast.write tweet.read users.read offline.access")
         }
-        "kick" => {
-            ("https://id.kick.com/oauth/authorize", "user:read channel:read channel:write chat:write moderation:ban")
-        }
+        "kick" => (
+            "https://id.kick.com/oauth/authorize",
+            "user:read channel:read channel:write chat:write moderation:ban streamkey:read",
+        ),
         other => return Err(format!("no sign-in page for {other}")),
     };
     let mut url = format!(
