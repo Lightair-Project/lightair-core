@@ -1328,7 +1328,6 @@ enum ScanResult {
     Done(Option<(u64, i64)>, Option<i64>),
 }
 
-/// The timestamp `raw` placed in the epoch that starts at `start` (a little earlier counts).
 /// 90 kHz ticks a picture lasts at an MPEG-2 sequence header's `frame_rate_code`.
 fn mpeg2_frame_ticks(code: u8) -> Option<f64> {
     let (num, den) = match code {
@@ -1345,6 +1344,7 @@ fn mpeg2_frame_ticks(code: u8) -> Option<f64> {
     Some(90_000.0 * den / num)
 }
 
+/// The timestamp `raw` placed in the epoch that starts at `start` (a little earlier counts).
 fn unwrap_near_start(raw: i64, start: i64) -> i64 {
     let floor = start - 5 * 90_000;
     let mut v = raw;

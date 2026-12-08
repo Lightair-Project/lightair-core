@@ -865,7 +865,8 @@ fn apply_bitrate(codec: &ICodecAPI, settings: &VideoSettings, rate_control: Rate
 }
 
 /// The GPU maker's own encoder, else its Media Foundation transform (see
-/// [`tuning::order`]); the error of the last one tried when none starts.
+/// [`tuning::order`]). When none starts, the error of the last one tried, except that a GPU
+/// maker's refusal is kept over Media Foundation's refusal of the same settings.
 fn start_any(
     shared: &Arc<Shared>,
     device: &ID3D11Device,

@@ -11,3 +11,10 @@ c3f1279
 # the owner's decision): those two commits only, not the authors.
 cc999d2
 f0fa5d5
+# lightair-core #18, #20, #22 and #24 (an MPEG-TS, two Windows encoder and an RTMP fix by a
+# contributor, merged 8 December 2026 on the owner's decision, the CLA settled privately): those
+# four commits only, not the author.
+7124644
+2b7197a
+14e0fbc
+e4d7009
