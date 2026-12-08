@@ -813,11 +813,15 @@ impl RtmpSender {
         let len = match &m {
             Out::Video { data, .. } | Out::Audio { data, .. } => data.len() as u64,
         };
-        match self.tx.try_send(m) {
-            Ok(()) => {
-                self.counters.queued.fetch_add(len, Ordering::Relaxed);
-                Pushed::Queued
-            }
+        // counted before it's queued: the connection can take it (and count it off) before
+        // `try_send` returns
+        self.counters.queued.fetch_add(len, Ordering::Relaxed);
+        let pushed = self.tx.try_send(m);
+        if pushed.is_err() {
+            self.counters.queued.fetch_sub(len, Ordering::Relaxed);
+        }
+        match pushed {
+            Ok(()) => Pushed::Queued,
             Err(TrySendError::Full(_)) => {
                 self.counters.dropped.fetch_add(1, Ordering::Relaxed);
                 self.counters.keyframe.store(true, Ordering::Relaxed);
