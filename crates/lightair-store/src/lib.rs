@@ -35,7 +35,9 @@ use serde::{Deserialize, Serialize};
 
 /// Current on-disk canvas. Bump it and add a migration in [`migrate`] when the schema changes.
 /// 2: capture sources use Lightair's portable kinds (lightair_model::kinds).
-pub const FORMAT_VERSION: u32 = 2;
+/// 3: colours in sources and effects are "#RRGGBB(AA)", not OBS's 0xAABBGGRR numbers
+/// (lightair_model::colour).
+pub const FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -205,6 +207,8 @@ pub fn load_snapshot(dir: &Path) -> Result<Workspace, StoreError> {
     };
     // canvas 1 stored OBS's macOS capture ids
     lightair_model::kinds::migrate(&mut workspace);
+    // up to 2, colours were OBS's 0xAABBGGRR numbers
+    lightair_model::colour::workspace_to_hex(&mut workspace);
     Ok(workspace)
 }
 
@@ -219,7 +223,8 @@ fn migrate(manifest: serde_json::Value, from: u32) -> serde_json::Value {
                 v["formatVersion"] = 1.into();
                 v
             }
-            // 1 → 2: the sources' kinds (load_snapshot); the manifest is the same
+            // 1 → 2: the sources' kinds; 2 → 3: colours as hex (both in load_snapshot); the
+            // manifest is the same
             _ => value,
         };
     }

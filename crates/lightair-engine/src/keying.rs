@@ -36,9 +36,10 @@ fn settings(e: &lightair_model::Effect) -> Map<String, Value> {
     s
 }
 
-/// 0xAABBGGRR, as the desktop stores colours, as rgb 0–1.
-fn rgb(abgr: u64) -> [f32; 3] {
-    [(abgr & 0xFF) as f32 / 255.0, ((abgr >> 8) & 0xFF) as f32 / 255.0, ((abgr >> 16) & 0xFF) as f32 / 255.0]
+/// A colour as rgb 0–1.
+fn rgb(c: lightair_model::Colour) -> [f32; 3] {
+    let [r, g, b, _] = c.unit();
+    [r, g, b]
 }
 
 /// Background removal on macOS's own camera effect (its "macOS" model): macOS paints a pure
@@ -71,7 +72,10 @@ pub fn steps(source: &Source) -> Vec<Step> {
         .chain(source.effects.iter().filter(|e| e.enabled && KINDS.contains(&e.kind.as_str())).map(|e| {
             let s = settings(e);
             let num = |k: &str, d: f64| s.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
-            let key = s.get("key_color").and_then(Value::as_u64).unwrap_or(0xFF00FF00);
+            let key = s
+                .get("key_color")
+                .and_then(lightair_model::Colour::of)
+                .unwrap_or(lightair_model::Colour::rgb(0x00FF00));
             match e.kind.as_str() {
                 "sharpness_filter_v2" => Step {
                     mode: 1,

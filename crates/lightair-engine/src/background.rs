@@ -21,8 +21,7 @@ pub struct Look {
     pub feather: f32,
     /// −100–100: the edge drawn in (−) or out (+).
     pub shift: f32,
-    /// 0xAABBGGRR, as the desktop stores colours.
-    pub colour: u32,
+    pub colour: lightair_model::Colour,
     pub image: Option<String>,
     /// Vision's levels: 0 fast, 1 balanced, 2 accurate.
     pub quality: u32,
@@ -62,7 +61,7 @@ pub fn look(source: &Source) -> Option<Look> {
         blur: num("bg_blur", 60.0),
         feather: num("bg_feather", 30.0),
         shift: num("bg_shift", 0.0),
-        colour: s.get("bg_color").and_then(Value::as_u64).unwrap_or(0xFF1A_1A1A) as u32,
+        colour: s.get("bg_color").and_then(lightair_model::Colour::of).unwrap_or(lightair_model::Colour::rgb(0x1A1A1A)),
         image,
         quality: s.get("bg_quality").and_then(Value::as_u64).unwrap_or(1).min(2) as u32,
     })
@@ -339,9 +338,9 @@ pub fn draw(
         threshold,
         softness,
         0.0,
-        (c & 0xFF) as f32 / 255.0,
-        ((c >> 8) & 0xFF) as f32 / 255.0,
-        ((c >> 16) & 0xFF) as f32 / 255.0,
+        c.r as f32 / 255.0,
+        c.g as f32 / 255.0,
+        c.b as f32 / 255.0,
         1.0,
         mask.rotation as f32,
         if mask.mirrored { 1.0 } else { 0.0 },

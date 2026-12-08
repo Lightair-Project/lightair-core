@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod clipboard;
+pub mod colour;
 pub mod command;
 pub mod command_list;
 pub mod diff;
@@ -13,6 +14,7 @@ pub mod screen_layouts;
 pub mod templates;
 
 pub use clipboard::{Clip, SceneAsset};
+pub use colour::Colour;
 pub use command::{Command, CommandError};
 pub use diff::{ObjectPatch, Patch, diff, diff_objects};
 pub use document::{Change, Document};

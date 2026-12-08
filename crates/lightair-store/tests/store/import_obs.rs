@@ -32,6 +32,14 @@ fn scenes_inputs_and_order() {
 }
 
 #[test]
+fn an_obs_colour_comes_in_as_the_same_colour_in_hex() {
+    let (p, _) = imported();
+    let bg = p.sources.values().find(|i| i.name == "Backdrop").unwrap();
+    // OBS's 0xFF0000FF (0xAABBGGRR): opaque red
+    assert_eq!(bg.settings["color"], "#FF0000");
+}
+
+#[test]
 fn geometry() {
     let (p, _) = imported();
     let f = p.primary_canvas().id;

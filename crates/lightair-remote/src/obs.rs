@@ -623,7 +623,12 @@ impl Session {
             }
             "GetInputSettings" => {
                 let src = self.call("source.get", json!({"source": input_ref(d)?}))?;
-                json!({"inputSettings": src["settings"], "inputKind": obs_kind(src["kind"].as_str().unwrap_or(""))})
+                let kind = src["kind"].as_str().unwrap_or("");
+                // OBS tools read colours as OBS keeps them, 0xAABBGGRR numbers (Lightair keeps
+                // "#RRGGBB"); what they send back is made hex again where it comes in
+                let mut settings = src["settings"].clone();
+                lightair_model::colour::settings_to_obs(&mut settings, lightair_model::colour::source_keys(kind));
+                json!({"inputSettings": settings, "inputKind": obs_kind(kind)})
             }
             "SetInputSettings" => {
                 let settings = field(d, "inputSettings")?.clone();

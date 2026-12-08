@@ -112,6 +112,67 @@ fn a_format_1_workspace_opens_with_portable_kinds_and_is_saved_upgraded() {
 }
 
 #[test]
+fn a_format_2_workspace_opens_with_the_same_colours_as_hex() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut workspace = Workspace::new("Old");
+    let canvas = workspace.primary_canvas().id;
+    let mut fill = Source::new("Fill", "color_source_v3", json!({"color": "#33669980", "width": 64}));
+    fill.effects.push(lightair_model::Effect::new("Mono", "fx.mono", json!({"tint_color": "#FF8000", "tint": 0.5})));
+    let text = Source::new("Title", "text_ft2_source_v2", json!({"text": "Hi", "color1": "#112233"}));
+    let mut layout = Layout::boxed(0.0, 0.0, 100.0, 100.0);
+    let mut shape = lightair_model::Shape::new(lightair_model::ShapeKind::Rounded);
+    shape.border_color = lightair_model::Colour::rgb(0x0000FF);
+    layout.shape = Some(shape);
+    let mut scene = Scene::new("Main");
+    scene.screen = Some(lightair_model::ScreenZoomPointer {
+        pointer_color: lightair_model::Colour::rgb(0xFF9000),
+        ..Default::default()
+    });
+    let object = Object::new("Fill", fill.id, [(canvas, layout)]);
+    let (fill_id, scene_id) = (fill.id, scene.id);
+    for c in [
+        Command::AddSource { source: fill },
+        Command::AddSource { source: text },
+        Command::AddScene { scene, index: None },
+        Command::AddObject { scene: scene_id, object, index: None },
+    ] {
+        c.apply(&mut workspace).unwrap();
+    }
+    save(dir.path(), &workspace).unwrap();
+
+    // as a format-2 Lightair wrote it: every colour a 0xAABBGGRR number
+    let edit = |file: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let path = dir.path().join(file);
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(&mut v);
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    edit("workspace.json", &|m| m["formatVersion"] = 2.into());
+    edit("sources.json", &|sources| {
+        for s in sources.as_array_mut().unwrap() {
+            if s["name"] == "Fill" {
+                s["settings"]["color"] = 0x80996633u32.into();
+                s["effects"][0]["settings"]["tint_color"] = 0xFF0080FFu32.into();
+            } else {
+                s["settings"]["color1"] = 0xFF332211u32.into();
+            }
+        }
+    });
+    edit(&format!("scenes/{scene_id}.json"), &|s| {
+        s["objects"][0]["layouts"][canvas.to_string()]["shape"]["border_color"] = 0xFFFF0000u32.into();
+        s["screen"]["pointer_color"] = 0xFF0090FFu32.into();
+    });
+
+    let opened = Package::open(dir.path(), || unreachable!("package exists")).unwrap();
+    assert_eq!(opened.workspace, workspace);
+    // and saved that way: the file has hex
+    let sources: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("sources.json")).unwrap()).unwrap();
+    let saved = sources.as_array().unwrap().iter().find(|s| s["id"] == json!(fill_id)).unwrap();
+    assert_eq!(saved["settings"]["color"], "#33669980", "{saved}");
+}
+
+#[test]
 fn a_workspace_saved_as_a_project_opens_and_is_renamed() {
     let dir = tempfile::tempdir().unwrap();
     let (mut workspace, cmds) = sample();

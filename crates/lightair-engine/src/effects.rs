@@ -53,7 +53,7 @@ pub fn controls_json(d: &EffectDef) -> Value {
                 "options": options.iter().map(|(l, v)| json!({ "label": l, "value": pick(*v) })).collect::<Vec<_>>(),
             }),
             Control::Colour { key, label, default } => {
-                json!({ "type": "colour", "key": key, "label": label, "default": default, "format": "0xAABBGGRR" })
+                json!({ "type": "colour", "key": key, "label": label, "default": default.value(), "format": "hex" })
             }
             // the grades phones draw, as a choice
             Control::Presets { key, label, default, set: catalog::Presets::Grade } => json!({

@@ -2,6 +2,7 @@
 
 mod audio;
 mod clipboard;
+mod colours;
 mod document;
 mod hierarchy;
 mod recording;

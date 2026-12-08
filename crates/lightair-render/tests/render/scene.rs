@@ -194,11 +194,11 @@ fn shapes_cut_out_and_tilts_recede() {
     assert!(is(&f, 160, 90, RED) && is(&f, 160, 44, RED) && is(&f, 114, 90, RED));
     assert!(is(&f, 114, 44, BLACK) && is(&f, 205, 135, BLACK));
 
-    // a border: the outermost pixels in its colour (0xAABBGGRR: opaque blue)
+    // a border: the outermost pixels in its colour
     let mut shape = Shape::new(ShapeKind::Rounded);
     shape.radius = 0.0;
     shape.border = 10.0;
-    shape.border_color = 0xFFFF0000;
+    shape.border_color = lightair_model::Colour::rgb(0x0000FF);
     l.shape = Some(shape);
     let scene = s.scene(vec![s.object("red", l)]);
     let f = r.frame(&s.ws, scene, s.canvas, &mut Test, 0.0);

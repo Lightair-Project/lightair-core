@@ -168,13 +168,12 @@ fn sample_workspace(rgb: u32) -> (Workspace, Id, Id) {
 }
 
 fn sample_scene(ws: &mut Workspace, name: &str, rgb: u32) -> Id {
-    let abgr = 0xFF00_0000 | ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
     let (w, h) = (ws.canvases[0].width, ws.canvases[0].height);
     // a plain colour, or (rgb 0) the test pattern a camera shows
     let source = if rgb == 0 {
         Source::new(name, lightair_model::kinds::CAMERA, json!({}))
     } else {
-        Source::new(name, COLOUR, json!({"color": abgr, "width": w, "height": h}))
+        Source::new(name, COLOUR, json!({"color": lightair_model::Colour::rgb(rgb).value(), "width": w, "height": h}))
     };
     let sid = source.id;
     let scene = Scene::new(name.to_string());
@@ -248,10 +247,10 @@ impl Pictures for CheckPictures {
                 Some(Shot { picture: Picture::Rgba(r.rgba), size: r.size, premultiplied: true })
             }
             COLOUR => {
-                let abgr = s["color"].as_u64().unwrap_or(0xFFFF_FFFF) as u32;
+                let c = lightair_model::Colour::get(s, "color", lightair_model::Colour::WHITE);
                 let w = s["width"].as_u64().unwrap_or(1920).clamp(1, 4096) as u32;
                 let h = s["height"].as_u64().unwrap_or(1080).clamp(1, 4096) as u32;
-                let px = [(abgr & 0xFF) as u8, (abgr >> 8 & 0xFF) as u8, (abgr >> 16 & 0xFF) as u8, (abgr >> 24) as u8];
+                let px = [c.r, c.g, c.b, c.a];
                 Some(Shot::rgba(px.repeat((w * h) as usize), (w, h)))
             }
             k if k == lightair_model::kinds::CAMERA
@@ -308,28 +307,25 @@ fn test_pattern((w, h): (u32, u32)) -> Shot {
 /// A text source's settings (OBS's text source format, `text_ft2`, as the desktop writes them)
 /// as a text style.
 fn text_style(s: &Value, text: String) -> lightair_render::sequence::TextStyle {
-    let rgb_of = |abgr: u64| {
-        let v = abgr as u32;
-        ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF)
-    };
+    use lightair_model::Colour;
     let font = &s["font"];
     let family = font["face"].as_str().filter(|f| !f.is_empty()).map(str::to_string);
     let bold = font["flags"].as_i64().unwrap_or(0) & 1 == 1;
     lightair_render::sequence::TextStyle {
         text,
         size: font["size"].as_f64().unwrap_or(72.0) as f32,
-        color: rgb_of(s["color1"].as_u64().unwrap_or(0xFFFF_FFFF)),
+        color: Colour::get(s, "color1", Colour::WHITE).rgb_u32(),
         bold,
         align: match s["align"].as_str() {
             Some("left") => 0,
             Some("right") => 2,
             _ => 1,
         },
-        background: s["background"].as_u64().map(|c| (rgb_of(c), ((c >> 24) & 0xFF) as f32 / 255.0)),
+        background: s.get("background").and_then(Colour::of).map(|c| (c.rgb_u32(), c.a as f32 / 255.0)),
         outline: s["outline"]
             .as_bool()
             .filter(|o| *o)
-            .map(|_| rgb_of(s["outline_color"].as_u64().unwrap_or(0xFF00_0000))),
+            .map(|_| Colour::get(s, "outline_color", Colour::BLACK).rgb_u32()),
         width: s["width"].as_f64().unwrap_or(4096.0) as f32,
         font: family.map(|f| lightair_fonts::FontRef::new(f, if bold { 700 } else { 400 })),
     }

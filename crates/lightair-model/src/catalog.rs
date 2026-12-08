@@ -213,11 +213,11 @@ pub enum Control {
         options: &'static [(&'static str, Pick)],
         default: Pick,
     },
-    /// An OBS colour (0xAABBGGRR).
+    /// A colour (kept as "#RRGGBB(AA)").
     Colour {
         key: &'static str,
         label: &'static str,
-        default: u32,
+        default: crate::Colour,
     },
     Presets {
         key: &'static str,
@@ -261,7 +261,7 @@ impl Control {
             Control::Heading(_) => return None,
             Control::Slider(s) => s.json(s.default),
             Control::Choice { default, .. } => default.json(),
-            Control::Colour { default, .. } => json!(default),
+            Control::Colour { default, .. } => default.value(),
             Control::Presets { default, .. } => json!(default),
             Control::File { .. } | Control::Track { .. } => json!(""),
             Control::Switch { default, .. } => json!(default),
@@ -430,8 +430,9 @@ const fn amount(default: f64) -> Control {
     f("amount", "Amount", 0.0, 1.0, default, Unit::Percent)
 }
 
+/// A colour control; `default` in OBS's order, 0xAABBGGRR, as the catalog's values were taken.
 const fn colour(key: &'static str, label: &'static str, default: u32) -> Control {
-    Control::Colour { key, label, default }
+    Control::Colour { key, label, default: crate::Colour::from_obs(default) }
 }
 
 const FEATHER: Control = s("bg_feather", "Edge softness", 30.0);
@@ -1210,11 +1211,18 @@ pub const CATALOG: &[EffectDef] = &[
         icon: "image",
         needs: Nothing,
         controls: &[
-            Control::File { key: "image_path", label: "Mask image", extensions: &["png", "jpg", "jpeg", "webp", "gif", "bmp"] },
+            Control::File {
+                key: "image_path",
+                label: "Mask image",
+                extensions: &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+            },
             Control::Choice {
                 key: "type",
                 label: "Use",
-                options: &[("Alpha", Pick::Str("mask_alpha_filter.effect")), ("Brightness", Pick::Str("mask_color_filter.effect"))],
+                options: &[
+                    ("Alpha", Pick::Str("mask_alpha_filter.effect")),
+                    ("Brightness", Pick::Str("mask_color_filter.effect")),
+                ],
                 default: Pick::Str("mask_alpha_filter.effect"),
             },
             Control::Switch { key: "stretch", label: "Stretch to fit", default: true },
@@ -1270,10 +1278,7 @@ pub const CATALOG: &[EffectDef] = &[
         description: "Your own WGSL shader",
         icon: "code",
         needs: Nothing,
-        controls: &[
-            Control::File { key: "path", label: "Shader file", extensions: &["wgsl"] },
-            amount(1.0),
-        ],
+        controls: &[Control::File { key: "path", label: "Shader file", extensions: &["wgsl"] }, amount(1.0)],
         fixed: &[],
     },
     EffectDef {
@@ -1288,7 +1293,12 @@ pub const CATALOG: &[EffectDef] = &[
             Control::Choice {
                 key: "react",
                 label: "Does",
-                options: &[("Grow", Pick::Int(0)), ("Fade in", Pick::Int(1)), ("Glow", Pick::Int(2)), ("Shake", Pick::Int(3))],
+                options: &[
+                    ("Grow", Pick::Int(0)),
+                    ("Fade in", Pick::Int(1)),
+                    ("Glow", Pick::Int(2)),
+                    ("Shake", Pick::Int(3)),
+                ],
                 default: Pick::Int(0),
             },
             amount(0.5),
@@ -1782,10 +1792,8 @@ pub fn studio_settings(effects: &[Effect]) -> Map<String, Value> {
 pub fn makeup_values(preset: &Value) -> Map<String, Value> {
     let pct = |o: &Value, k: &str| json!((o.get(k).and_then(Value::as_f64).unwrap_or(0.0) * 100.0).round() as i64);
     let colour = |o: &Value, k: &str| {
-        let hex = o.get(k).and_then(Value::as_str).unwrap_or("#FFFFFF").trim_start_matches('#');
-        let rgb = u32::from_str_radix(hex, 16).unwrap_or(0xFFFFFF);
-        let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
-        json!(0xFF00_0000u32 | (b << 16) | (g << 8) | r)
+        let c = o.get(k).and_then(crate::Colour::of).unwrap_or(crate::Colour::WHITE);
+        c.with_alpha(0xFF).value()
     };
     let fl = &preset["filter"];
     let mk = &preset["makeup"];
@@ -1992,7 +2000,7 @@ mod tests {
         let p = json!({"name": "X", "filter": {"warmth": 0.05}, "makeup": {"lip_color": "#D98080", "lip_opacity": 0.3, "liner_style": "winged", "blush_style": 1}});
         let m = makeup_values(&p);
         assert_eq!(m["fl_warmth"], 5);
-        assert_eq!(m["mk_lip_color"], 0xFF8080D9u32, "0xAABBGGRR");
+        assert_eq!(m["mk_lip_color"], "#D98080");
         assert_eq!(m["mk_lip_opacity"], 30);
         assert_eq!(m["mk_liner_style"], 2);
         assert_eq!(m["mk_blush_style"], 1);

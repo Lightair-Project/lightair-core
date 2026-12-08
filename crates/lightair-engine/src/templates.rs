@@ -92,7 +92,7 @@ pub fn object_sized(ws: &Workspace, source: &Source, w: f32, h: f32) -> Object {
 }
 
 /// A text source's settings, as the desktop's text object stores them (OBS's text source format,
-/// `text_ft2`: colours in OBS's colour order, 0xAABBGGRR).
+/// `text_ft2`, with Lightair's "#RRGGBB" colours).
 #[allow(clippy::too_many_arguments)]
 pub fn text_settings(
     text: &str,
@@ -104,29 +104,26 @@ pub fn text_settings(
     outline: Option<u32>,
     background: Option<u32>,
 ) -> Value {
-    let abgr = |rgb: u32| 0xFF00_0000 | ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
+    let hex = |rgb: u32| lightair_model::Colour::rgb(rgb).value();
     let align = ["left", "center", "right"][align.min(2) as usize];
     let mut s = json!({
         "text": text,
         "font": { "face": family.unwrap_or("Inter"), "size": size.round() as i64, "flags": if bold { 1 } else { 0 } },
-        "color1": abgr(rgb),
-        "color2": abgr(rgb),
+        "color1": hex(rgb),
+        "color2": hex(rgb),
         "align": align,
     });
     if let Some(o) = outline {
         s["outline"] = json!(true);
-        s["outline_color"] = json!(abgr(o));
+        s["outline_color"] = hex(o);
     }
     if let Some(b) = background {
-        s["background"] = json!(abgr(b));
+        s["background"] = hex(b);
     }
     s
 }
 
-/// A colour source's settings (0xAARRGGBB in, stored in OBS's colour order, 0xAABBGGRR).
+/// A colour source's settings (0xAARRGGBB in, kept as "#RRGGBB(AA)").
 pub fn colour_settings(argb: u32, width: u32, height: u32) -> Value {
-    let a = argb >> 24;
-    let rgb = argb & 0xFF_FFFF;
-    let abgr = (a << 24) | ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
-    json!({ "color": abgr, "width": width, "height": height })
+    json!({ "color": lightair_model::Colour::from_argb(argb).value(), "width": width, "height": height })
 }

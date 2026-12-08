@@ -101,18 +101,11 @@ pub fn passes() -> &'static HashMap<String, usize> {
     })
 }
 
-/// A setting as the shader takes it: a number, or a colour (OBS's 0xAABBGGRR).
+/// A setting as the shader takes it: a number, or a colour ("#RRGGBB(AA)", or an older
+/// workspace's 0xAABBGGRR number) as red, green, blue, alpha.
 fn value_of(u: &Uniform, settings: &serde_json::Map<String, serde_json::Value>) -> [f32; 4] {
     match settings.get(&u.name) {
-        Some(v) if u.colour => match v.as_u64() {
-            Some(c) => [
-                (c & 0xFF) as f32 / 255.0,
-                ((c >> 8) & 0xFF) as f32 / 255.0,
-                ((c >> 16) & 0xFF) as f32 / 255.0,
-                ((c >> 24) & 0xFF) as f32 / 255.0,
-            ],
-            None => u.default,
-        },
+        Some(v) if u.colour => lightair_model::Colour::of(v).map_or(u.default, lightair_model::Colour::unit),
         Some(v) => match v.as_f64().or_else(|| v.as_bool().map(|b| if b { 1.0 } else { 0.0 })) {
             Some(x) => [x as f32, 0.0, 0.0, 0.0],
             None => u.default,
@@ -758,7 +751,10 @@ mod tests {
         let tint = mono.iter().find(|u| u.name == "tint_color").expect("mono's tint colour");
         assert!(tint.colour);
         let mut s = serde_json::Map::new();
-        s.insert("tint_color".into(), serde_json::json!(0xFF0000FFu32)); // 0xAABBGGRR: opaque red
+        s.insert("tint_color".into(), serde_json::json!("#FF000080"));
+        assert_eq!(value_of(tint, &s), [1.0, 0.0, 0.0, 128.0 / 255.0]);
+        // an older workspace's 0xAABBGGRR number: opaque red
+        s.insert("tint_color".into(), serde_json::json!(0xFF0000FFu32));
         assert_eq!(value_of(tint, &s), [1.0, 0.0, 0.0, 1.0]);
     }
 

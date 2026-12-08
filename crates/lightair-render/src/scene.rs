@@ -402,16 +402,13 @@ fn placed(object: Object, l: Layout, source: &Source, shot: Shot, k: f32, folder
             ShapeKind::Pill => ((sw / 2.0, sh / 2.0), short),
             ShapeKind::Rounded => ((sw / 2.0, sh / 2.0), s.radius.clamp(0.0, 1.0) * short),
         };
-        // 0xAABBGGRR
-        let b = s.border_color;
-        let ch = |shift: u32| ((b >> shift) & 255) as f32 / 255.0;
         Cut {
             centre: (cl + vw / 2.0, ct + vh / 2.0),
             half,
             radius,
             feather: s.feather,
             border: s.border,
-            border_color: [ch(0), ch(8), ch(16), ch(24)],
+            border_color: s.border_color.unit(),
         }
     });
     let (filter, opacity, effects) = effects_of(source, folder);

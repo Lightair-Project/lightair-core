@@ -34,6 +34,9 @@ fn server(password: Option<&str>) -> (Server, Calls) {
                 },
             })),
             "app.version" => Ok(json!({"version": "0.1.0", "workspace": "Test"})),
+            "source.get" => Ok(json!({"id": "src2", "name": "Title", "kind": "text_ft2_source_v2", "settings": {
+                "text": "Hi", "color1": "#336699", "color2": "#33669980", "font": {"size": 64}
+            }})),
             "screenshot" => Ok(json!({"mime": "image/png", "data": "iVBORw0KGgo=", "width": 2, "height": 2})),
             "record.start" | "scene.switch" | "object.update" | "audio.set" | "output.start" | "output.stop" => {
                 Ok(json!({}))
@@ -203,6 +206,23 @@ fn obs_websocket_has_each_destination_as_an_output() {
     assert_eq!(ask("StopOutput", json!({"outputName": "YouTube"}))["requestStatus"]["code"], 501);
     assert_eq!(ask("ToggleOutput", json!({"outputName": "Twitch"}))["responseData"]["outputActive"], false);
     assert_eq!(calls.lock().last().unwrap(), &("output.stop".to_string(), json!({"output": "d1"})));
+}
+
+#[test]
+fn obs_websocket_gives_a_sources_colours_as_obs_numbers() {
+    let (srv, _) = server(None);
+    let mut ws = connect(&format!("ws://127.0.0.1:{}/", srv.addr().port()));
+    read_json(&mut ws);
+    ws.send(Message::text(json!({"op": 1, "d": {"rpcVersion": 1}}).to_string())).unwrap();
+    assert_eq!(read_json(&mut ws)["op"], 2);
+    ws.send(Message::text(json!({"op": 6, "d": {"requestType": "GetInputSettings", "requestId": "x", "requestData": {"inputName": "Title"}}}).to_string())).unwrap();
+    let r = read_json(&mut ws);
+    // 0xAABBGGRR, as OBS sends them; the rest as it is
+    assert_eq!(
+        r["d"]["responseData"]["inputSettings"],
+        json!({"text": "Hi", "color1": 0xFF996633u32, "color2": 0x80996633u32, "font": {"size": 64}}),
+        "{r}"
+    );
 }
 
 #[test]

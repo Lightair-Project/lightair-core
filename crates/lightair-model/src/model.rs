@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+use crate::Colour;
 use uuid::Uuid;
 
 /// Stable identifier for every entity. UUIDv7: unique and roughly time-ordered.
@@ -392,9 +394,9 @@ pub struct ScreenZoomPointer {
     pub pointer_idle_s: f32,
     #[serde(alias = "cursor_tilt")]
     pub pointer_tilt: bool,
-    /// 0xAABBGGRR (the dot, ring and click colour).
+    /// The dot, ring and click colour.
     #[serde(alias = "cursor_color")]
-    pub pointer_color: u32,
+    pub pointer_color: Colour,
     /// 0 none, 1 circle, 2 ripple.
     pub clicks: i64,
 }
@@ -422,7 +424,7 @@ impl Default for ScreenZoomPointer {
             pointer_smoothing: 0.5,
             pointer_idle_s: 3.0,
             pointer_tilt: true,
-            pointer_color: 0xFFFF_9000,
+            pointer_color: Colour::from_obs(0xFFFF_9000),
             clicks: 2,
         }
     }
@@ -593,14 +595,14 @@ pub struct Shape {
     pub radius: f32,
     /// Soft edge, in source pixels.
     pub feather: f32,
-    /// Border width in source pixels (0 = none) and its colour (0xAABBGGRR).
+    /// Border width in source pixels (0 = none) and its colour.
     pub border: f32,
-    pub border_color: u32,
+    pub border_color: Colour,
 }
 
 impl Shape {
     pub fn new(kind: ShapeKind) -> Self {
-        Self { kind, radius: 0.25, feather: 1.0, border: 0.0, border_color: 0xFFFF_FFFF }
+        Self { kind, radius: 0.25, feather: 1.0, border: 0.0, border_color: Colour::WHITE }
     }
 }
 

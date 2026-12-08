@@ -1304,7 +1304,7 @@ fn a_background_is_replaced_removed_and_blurred_behind_the_person() {
         blur: 60.0,
         feather: 0.0,
         shift: 0.0,
-        colour: 0xFF00_FF00, // green, 0xAABBGGRR
+        colour: lightair_model::Colour::rgb(0x00FF00),
         image: None,
         quality: 1,
     };

@@ -1714,11 +1714,6 @@ fn facing_name(f: Facing) -> &'static str {
 
 // ── A layer's settings read back, for the Inspector ──────────────────────────────────────────
 
-/// OBS's colour order (0xAABBGGRR) as 0xAARRGGBB.
-fn argb_of(abgr: u32) -> u32 {
-    (abgr & 0xFF00_FF00) | ((abgr & 0xFF) << 16) | ((abgr >> 16) & 0xFF)
-}
-
 /// A text (or timer) source's style as the interface edits it.
 pub fn text_spec_of(s: &Source) -> TextSpec {
     let t = crate::pictures::text_style(&s.settings, s.settings["text"].as_str().unwrap_or("").to_string());
@@ -1745,7 +1740,7 @@ pub fn timer_spec_of(s: &Source) -> TimerSpec {
 
 /// A colour source's colour (0xAARRGGBB).
 pub fn colour_of(s: &Source) -> u32 {
-    argb_of(s.settings["color"].as_u64().unwrap_or(0xFFFF_FFFF) as u32)
+    lightair_model::Colour::get(&s.settings, "color", lightair_model::Colour::WHITE).argb()
 }
 
 /// A Studio shape (a colour source that says its shape) with its layout's outline.
@@ -1759,7 +1754,7 @@ pub fn shape_spec_of(s: &Source, layout: Option<&Layout>) -> Option<ShapeSpec> {
     Some(ShapeSpec {
         kind,
         fill: colour_of(s),
-        stroke: border.map(|b| argb_of(b.border_color)),
+        stroke: border.map(|b| b.border_color.argb()),
         stroke_width: border.map_or(0.0, |b| b.border),
     })
 }
@@ -1847,8 +1842,7 @@ fn shape_of(s: &ShapeSpec) -> Option<Shape> {
     }
     if let Some(c) = s.stroke {
         shape.border = s.stroke_width.max(0.0);
-        let (a, rgb) = (c >> 24, c & 0xFF_FFFF);
-        shape.border_color = (a << 24) | ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
+        shape.border_color = lightair_model::Colour::from_argb(c);
     }
     (s.kind == ShapeKind::Ellipse || s.stroke.is_some()).then_some(shape)
 }
@@ -4097,6 +4091,6 @@ mod tests {
         let plain = templates::source("C", templates::COLOUR, templates::colour_settings(0xFF_11_22_33, 64, 64));
         assert_eq!(shape_spec_of(&plain, None), None);
         assert_eq!(colour_of(&plain), 0xFF_11_22_33);
-        assert_eq!(templates::colour_settings(0xFF_11_22_33, 0, 0)["color"], json!(0xFF_33_22_11u32));
+        assert_eq!(templates::colour_settings(0xFF_11_22_33, 0, 0)["color"], json!("#112233"), "kept as hex");
     }
 }

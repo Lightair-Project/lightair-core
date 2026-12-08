@@ -60,10 +60,10 @@ pub enum What {
     Other { kind: String },
 }
 
-/// OBS's 0xAABBGGRR as 0xRRGGBB and an opacity.
-fn obs_colour(c: u64) -> (u32, f32) {
-    let c = c as u32;
-    ((c & 0xFF) << 16 | (c & 0xFF00) | ((c >> 16) & 0xFF), ((c >> 24) & 0xFF) as f32 / 255.0)
+/// A setting's colour as 0xRRGGBB and an opacity (white when it has none).
+fn colour_of(s: &serde_json::Value, key: &str) -> (u32, f32) {
+    let c = lightair_model::Colour::get(s, key, lightair_model::Colour::WHITE);
+    (c.rgb_u32(), c.a as f32 / 255.0)
 }
 
 impl StudioTakeScene {
@@ -99,7 +99,7 @@ impl StudioTakeScene {
                     None => What::Other { kind: source.kind.clone() },
                 },
                 k if k.starts_with("text_") => {
-                    let (color, _) = obs_colour(s["color1"].as_u64().unwrap_or(0xFFFF_FFFF));
+                    let (color, _) = colour_of(s, "color1");
                     What::Text {
                         text: s["text"].as_str().unwrap_or("").to_string(),
                         size: s["font"]["size"].as_f64().unwrap_or(64.0) as f32,
@@ -108,7 +108,7 @@ impl StudioTakeScene {
                     }
                 }
                 k if k.starts_with("color_source") => {
-                    let (color, alpha) = obs_colour(s["color"].as_u64().unwrap_or(0xFFFF_FFFF));
+                    let (color, alpha) = colour_of(s, "color");
                     What::Colour { color, alpha }
                 }
                 k => What::Other { kind: k.to_string() },
@@ -141,8 +141,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn obs_colours_read_as_rgb() {
-        assert_eq!(obs_colour(0xFF0000FF), (0xFF0000, 1.0));
-        assert_eq!(obs_colour(0x80FF0000).0, 0x0000FF);
+    fn a_settings_colour_is_kept_as_rgb_and_opacity_whether_hex_or_an_old_number() {
+        let s = serde_json::json!({ "hex": "#FF000080", "old": 0xFF0000FFu32 });
+        assert_eq!(colour_of(&s, "hex"), (0xFF0000, 128.0 / 255.0));
+        assert_eq!(colour_of(&s, "old"), (0xFF0000, 1.0));
     }
 }

@@ -335,12 +335,12 @@ impl Frame<'_> {
     }
 
     fn colour(&mut self, s: &Value) -> Option<Shot> {
-        let abgr = s["color"].as_u64().unwrap_or(0xFFFF_FFFF) as u32;
+        let c = lightair_model::Colour::get(s, "color", lightair_model::Colour::WHITE);
         let w = s["width"].as_u64().unwrap_or(1920).clamp(1, 4096) as u32;
         let h = s["height"].as_u64().unwrap_or(1080).clamp(1, 4096) as u32;
-        let key = format!("colour:{abgr:08x}:{w}x{h}");
+        let key = format!("colour:{:08x}:{w}x{h}", c.argb());
         self.made(key, || {
-            let px = [(abgr & 0xFF) as u8, (abgr >> 8 & 0xFF) as u8, (abgr >> 16 & 0xFF) as u8, (abgr >> 24) as u8];
+            let px = [c.r, c.g, c.b, c.a];
             Some((px.repeat((w * h) as usize), (w, h), false))
         })
     }

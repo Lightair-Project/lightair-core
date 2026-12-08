@@ -202,20 +202,12 @@ fn slider(s: &Map<String, Value>, k: &str, default: i64, bipolar: bool) -> f32 {
     int(s, k, default).clamp(if bipolar { -100 } else { 0 }, 100) as f32 / 100.0
 }
 
-/// "#rrggbb" → 0xAABBGGRR, white otherwise.
-fn hex_to_obs_color(hex: &str) -> i64 {
-    let Some(digits) = hex.strip_prefix('#').filter(|_| hex.len() >= 7) else {
-        return 0xFFFF_FFFF;
-    };
-    let v = digits.chars().map_while(|c| c.to_digit(16)).fold(0u64, |a, d| a.wrapping_mul(16).wrapping_add(d as u64))
-        as u32;
-    let (r, g, b) = ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
-    0xFF00_0000 | ((b as i64) << 16) | ((g as i64) << 8) | r as i64
-}
-
-/// 0xAABBGGRR → sRGB 0..1.
-fn obs_color_to_rgb(c: i64) -> [f32; 3] {
-    [(c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0]
+/// A colour setting ("#RRGGBB", or an older workspace's 0xAABBGGRR) as sRGB 0..1, white when
+/// it has none.
+fn colour(s: &Map<String, Value>, k: &str) -> [f32; 3] {
+    let c = s.get(k).and_then(lightair_model::Colour::of).unwrap_or(lightair_model::Colour::WHITE);
+    let [r, g, b, _] = c.unit();
+    [r, g, b]
 }
 
 /// A makeup look's values into the settings.
@@ -239,8 +231,8 @@ fn apply_makeup_preset(s: &mut Map<String, Value>, name: &str) {
     }
     s.insert("fl_lut".into(), Value::from(text(fl, "lut")));
     for k in ["lip_color", "blush_color", "shadow_color"] {
-        let c = if mk.is_some() { hex_to_obs_color(&text(mk, k)) } else { 0xFFFF_FFFF };
-        s.insert(format!("mk_{k}"), Value::from(c));
+        let c = lightair_model::Colour::parse(&text(mk, k)).unwrap_or(lightair_model::Colour::WHITE);
+        s.insert(format!("mk_{k}"), c.with_alpha(0xFF).value());
     }
     for k in ["lip_opacity", "lip_gloss", "blush_opacity", "shadow_opacity"] {
         s.insert(format!("mk_{k}"), pct(mk, k));
@@ -323,13 +315,13 @@ impl Settings {
             tint: pct("fl_tint", true),
             fade: pct("fl_fade", false),
             lut: string(s, "fl_lut", ""),
-            lip: obs_color_to_rgb(int(s, "mk_lip_color", 0xFFFF_FFFF)),
+            lip: colour(s, "mk_lip_color"),
             lip_opacity: pct("mk_lip_opacity", false),
             lip_gloss: pct("mk_lip_gloss", false),
-            blush: obs_color_to_rgb(int(s, "mk_blush_color", 0xFFFF_FFFF)),
+            blush: colour(s, "mk_blush_color"),
             blush_opacity: pct("mk_blush_opacity", false),
             blush_style: int(s, "mk_blush_style", 0) as i32,
-            shadow: obs_color_to_rgb(int(s, "mk_shadow_color", 0xFFFF_FFFF)),
+            shadow: colour(s, "mk_shadow_color"),
             shadow_opacity: pct("mk_shadow_opacity", false),
             liner_style,
             contour: pct("mk_contour", false),

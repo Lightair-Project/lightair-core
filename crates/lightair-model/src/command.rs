@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     AudioMix, Bus, Canvas, ClipSettings, Destination, Effect, Id, Layout, Master, MixerStrip, Object, Reconnect,
-    RecordingSettings, Route, Scene, Show, Source, Stinger, Track, TransitionSettings, VirtualCameraSettings, Workspace,
+    RecordingSettings, Route, Scene, Show, Source, Stinger, Track, TransitionSettings, VirtualCameraSettings,
+    Workspace,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -594,7 +595,10 @@ impl Command {
                 if workspace.sources.contains_key(&source.id) {
                     return Err(CommandError::Duplicate(source.id));
                 }
-                workspace.sources.insert(source.id, Arc::new(source.clone()));
+                // colours kept as "#RRGGBB(AA)", however they were given
+                let mut source = source.clone();
+                crate::colour::source_to_hex(&mut source);
+                workspace.sources.insert(source.id, Arc::new(source));
             }
             Command::RemoveSource { source } => {
                 if !workspace.sources.contains_key(source) {
@@ -612,8 +616,10 @@ impl Command {
                     name.clone();
             }
             Command::SetSourceSettings { source, settings } => {
-                Arc::make_mut(workspace.sources.get_mut(source).ok_or(CommandError::NoSource(*source))?).settings =
-                    settings.clone();
+                let s = Arc::make_mut(workspace.sources.get_mut(source).ok_or(CommandError::NoSource(*source))?);
+                let mut settings = settings.clone();
+                crate::colour::settings_to_hex(&mut settings, crate::colour::source_keys(&s.kind));
+                s.settings = settings;
             }
             Command::AddScene { scene, index } => {
                 if workspace.scene(scene.id).is_some() {
@@ -872,7 +878,7 @@ impl Command {
                     return Err(CommandError::Duplicate(effect.id));
                 }
                 let at = index.unwrap_or(list.len()).min(list.len());
-                list.insert(at, effect.clone());
+                list.insert(at, crate::colour::effect_hex(effect));
             }
             Command::RemoveStripEffect { strip, effect } => {
                 let list = strip_effects(workspace, *strip)?;
@@ -885,8 +891,8 @@ impl Command {
             }
             Command::SetStripEffectSettings { strip, effect, settings } => {
                 let list = strip_effects(workspace, *strip)?;
-                list.iter_mut().find(|e| e.id == *effect).ok_or(CommandError::NoEffect(*effect))?.settings =
-                    settings.clone();
+                let e = list.iter_mut().find(|e| e.id == *effect).ok_or(CommandError::NoEffect(*effect))?;
+                e.settings = crate::colour::effect_settings_for(e, settings);
             }
             Command::AddEffect { track, effect, index } => {
                 let t = track_mut(workspace, *track)?;
@@ -894,7 +900,7 @@ impl Command {
                     return Err(CommandError::Duplicate(effect.id));
                 }
                 let at = index.unwrap_or(t.effects.len()).min(t.effects.len());
-                t.effects.insert(at, effect.clone());
+                t.effects.insert(at, crate::colour::effect_hex(effect));
             }
             Command::RemoveEffect { track, effect } => {
                 let t = track_mut(workspace, *track)?;
@@ -905,7 +911,8 @@ impl Command {
                 effect_mut(workspace, *track, *effect)?.enabled = *enabled
             }
             Command::SetEffectSettings { track, effect, settings } => {
-                effect_mut(workspace, *track, *effect)?.settings = settings.clone()
+                let e = effect_mut(workspace, *track, *effect)?;
+                e.settings = crate::colour::effect_settings_for(e, settings);
             }
             Command::AddDestination { destination } => {
                 if workspace.outputs.destinations.iter().any(|d| d.id == destination.id) {
@@ -1010,7 +1017,9 @@ impl Command {
                 scene_mut(workspace, *scene)?.transition_scene = *transition_scene;
             }
             Command::SetSceneNotes { scene, notes } => scene_mut(workspace, *scene)?.notes = notes.clone(),
-            Command::SetSceneFolder { scene, folder } => scene_mut(workspace, *scene)?.folder = folder.trim().to_string(),
+            Command::SetSceneFolder { scene, folder } => {
+                scene_mut(workspace, *scene)?.folder = folder.trim().to_string()
+            }
             Command::SetShow { show, .. } => {
                 let known = |id: &Id| workspace.scene(*id).is_some();
                 let mut show = show.clone();
@@ -1040,7 +1049,7 @@ impl Command {
                     return Err(CommandError::Duplicate(effect.id));
                 }
                 let at = index.unwrap_or(i.effects.len()).min(i.effects.len());
-                i.effects.insert(at, effect.clone());
+                i.effects.insert(at, crate::colour::effect_hex(effect));
             }
             Command::RemoveSourceEffect { source, effect } => {
                 let i = Arc::make_mut(workspace.sources.get_mut(source).ok_or(CommandError::NoSource(*source))?);
@@ -1051,7 +1060,8 @@ impl Command {
                 source_effect_mut(workspace, *source, *effect)?.enabled = *enabled
             }
             Command::SetSourceEffectSettings { source, effect, settings } => {
-                source_effect_mut(workspace, *source, *effect)?.settings = settings.clone()
+                let e = source_effect_mut(workspace, *source, *effect)?;
+                e.settings = crate::colour::effect_settings_for(e, settings);
             }
             Command::Batch { commands, .. } => {
                 // Apply to a scratch copy so a failing step leaves the workspace untouched.
