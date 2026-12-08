@@ -225,6 +225,7 @@ impl Session {
             holder: holder.clone(),
             inflight: VecDeque::new(),
             order: VecDeque::new(),
+            given: VecDeque::new(),
             format: None,
             stale: false,
             kbps_wanted: kbps_wanted.clone(),
@@ -401,6 +402,10 @@ struct Worker {
     inflight: VecDeque<Job>,
     /// Their presentation times in that order: decoding times when pictures are reordered.
     order: VecDeque<i64>,
+    /// The times taken off `order` lately: with B-frames, a coded picture's decoding time is the
+    /// one given `bframes` pictures before (not a time `bframes` frames back, which isn't
+    /// another picture's when the times given aren't evenly spaced: pictures skipped live).
+    given: VecDeque<i64>,
     format: KnownFormat,
     /// Drained: the next picture opens the encoder again.
     stale: bool,
@@ -575,6 +580,7 @@ impl Worker {
             (self.holder.outlet.emit)(VideoOutput::Dropped { pts_ns: job.input.pts_ns });
         }
         self.order.clear();
+        self.given.clear();
     }
 
     fn deliver(&mut self, coded: Coded) {
@@ -588,7 +594,18 @@ impl Worker {
         let frame = frame_ns(&self.settings);
         let order_pts = self.order.pop_front().unwrap_or(pts_ns);
         let bframes = self.taken.bframes as i64;
-        let dts_ns = if bframes > 0 { (order_pts - bframes * frame).min(pts_ns) } else { pts_ns };
+        let dts_ns = if bframes > 0 {
+            self.given.push_back(order_pts);
+            // the first pictures, before `bframes` were given: times before the first
+            let dts = if self.given.len() as i64 > bframes {
+                self.given.pop_front().unwrap_or(order_pts)
+            } else {
+                self.given[0] - (bframes + 1 - self.given.len() as i64) * frame
+            };
+            dts.min(pts_ns)
+        } else {
+            pts_ns
+        };
         let codec = self.settings.codec;
         let (data, format) = match codec {
             VideoCodec::Av1 => self.av1_packet(&coded),
