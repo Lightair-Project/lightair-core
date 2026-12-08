@@ -881,7 +881,9 @@ fn start_any(
         if backend == Backend::MediaFoundation {
             match start(shared, device, manager, options, kbps) {
                 Ok((pipeline, thread)) => return Ok(Engine::Mf { pipeline, thread: Some(thread) }),
-                Err(e) => last = Some(e),
+                // the GPU maker's reason (no 10-bit mode, a size it can't take) says more than
+                // Media Foundation's refusal of the same settings
+                Err(e) => last = Some(last.unwrap_or(e)),
             }
             continue;
         }
