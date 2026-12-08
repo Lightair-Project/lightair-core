@@ -77,6 +77,12 @@ struct Es {
     first_ts: Option<i64>,
     deltas: Vec<i64>,
     opus_channels: u8,
+    /// MPEG-2: 90 kHz ticks a picture lasts (the sequence header's frame rate).
+    mpeg2_frame: Option<f64>,
+    /// MPEG-2: the presentation time of temporal reference 0 in the current GOP.
+    mpeg2_base: Option<i64>,
+    /// MPEG-2: the last picture's decode time.
+    mpeg2_last_dts: Option<i64>,
 }
 
 struct Queued {
@@ -648,6 +654,9 @@ impl TsDemuxer {
             first_ts: None,
             deltas: vec![],
             opus_channels: opus_ch,
+            mpeg2_frame: None,
+            mpeg2_base: None,
+            mpeg2_last_dts: None,
         });
         self.by_pid.insert(pid, si);
         let first_of_kind = !self.tracks.iter().any(|t| t.kind == tk);
@@ -909,12 +918,23 @@ impl TsDemuxer {
     }
 
     fn mpeg2_unit(&mut self, si: usize, data: &[u8], pts: Option<i64>, dts: Option<i64>, pos: u64, rai: bool) {
-        // sequence header: size; picture header: coding type (1 = I)
+        // sequence header: size and frame rate; GOP header: temporal references start again;
+        // picture header: temporal reference (display order in the GOP) and coding type (1 = I)
         let mut key = rai;
         let mut i = 0;
         let mut seen_pic = false;
+        let mut tref = None;
         while i + 4 <= data.len() {
             if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                if data[i + 3] == 0xB3
+                    && i + 8 <= data.len()
+                    && let Some(f) = mpeg2_frame_ticks(data[i + 7] & 0x0F)
+                {
+                    self.streams[si].mpeg2_frame = Some(f);
+                }
+                if data[i + 3] == 0xB8 && !seen_pic {
+                    self.streams[si].mpeg2_base = None;
+                }
                 match data[i + 3] {
                     0xB3 if i + 8 <= data.len() && !self.streams[si].ready => {
                         let w = ((data[i + 4] as u32) << 4) | (data[i + 5] as u32 >> 4);
@@ -936,6 +956,7 @@ impl TsDemuxer {
                     }
                     0x00 if i + 6 <= data.len() && !seen_pic => {
                         seen_pic = true;
+                        tref = Some(((data[i + 4] as u32) << 2) | (data[i + 5] as u32 >> 6));
                         key = (data[i + 5] >> 3) & 7 == 1;
                     }
                     _ => {}
@@ -952,7 +973,22 @@ impl TsDemuxer {
             }
             s.need_key = false;
         }
-        let (Some(p), Some(d)) = (pts, dts) else { return };
+        // a PES needn't carry a timestamp (one at least every 0.7 s): a picture without one is
+        // timed from its temporal reference and the frame rate, after one that had one
+        let (p, d) = match (pts, dts, s.mpeg2_frame, tref) {
+            (Some(p), Some(d), frame, tref) => {
+                if let (Some(f), Some(t)) = (frame, tref) {
+                    s.mpeg2_base = Some(p - (t as f64 * f).round() as i64);
+                }
+                (p, d)
+            }
+            (None, _, Some(f), Some(t)) => match (s.mpeg2_base, s.mpeg2_last_dts) {
+                (Some(base), Some(last)) => (base + (t as f64 * f).round() as i64, last + f.round() as i64),
+                _ => return,
+            },
+            _ => return,
+        };
+        s.mpeg2_last_dts = Some(d);
         let track = s.track;
         self.push_video(
             si,
@@ -1206,6 +1242,8 @@ impl TsDemuxer {
             s.last_cc = None;
             s.held = None;
             s.next_pts = None;
+            s.mpeg2_base = None;
+            s.mpeg2_last_dts = None;
             s.need_key = self.tracks[s.track].kind == TrackKind::Video;
         }
         self.pat_cc = None;
@@ -1291,6 +1329,22 @@ enum ScanResult {
 }
 
 /// The timestamp `raw` placed in the epoch that starts at `start` (a little earlier counts).
+/// 90 kHz ticks a picture lasts at an MPEG-2 sequence header's `frame_rate_code`.
+fn mpeg2_frame_ticks(code: u8) -> Option<f64> {
+    let (num, den) = match code {
+        1 => (24000.0, 1001.0),
+        2 => (24.0, 1.0),
+        3 => (25.0, 1.0),
+        4 => (30000.0, 1001.0),
+        5 => (30.0, 1.0),
+        6 => (50.0, 1.0),
+        7 => (60000.0, 1001.0),
+        8 => (60.0, 1.0),
+        _ => return None,
+    };
+    Some(90_000.0 * den / num)
+}
+
 fn unwrap_near_start(raw: i64, start: i64) -> i64 {
     let floor = start - 5 * 90_000;
     let mut v = raw;
