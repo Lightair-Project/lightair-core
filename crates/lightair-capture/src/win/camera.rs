@@ -26,7 +26,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDeviceSource, MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
-    MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_FULL, MFStartup, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_FULL, MFStartup, MFVideoFormat_ARGB32, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, HSTRING, Interface, PWSTR};
@@ -319,7 +319,8 @@ impl Session {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let wanted = match config.pixel_format {
             PixelFormat::Nv12Video | PixelFormat::Nv12Full => MFVideoFormat_NV12,
-            _ => MFVideoFormat_RGB32,
+            // ARGB32, not RGB32: RGB32's fourth byte is padding, left 0, which draws as transparent
+            _ => MFVideoFormat_ARGB32,
         };
         let output = unsafe { MFCreateMediaType() }.map_err(|e| fail("setting the camera's output", e))?;
         unsafe {
