@@ -2,7 +2,7 @@
 //! its title, category, viewers and since when, from the platforms' public pages and requests
 //! (Kick's through a hidden page). And where each platform's own stream dashboard is.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::net;
@@ -18,6 +18,55 @@ pub struct StreamInfo {
     /// Its description, where the platform has one per stream and it's known (YouTube, signed
     /// in officially).
     pub description: Option<String>,
+    /// What else is set on it, where it's the account signed in officially (each field `None`
+    /// where the platform doesn't have it).
+    pub settings: Settings,
+}
+
+/// What a platform lets the signed-in account set besides title and category. `None`: the
+/// platform hasn't got it (when read), or leave it as it is (when set).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    /// Twitch and Kick: up to 10 tags.
+    pub tags: Option<Vec<String>>,
+    /// Twitch: the stream's language (ISO 639-1, "en").
+    pub language: Option<String>,
+    /// Twitch: the content classification labels that are on, by id ([`TWITCH_LABELS`]).
+    pub labels: Option<Vec<String>>,
+    /// Twitch: the stream has branded content.
+    pub branded: Option<bool>,
+    /// YouTube: "public", "unlisted" or "private".
+    pub privacy: Option<String>,
+    /// YouTube: made for kids.
+    pub made_for_kids: Option<bool>,
+}
+
+/// The content classification labels a Twitch channel sets itself: (id, name). (A mature-rated
+/// game's label comes with the category.)
+pub const TWITCH_LABELS: &[(&str, &str)] = &[
+    ("ProfanityVulgarity", "Profanity"),
+    ("ViolentGraphic", "Violence"),
+    ("SexualThemes", "Sexual themes"),
+    ("DrugsIntoxication", "Drugs"),
+    ("Gambling", "Gambling"),
+    ("DebatedSocialIssuesAndPolitics", "Politics"),
+];
+
+/// Whether Lightair can change this channel's stream: the account signed in officially there,
+/// or (Twitch, Kick) a signed-in session in Lightair's browser when there's no official one.
+pub fn can_change(platform: &str, channel: &str) -> bool {
+    if crate::official::signed_in(platform) {
+        return crate::official::is_own(platform, channel);
+    }
+    matches!(platform, "twitch" | "kick") && crate::accounts::signed_in(platform)
+}
+
+/// Changes what's set besides title and category, as the account signed in officially.
+pub fn set(platform: &str, channel: &str, settings: &Settings) -> Result<String, String> {
+    if !crate::official::signed_in(platform) {
+        return Err(format!("sign in to {platform} under Settings › Connections to change this"));
+    }
+    crate::official::set(platform, channel, settings)
 }
 
 /// The platform's own page for managing the stream (opened signed in, in a Lightair window).
@@ -60,7 +109,7 @@ fn between(s: &str, a: &str, b: &str) -> Option<String> {
 
 /// Looks the stream up (a network request or a hidden page: not on the main thread).
 pub fn info(platform: &str, channel: &str) -> Result<StreamInfo, String> {
-    if let Some(r) = crate::official::info(platform) {
+    if let Some(r) = crate::official::info_for(platform, channel) {
         return r;
     }
     match platform {
@@ -88,6 +137,7 @@ pub fn info(platform: &str, channel: &str) -> Result<StreamInfo, String> {
                 viewers: s["viewersCount"].as_u64(),
                 started_ms: s["createdAt"].as_str().and_then(iso_ms),
                 description: None,
+                settings: Settings::default(),
             })
         }
         "youtube" | "youtube-shorts" => {
@@ -104,6 +154,7 @@ pub fn info(platform: &str, channel: &str) -> Result<StreamInfo, String> {
                 viewers: between(&page, "\"originalViewCount\":\"", "\"").and_then(|n| n.parse().ok()),
                 started_ms: between(&page, "\"startTimestamp\":\"", "\"").as_deref().and_then(iso_ms),
                 description: None,
+                settings: Settings::default(),
             })
         }
         "kick" => {
@@ -121,6 +172,7 @@ pub fn info(platform: &str, channel: &str) -> Result<StreamInfo, String> {
                 viewers: l["viewer_count"].as_u64(),
                 started_ms: l["start_time"].as_str().or(l["created_at"].as_str()).and_then(iso_ms),
                 description: None,
+                settings: Settings::default(),
             })
         }
         other => Err(format!("{other}'s stream details aren't read yet")),

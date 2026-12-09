@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::net;
 use crate::oauth;
-use crate::stream_info::StreamInfo;
+use crate::stream_info::{Settings, StreamInfo, TWITCH_LABELS};
 
 fn provider(platform: &str) -> &str {
     if platform == "youtube-shorts" { "youtube" } else { platform }
@@ -103,6 +103,11 @@ fn yt_info() -> Result<StreamInfo, String> {
         viewers: details["concurrentViewers"].as_str().and_then(|n| n.parse().ok()),
         started_ms: details["actualStartTime"].as_str().and_then(crate::stream_info::iso_ms),
         description: video["snippet"]["description"].as_str().map(String::from),
+        settings: Settings {
+            privacy: b["status"]["privacyStatus"].as_str().map(String::from),
+            made_for_kids: Some(b["status"]["selfDeclaredMadeForKids"].as_bool().unwrap_or(false)),
+            ..Default::default()
+        },
     })
 }
 
@@ -302,21 +307,148 @@ fn x_info() -> Result<StreamInfo, String> {
         viewers: d["total_watching"].as_str().and_then(|n| n.parse().ok()).or(d["total_watching"].as_u64()),
         started_ms: d["start_ms"].as_str().and_then(|n| n.parse().ok()).or(d["start_ms"].as_i64()),
         description: None,
+        settings: Settings::default(),
     })
 }
 
 // ---- what the rest of Lightair calls ----
 
-/// The stream's details through the API (YouTube: the signed-in channel's own broadcast, so
-/// Private and Unlisted streams are found too). None: not signed in officially, or not needed.
+/// Whether `channel` is the account signed in officially on `platform` (an empty one is).
+pub fn is_own(platform: &str, channel: &str) -> bool {
+    let p = provider(platform);
+    let Some((id, name)) = signed_in(p).then(|| oauth::account(p)).flatten() else { return false };
+    let c = channel.trim().trim_start_matches('@');
+    let c = match p {
+        "twitch" => crate::twitch::login(c),
+        "kick" => crate::kick::slug(c),
+        _ => c.to_string(),
+    };
+    c.is_empty() || c == id || c.eq_ignore_ascii_case(&name)
+}
+
+/// The signed-in account's stream through the API. None: not signed in officially there.
 pub fn info(platform: &str) -> Option<Result<StreamInfo, String>> {
-    if !signed_in(platform) {
+    info_for(platform, "")
+}
+
+/// `channel`'s stream through the API, where it's the account signed in officially (YouTube: its
+/// own broadcast, so Private and Unlisted streams are found too). None: someone else's channel,
+/// or not signed in officially.
+pub fn info_for(platform: &str, channel: &str) -> Option<Result<StreamInfo, String>> {
+    if !is_own(platform, channel) {
         return None;
     }
     match provider(platform) {
         "youtube" => Some(yt_info()),
         "x" => Some(x_info()),
+        "twitch" => Some(twitch_info()),
+        "kick" => Some(kick_info()),
         _ => None,
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
+fn twitch_info() -> Result<StreamInfo, String> {
+    let me = twitch_me()?;
+    let c = call("twitch", "GET", &format!("{HELIX}/channels?broadcaster_id={me}"), None)?;
+    let c = &c["data"][0];
+    let s = call("twitch", "GET", &format!("{HELIX}/streams?user_id={me}"), None)?;
+    let s = &s["data"][0];
+    Ok(StreamInfo {
+        live: s.is_object(),
+        title: c["title"].as_str().unwrap_or("").to_string(),
+        category: c["game_name"].as_str().unwrap_or("").to_string(),
+        viewers: s["viewer_count"].as_u64(),
+        started_ms: s["started_at"].as_str().and_then(crate::stream_info::iso_ms),
+        description: None,
+        settings: Settings {
+            tags: Some(strings(&c["tags"])),
+            language: c["broadcaster_language"].as_str().map(String::from),
+            labels: Some(strings(&c["content_classification_labels"])),
+            branded: Some(c["is_branded_content"].as_bool().unwrap_or(false)),
+            ..Default::default()
+        },
+    })
+}
+
+/// The token's own channel (Kick's `GET /channels` with nothing asked).
+fn kick_info() -> Result<StreamInfo, String> {
+    let v = call("kick", "GET", &format!("{KICK}/channels"), None)?;
+    let c = &v["data"][0];
+    let s = &c["stream"];
+    let live = s["is_live"].as_bool().unwrap_or(false);
+    let tags = if c["custom_tags"].is_array() { &c["custom_tags"] } else { &s["custom_tags"] };
+    Ok(StreamInfo {
+        live,
+        title: c["stream_title"].as_str().unwrap_or("").to_string(),
+        category: c["category"]["name"].as_str().unwrap_or("").to_string(),
+        viewers: s["viewer_count"].as_u64().filter(|_| live),
+        started_ms: s["start_time"].as_str().and_then(crate::stream_info::iso_ms).filter(|_| live),
+        description: None,
+        settings: Settings { tags: Some(strings(tags)), ..Default::default() },
+    })
+}
+
+/// Changes what's set besides title and category (`None` fields are left as they are), on the
+/// account's own channel.
+pub fn set(platform: &str, channel: &str, settings: &Settings) -> Result<String, String> {
+    if !is_own(platform, channel) {
+        return Err(format!("only the channel you signed in with can be changed on {platform}"));
+    }
+    match provider(platform) {
+        "twitch" => {
+            let me = twitch_me()?;
+            let mut body = json!({});
+            if let Some(t) = &settings.tags {
+                body["tags"] = json!(t);
+            }
+            if let Some(l) = &settings.language {
+                body["broadcaster_language"] = json!(l);
+            }
+            if let Some(on) = &settings.labels {
+                body["content_classification_labels"] = json!(
+                    TWITCH_LABELS
+                        .iter()
+                        .map(|(id, _)| json!({"id": id, "is_enabled": on.iter().any(|x| x == id)}))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let Some(b) = settings.branded {
+                body["is_branded_content"] = json!(b);
+            }
+            call("twitch", "PATCH", &format!("{HELIX}/channels?broadcaster_id={me}"), Some(body))?;
+            Ok("Saved".into())
+        }
+        "kick" => {
+            let Some(t) = &settings.tags else { return Ok("Saved".into()) };
+            call("kick", "PATCH", &format!("{KICK}/channels"), Some(json!({"custom_tags": t})))?;
+            Ok("Saved".into())
+        }
+        "youtube" => {
+            let b = yt_broadcast()?;
+            let id = b["id"].as_str().unwrap_or("").to_string();
+            let mut status = json!({
+                "privacyStatus": b["status"]["privacyStatus"],
+                "selfDeclaredMadeForKids": b["status"]["selfDeclaredMadeForKids"].as_bool().unwrap_or(false),
+            });
+            if let Some(p) = &settings.privacy {
+                status["privacyStatus"] = json!(p);
+            }
+            if let Some(k) = settings.made_for_kids {
+                status["selfDeclaredMadeForKids"] = json!(k);
+            }
+            call(
+                "youtube",
+                "PUT",
+                &format!("{YT}/liveBroadcasts?part=status"),
+                Some(json!({"id": id, "status": status})),
+            )?;
+            Ok("Saved".into())
+        }
+        other => Err(format!("{other} has nothing else to set from Lightair")),
     }
 }
 
