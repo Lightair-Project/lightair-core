@@ -502,14 +502,42 @@ fn read(reader: Reader, mut sink: Box<dyn VideoSink>, stop: Arc<AtomicBool>, dep
     }
 }
 
+/// How long a stopping capture waits for the read under way to end with the camera's next
+/// picture, before it shuts the camera down under the read.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+/// How long it then waits for the read to end before leaving the thread behind.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether `thread` has ended within `wait`.
+fn ended(thread: &JoinHandle<()>, wait: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !thread.is_finished() {
+        if start.elapsed() > wait {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // ends a read that's waiting for the device
-        let _ = unsafe { self.source.0.Shutdown() };
         if let Some(thread) = self.thread.take() {
+            // the read under way ends with the camera's next picture; the camera is shut down
+            // only after it, as shutting it down under a read can leave the read waiting for good
+            if !ended(&thread, STOP_WAIT) {
+                // a camera that sends nothing (a capture card with no signal): shutting it down
+                // ends the read, where the driver lets it
+                let _ = unsafe { self.source.0.Shutdown() };
+                if !ended(&thread, SHUTDOWN_WAIT) {
+                    tracing::warn!("camera: its read didn't end; its thread is left behind");
+                    return;
+                }
+            }
             let _ = thread.join();
         }
+        let _ = unsafe { self.source.0.Shutdown() };
     }
 }
 
