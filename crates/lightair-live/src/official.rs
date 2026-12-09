@@ -108,6 +108,10 @@ fn yt_info() -> Result<StreamInfo, String> {
             made_for_kids: Some(b["status"]["selfDeclaredMadeForKids"].as_bool().unwrap_or(false)),
             ..Default::default()
         },
+        thumbnail: ["medium", "high", "default"]
+            .iter()
+            .find_map(|k| video["snippet"]["thumbnails"][*k]["url"].as_str())
+            .map(String::from),
     })
 }
 
@@ -308,6 +312,7 @@ fn x_info() -> Result<StreamInfo, String> {
         started_ms: d["start_ms"].as_str().and_then(|n| n.parse().ok()).or(d["start_ms"].as_i64()),
         description: None,
         settings: Settings::default(),
+        thumbnail: None,
     })
 }
 
@@ -371,6 +376,7 @@ fn twitch_info() -> Result<StreamInfo, String> {
             branded: Some(c["is_branded_content"].as_bool().unwrap_or(false)),
             ..Default::default()
         },
+        thumbnail: None,
     })
 }
 
@@ -389,7 +395,43 @@ fn kick_info() -> Result<StreamInfo, String> {
         started_ms: s["start_time"].as_str().and_then(crate::stream_info::iso_ms).filter(|_| live),
         description: None,
         settings: Settings { tags: Some(strings(tags)), ..Default::default() },
+        thumbnail: None,
     })
+}
+
+/// Uploads the picture at `path` as the YouTube broadcast's thumbnail (`thumbnails.set`).
+pub fn set_thumbnail(platform: &str, channel: &str, path: &std::path::Path) -> Result<String, String> {
+    if provider(platform) != "youtube" {
+        return Err(format!("{platform} takes no thumbnail from Lightair"));
+    }
+    if !is_own(platform, channel) {
+        return Err("only the channel you signed in with can be changed on YouTube".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("YouTube takes a thumbnail of 2 MB at most".into());
+    }
+    let mime = match bytes.get(..4) {
+        Some([0x89, b'P', b'N', b'G']) => "image/png",
+        Some([0xFF, 0xD8, ..]) => "image/jpeg",
+        _ => return Err("YouTube takes a JPEG or PNG thumbnail".into()),
+    };
+    let id = yt_broadcast()?["id"].as_str().unwrap_or("").to_string();
+    let token = oauth::token("youtube").ok_or("sign in to YouTube again (Settings › Connections)")?;
+    let mut res = net::agent()
+        .post(&format!("https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={id}&uploadType=media"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Content-Type", mime)
+        .send(&bytes[..])
+        .map_err(|e| e.to_string())?;
+    let status = res.status().as_u16();
+    if status >= 300 {
+        let text = res.body_mut().read_to_string().unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let why = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| text.chars().take(200).collect());
+        return Err(format!("YouTube said no ({status}): {why}"));
+    }
+    Ok("Saved".into())
 }
 
 /// Changes what's set besides title and category (`None` fields are left as they are), on the

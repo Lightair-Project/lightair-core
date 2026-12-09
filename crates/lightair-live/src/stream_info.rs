@@ -21,6 +21,8 @@ pub struct StreamInfo {
     /// What else is set on it, where it's the account signed in officially (each field `None`
     /// where the platform doesn't have it).
     pub settings: Settings,
+    /// Its thumbnail's address (YouTube, signed in officially).
+    pub thumbnail: Option<String>,
 }
 
 /// What a platform lets the signed-in account set besides title and category. `None`: the
@@ -59,6 +61,15 @@ pub fn can_change(platform: &str, channel: &str) -> bool {
         return crate::official::is_own(platform, channel);
     }
     matches!(platform, "twitch" | "kick") && crate::accounts::signed_in(platform)
+}
+
+/// Puts the picture at `path` (JPEG or PNG, 2 MB at most) up as the stream's thumbnail (YouTube,
+/// signed in officially).
+pub fn set_thumbnail(platform: &str, channel: &str, path: &std::path::Path) -> Result<String, String> {
+    if !crate::official::signed_in(platform) {
+        return Err(format!("sign in to {platform} under Settings › Connections to change this"));
+    }
+    crate::official::set_thumbnail(platform, channel, path)
 }
 
 /// Changes what's set besides title and category, as the account signed in officially.
@@ -138,6 +149,7 @@ pub fn info(platform: &str, channel: &str) -> Result<StreamInfo, String> {
                 started_ms: s["createdAt"].as_str().and_then(iso_ms),
                 description: None,
                 settings: Settings::default(),
+                thumbnail: None,
             })
         }
         "youtube" | "youtube-shorts" => {
@@ -155,6 +167,7 @@ pub fn info(platform: &str, channel: &str) -> Result<StreamInfo, String> {
                 started_ms: between(&page, "\"startTimestamp\":\"", "\"").as_deref().and_then(iso_ms),
                 description: None,
                 settings: Settings::default(),
+                thumbnail: None,
             })
         }
         "kick" => {
@@ -173,6 +186,7 @@ pub fn info(platform: &str, channel: &str) -> Result<StreamInfo, String> {
                 started_ms: l["start_time"].as_str().or(l["created_at"].as_str()).and_then(iso_ms),
                 description: None,
                 settings: Settings::default(),
+                thumbnail: None,
             })
         }
         other => Err(format!("{other}'s stream details aren't read yet")),
