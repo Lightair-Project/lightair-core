@@ -11,10 +11,14 @@
 //!   (docs/fonts.md §3).
 //! - `media-bench [corpus|run|table] [--only <path>] [--quick]`: Lightair's media paths against
 //!   FFmpeg's (`media_bench.rs`).
+//! - `tidy [--dry-run] [--budget] [--all]` and `prune [--all]`: keep `target/` small; `--all` does
+//!   every Lightair repo beside this one (`tidy.rs`, the same file as in the apps). The other
+//!   commands prune first, at most once an hour.
 
 mod dev;
 mod fonts;
 mod media_bench;
+mod tidy;
 
 use std::process::Command;
 
@@ -32,8 +36,15 @@ fn check() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if !matches!(args.get(1).map(String::as_str), Some("tidy" | "prune") | None) {
+        tidy::auto(&root());
+    }
     match args.get(1).map(String::as_str) {
         Some("check") => check(),
         Some("dev") => dev::dev(&args[2..]),
@@ -44,9 +55,11 @@ fn main() -> anyhow::Result<()> {
         }
         Some("fonts-bundle") => fonts::bundle(args.get(2).map(std::path::PathBuf::from)),
         Some("media-bench") => media_bench::media_bench(&args[2..]),
+        Some("tidy") => tidy::tidy(&root(), &args[2..]).map_err(anyhow::Error::msg),
+        Some("prune") => tidy::prune(&root(), &args[2..]).map_err(anyhow::Error::msg),
         _ => {
             eprintln!(
-                "usage: cargo xtask check | dev on|off|status | ship [--push] [--only desktop,live,editor] [--dry-run] | fonts-catalog [--commit <sha>] | fonts-bundle [<folder>] | media-bench [corpus|run|table] [--only <path>] [--quick]"
+                "usage: cargo xtask check | dev on|off|status | ship [--push] [--only desktop,live,editor] [--dry-run] | fonts-catalog [--commit <sha>] | fonts-bundle [<folder>] | media-bench [corpus|run|table] [--only <path>] [--quick] | tidy [--dry-run] [--budget] [--all] | prune [--all]"
             );
             std::process::exit(2);
         }

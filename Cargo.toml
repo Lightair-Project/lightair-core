@@ -39,6 +39,13 @@ uuid = { version = "1", features = ["v7", "serde"] }
 [profile.dev]
 # Line tables: backtraces and stepping by line, without variables' and types' descriptions.
 debug = "line-tables-only"
+# On Apple targets Rust keeps every program's object files beside it by default ("unpacked"),
+# and each incremental build writes new ones without deleting the old: tens of GB a week. "off"
+# deletes them after linking. Library frames keep file:line in backtraces (rlibs carry their
+# objects); a binary crate's own frames show the function only. For a debugger session with
+# line breakpoints in a binary: CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked (lightair-docs
+# docs/plans/disk-space.md).
+split-debuginfo = "off"
 
 # Dependencies are slow when unoptimised; keep our own code debuggable.
 [profile.dev.package."*"]
