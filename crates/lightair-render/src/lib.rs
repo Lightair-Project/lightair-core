@@ -22,6 +22,7 @@ pub mod export;
 #[cfg(feature = "export")]
 pub mod export_sink;
 pub mod exporter;
+pub mod frames;
 pub mod fx;
 pub mod generate;
 pub mod grade;

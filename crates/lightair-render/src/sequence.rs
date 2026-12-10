@@ -604,9 +604,104 @@ pub struct Clip {
     /// medium; `in_ms`/`out_ms` are the multicam's time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle: Option<crate::multicam::AngleRef>,
+    /// Its picture shown in a drawn frame (a phone, a laptop, a browser window): the picture
+    /// becomes the frame's screen and the framed whole moves, scales, turns and animates as the
+    /// clip ([`crate::frames`]). Its `radius` and `border` are then not drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Frame>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A drawn frame around a clip's picture: a device or a window, for product demos. Drawn by
+/// Lightair's renderer at any size ([`crate::frames`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    pub kind: FrameKind,
+    /// A device's body (0xRRGGBB): one of [`Frame::FINISHES`] or the person's own.
+    #[serde(default = "Frame::default_colour")]
+    pub colour: u32,
+    #[serde(default)]
+    pub shadow: FrameShadow,
+    /// A window drawn dark rather than light.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dark: bool,
+    /// The browser window's address bar (empty: a blank bar).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+}
+
+impl Frame {
+    /// A device's finishes: name, colour.
+    pub const FINISHES: &[(&str, u32)] =
+        &[("Black", 0x1C1C1E), ("Silver", 0xC9CBCF), ("White", 0xF2F2F4), ("Blue", 0x2E4A62)];
+
+    fn default_colour() -> u32 {
+        0x1C1C1E
+    }
+
+    /// `kind` in black (light, for a window), with a soft shadow.
+    pub fn new(kind: FrameKind) -> Frame {
+        Frame { kind, colour: Self::default_colour(), shadow: FrameShadow::Soft, dark: false, address: String::new() }
+    }
+}
+
+/// What a frame is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameKind {
+    /// A phone with a pill cut-out at the top of its screen (portrait or landscape, as the
+    /// picture is).
+    Phone,
+    /// The same phone, its screen plain.
+    PhonePlain,
+    /// A tablet (4:3), portrait or landscape.
+    Tablet,
+    /// A laptop (16:10), its base below.
+    Laptop,
+    /// A desktop monitor (16:9) on a stand.
+    Monitor,
+    /// A browser window: a title bar with three dots and an address bar, the picture's shape.
+    Browser,
+    /// An app window: a title bar with three dots, the picture's shape.
+    Window,
+    /// A watch (about 1:1.2), a crown at its side.
+    Watch,
+}
+
+impl FrameKind {
+    /// Every frame, in the picker's order, with its name.
+    pub const ALL: &[(&str, FrameKind)] = &[
+        ("Phone", FrameKind::Phone),
+        ("Phone, no cut-out", FrameKind::PhonePlain),
+        ("Tablet", FrameKind::Tablet),
+        ("Laptop", FrameKind::Laptop),
+        ("Desktop monitor", FrameKind::Monitor),
+        ("Watch", FrameKind::Watch),
+        ("Browser window", FrameKind::Browser),
+        ("App window", FrameKind::Window),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(_, k)| *k == self).map_or("Frame", |(n, _)| n)
+    }
+
+    /// A window (light or dark, the picture's shape) rather than a device (a finish, a fixed
+    /// screen shape).
+    pub fn is_window(self) -> bool {
+        matches!(self, FrameKind::Browser | FrameKind::Window)
+    }
+}
+
+/// A frame's shadow under it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameShadow {
+    Off,
+    #[default]
+    Soft,
+    Strong,
 }
 
 fn is_untilted(t: &(f32, f32)) -> bool {
@@ -997,6 +1092,7 @@ impl Clip {
             adjustment: false,
             grade: None,
             angle: None,
+            frame: None,
             extra: Default::default(),
         }
     }
@@ -1313,12 +1409,40 @@ pub enum Background {
         #[serde(default = "Background::default_dim")]
         dim: f32,
     },
-    /// One of [`Background::BACKDROPS`] by name: a gradient from top to bottom.
+    /// One of the built-in gradients by name (older projects): drawn as its preset
+    /// ([`Background::preset`]).
     Backdrop { name: String },
+    /// A gradient, its values kept in the project (a preset picked, or one of the person's own).
+    Gradient { gradient: Gradient },
+}
+
+/// A built-in gradient: its name, its group in the picker, and what it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientPreset {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub kind: GradientKind,
+    pub angle: f32,
+    pub stops: &'static [(f32, u32)],
+}
+
+impl GradientPreset {
+    pub fn gradient(&self) -> Gradient {
+        Gradient { kind: self.kind, angle: self.angle, stops: self.stops.to_vec() }
+    }
+}
+
+const fn lin(name: &'static str, group: &'static str, angle: f32, stops: &'static [(f32, u32)]) -> GradientPreset {
+    GradientPreset { name, group, kind: GradientKind::Linear, angle, stops }
+}
+
+const fn rad(name: &'static str, stops: &'static [(f32, u32)]) -> GradientPreset {
+    GradientPreset { name, group: "Spotlight", kind: GradientKind::Radial, angle: 180.0, stops }
 }
 
 impl Background {
-    /// The built-in backdrops: name, top colour, bottom colour (0xRRGGBB).
+    /// The built-in backdrops: name, top colour, bottom colour (0xRRGGBB). Kept for older
+    /// callers; they're among [`Background::PRESETS`] by the same names.
     pub const BACKDROPS: &[(&str, u32, u32)] = &[
         ("Studio", 0x2C2C2E, 0x111113),
         ("Dusk", 0x2B1B4A, 0xE0603A),
@@ -1328,6 +1452,38 @@ impl Background {
         ("Berry", 0x3A0CA3, 0xD7267A),
         ("Paper", 0xF4F1EA, 0xDCD6C8),
     ];
+
+    /// The built-in gradients, in the picker's groups and order: soft (light), deep (dark, for
+    /// light text), vivid, and spotlight (radial, a light centre).
+    pub const PRESETS: &[GradientPreset] = &[
+        lin("Sunrise", "Soft", 180.0, &[(0.0, 0xF6C76A), (1.0, 0xF08A7A)]),
+        lin("Paper", "Soft", 180.0, &[(0.0, 0xF4F1EA), (1.0, 0xDCD6C8)]),
+        lin("Peach", "Soft", 135.0, &[(0.0, 0xFFE1C6), (1.0, 0xFBB6B0)]),
+        lin("Mint", "Soft", 135.0, &[(0.0, 0xD9F5E5), (1.0, 0xA8E0D1)]),
+        lin("Lilac", "Soft", 135.0, &[(0.0, 0xE9E1FF), (1.0, 0xC7D2FE)]),
+        lin("Sky", "Soft", 180.0, &[(0.0, 0xDCEBFF), (1.0, 0xA9C9F5)]),
+        lin("Studio", "Deep", 180.0, &[(0.0, 0x2C2C2E), (1.0, 0x111113)]),
+        lin("Ocean", "Deep", 180.0, &[(0.0, 0x0B2545), (1.0, 0x13A3A0)]),
+        lin("Forest", "Deep", 180.0, &[(0.0, 0x0F2A1D), (1.0, 0x5E9B6A)]),
+        lin("Midnight", "Deep", 160.0, &[(0.0, 0x0B1020), (0.5, 0x1B2347), (1.0, 0x2E2A5C)]),
+        lin("Graphite", "Deep", 135.0, &[(0.0, 0x3A3A3E), (1.0, 0x18181B)]),
+        lin("Plum", "Deep", 160.0, &[(0.0, 0x2A1035), (1.0, 0x5B1E4F)]),
+        lin("Dusk", "Vivid", 180.0, &[(0.0, 0x2B1B4A), (1.0, 0xE0603A)]),
+        lin("Berry", "Vivid", 180.0, &[(0.0, 0x3A0CA3), (1.0, 0xD7267A)]),
+        lin("Aurora", "Vivid", 135.0, &[(0.0, 0x00C9A7), (0.55, 0x4D5BF0), (1.0, 0xA040F0)]),
+        lin("Citrus", "Vivid", 135.0, &[(0.0, 0xFFB800), (1.0, 0xFF5E3A)]),
+        lin("Lagoon", "Vivid", 135.0, &[(0.0, 0x00B4DB), (1.0, 0x0083B0)]),
+        lin("Candy", "Vivid", 135.0, &[(0.0, 0xFF6CAB), (1.0, 0x7366FF)]),
+        rad("Stage", &[(0.0, 0x3A3A40), (1.0, 0x0E0E10)]),
+        rad("Glow", &[(0.0, 0xFFF4E0), (1.0, 0xF2B880)]),
+        rad("Blue hour", &[(0.0, 0x3B5BDB), (1.0, 0x0B1238)]),
+        rad("Rose", &[(0.0, 0xFFD6E0), (1.0, 0xE46A8E)]),
+        rad("Teal light", &[(0.0, 0x2DD4BF), (1.0, 0x064E4A)]),
+        rad("Ember", &[(0.0, 0xFF8A3D), (1.0, 0x3A0D02)]),
+    ];
+
+    /// The picker's groups, in order.
+    pub const GROUPS: &[&str] = &["Soft", "Deep", "Vivid", "Spotlight"];
 
     fn default_amount() -> f32 {
         0.6
@@ -1345,6 +1501,138 @@ impl Background {
     /// A backdrop's two colours (top, bottom), by its name (case doesn't matter).
     pub fn backdrop(name: &str) -> Option<(u32, u32)> {
         Self::BACKDROPS.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)).map(|(_, a, b)| (*a, *b))
+    }
+
+    /// A preset's gradient, by its name (case doesn't matter).
+    pub fn preset(name: &str) -> Option<Gradient> {
+        Self::PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name)).map(GradientPreset::gradient)
+    }
+
+    /// A preset, as a background.
+    pub fn of_preset(name: &str) -> Option<Background> {
+        Self::preset(name).map(|gradient| Background::Gradient { gradient })
+    }
+
+    /// The gradient it draws, if it's one (a backdrop by name: its preset's).
+    pub fn gradient(&self) -> Option<Gradient> {
+        match self {
+            Background::Gradient { gradient } => Some(gradient.clone()),
+            Background::Backdrop { name } => Self::preset(name),
+            _ => None,
+        }
+    }
+
+    /// The preset it is, if its values are one's (a backdrop by name, or a gradient picked from
+    /// the presets and not changed).
+    pub fn preset_name(&self) -> Option<&'static str> {
+        let g = self.gradient()?;
+        Self::PRESETS.iter().find(|p| p.gradient() == g).map(|p| p.name)
+    }
+}
+
+/// Linear (along an angle) or radial (from the centre out).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    Radial,
+}
+
+/// A gradient: 2 to 4 colours at places 0..1 along it. Linear ones run along `angle` (degrees,
+/// as CSS has it: 0 toward the top, 90 toward the right, 180 top to bottom); radial ones from the
+/// centre to the farthest corner. One stop: that colour.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    #[serde(default)]
+    pub kind: GradientKind,
+    #[serde(default = "Gradient::default_angle")]
+    pub angle: f32,
+    /// (place 0..1, 0xRRGGBB), in order of place.
+    pub stops: Vec<(f32, u32)>,
+}
+
+impl Gradient {
+    /// The most stops a gradient has.
+    pub const MAX_STOPS: usize = 4;
+
+    fn default_angle() -> f32 {
+        180.0
+    }
+
+    /// Two colours, top to bottom.
+    pub fn two(top: u32, bottom: u32) -> Gradient {
+        Gradient { kind: GradientKind::Linear, angle: 180.0, stops: vec![(0.0, top), (1.0, bottom)] }
+    }
+
+    /// Its stops in order, places in 0..1, at most [`Gradient::MAX_STOPS`] (and at least one).
+    pub fn tidy(&self) -> Gradient {
+        let mut stops: Vec<(f32, u32)> = self
+            .stops
+            .iter()
+            .map(|(p, c)| (if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }, c & 0xFF_FF_FF))
+            .collect();
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        stops.truncate(Self::MAX_STOPS);
+        if stops.is_empty() {
+            stops.push((0.0, 0));
+        }
+        let angle = if self.angle.is_finite() { self.angle.rem_euclid(360.0) } else { 180.0 };
+        Gradient { kind: self.kind, angle, stops }
+    }
+
+    /// Its colour at `t` (0..1 along it): straight RGB, 0..255, mixed as CSS mixes (in sRGB).
+    fn at(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
+        let (first, last) = (stops[0], stops[stops.len() - 1]);
+        if t <= first.0 {
+            return first.1;
+        }
+        if t >= last.0 {
+            return last.1;
+        }
+        for w in stops.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if t <= b.0 {
+                let k = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 1.0 };
+                return [0, 1, 2].map(|i| a.1[i] + (b.1[i] - a.1[i]) * k);
+            }
+        }
+        last.1
+    }
+
+    /// The gradient drawn at `w`×`h`: opaque RGBA, row by row. The renderer, the export and the
+    /// pickers' swatches all draw with it, so they look the same. Dithered a little, so dark
+    /// gradients don't band.
+    pub fn raster(&self, w: u32, h: u32) -> Vec<u8> {
+        let g = self.tidy();
+        let (w, h) = (w.max(1), h.max(1));
+        let stops: Vec<(f32, [f32; 3])> =
+            g.stops.iter().map(|(p, c)| (*p, [(c >> 16) as u8, (c >> 8) as u8, *c as u8].map(f32::from))).collect();
+        let (fw, fh) = (w as f32, h as f32);
+        let (cx, cy) = (fw / 2.0, fh / 2.0);
+        // linear: along (sin a, -cos a) through the centre, as long as CSS makes it (corner to
+        // corner along that direction); radial: to the farthest corner
+        let a = g.angle.to_radians();
+        let (dx, dy) = (a.sin(), -a.cos());
+        let len = (fw * dx.abs() + fh * dy.abs()).max(1e-3);
+        let radius = (cx * cx + cy * cy).sqrt().max(1e-3);
+        // a 4×4 ordered dither, ±half a step
+        const BAYER: [f32; 16] = [0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.];
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let t = match g.kind {
+                    GradientKind::Linear => (px * dx + py * dy) / len + 0.5,
+                    GradientKind::Radial => (px * px + py * py).sqrt() / radius,
+                };
+                let c = Self::at(&stops, t);
+                let d = BAYER[((y & 3) * 4 + (x & 3)) as usize] / 16.0 - 0.47;
+                out.extend(c.map(|v| (v + d).round().clamp(0.0, 255.0) as u8));
+                out.push(255);
+            }
+        }
+        out
     }
 }
 

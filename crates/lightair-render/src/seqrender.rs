@@ -183,6 +183,10 @@ pub struct SequenceRenderer {
     takes: HashMap<Id, (Renderer, Option<PathBuf>)>,
     /// Text and shapes, made once per content.
     made: crate::generate::Cache,
+    /// Frames drawn (`crate::frames`), by what and at what size: under and over the picture.
+    frames: HashMap<u64, std::sync::Arc<crate::frames::Drawn>>,
+    /// The background's gradient drawn: what, at what size, its RGBA.
+    backdrop: Option<(crate::sequence::Gradient, (u32, u32), Vec<u8>)>,
     /// The most a preview's frames are (`None`: the sequence's size), and the size they are.
     preview: Option<(u32, u32)>,
     out: (u32, u32),
@@ -253,6 +257,8 @@ impl SequenceRenderer {
             stills: HashMap::new(),
             takes: HashMap::new(),
             made: Default::default(),
+            backdrop: None,
+            frames: HashMap::new(),
             preview,
             out,
             proxies: HashMap::new(),
@@ -615,7 +621,7 @@ impl SequenceRenderer {
 
     /// The sequence's background (`Sequence::background`) as pictures to draw first; `main` is
     /// the main track's picture now, if there is one.
-    fn background(&self, main: Option<&Pic>) -> Vec<Pic> {
+    fn background(&mut self, main: Option<&Pic>) -> Vec<Pic> {
         use crate::sequence::Background;
         // (in the frame's pixels: a preview's are fewer)
         let (w, h) = (self.seq.size.0 as f32 * self.k(), self.seq.size.1 as f32 * self.k());
@@ -646,20 +652,18 @@ impl SequenceRenderer {
         match &self.seq.background {
             None => vec![],
             Some(Background::Color { color }) => vec![full(Picture::Rgba(rgb(*color).repeat(4)), (2, 2))],
-            Some(Background::Backdrop { name }) => {
-                let Some((top, bottom)) = Background::backdrop(name) else { return vec![] };
-                // a tall strip, stretched (the sampler smooths it)
-                const ROWS: u32 = 64;
-                let (a, b) = (rgb(top), rgb(bottom));
-                let mut px = Vec::with_capacity(ROWS as usize * 2 * 4);
-                for y in 0..ROWS {
-                    let f = y as f32 / (ROWS - 1) as f32;
-                    let c: Vec<u8> =
-                        (0..4).map(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * f).round() as u8).collect();
-                    px.extend_from_slice(&c);
-                    px.extend_from_slice(&c);
+            Some(bg @ (Background::Backdrop { .. } | Background::Gradient { .. })) => {
+                let Some(g) = bg.gradient() else { return vec![] };
+                // drawn once at most 640 wide or tall (the sampler smooths it up), kept while
+                // the gradient and the frame's shape stay
+                let k = (640.0 / w.max(h).max(1.0)).min(1.0);
+                let size = (((w * k).round() as u32).max(2), ((h * k).round() as u32).max(2));
+                if self.backdrop.as_ref().is_none_or(|(og, os, _)| *og != g || *os != size) {
+                    let px = g.raster(size.0, size.1);
+                    self.backdrop = Some((g, size, px));
                 }
-                vec![full(Picture::Rgba(px), (2, ROWS))]
+                let px = self.backdrop.as_ref().map(|(_, _, px)| px.clone()).unwrap_or_default();
+                vec![full(Picture::Rgba(px), size)]
             }
             Some(Background::Blur { amount, dim }) => {
                 let Some(m) = main else { return vec![] };
@@ -788,7 +792,7 @@ impl SequenceRenderer {
         }
         // rounded corners and a ring, in the picture's own pixels (its crop window); the edge
         // soft over about one pixel on screen
-        let cut = (clip.radius > 0.0 || clip.border.is_some()).then(|| {
+        let cut = (clip.frame.is_none() && (clip.radius > 0.0 || clip.border.is_some())).then(|| {
             let (pw, ph) = (size.0 as f32, size.1 as f32);
             let (tw, th) = (uv.2.abs() * pw, uv.3.abs() * ph);
             let per_px = tw / (draw.0 * grow * self.k()).max(1.0);
@@ -804,7 +808,7 @@ impl SequenceRenderer {
             }
         });
         // a wipe: only its left part, up to where the edge has got to
-        let (center, draw) = if sh.reveal < 1.0 {
+        let (center, draw) = if sh.reveal < 1.0 && clip.frame.is_none() {
             let r = sh.reveal.clamp(0.0, 1.0);
             let left = center.0 - draw.0 * grow / 2.0;
             uv = (uv.0, uv.1, uv.2 * r, uv.3);
@@ -815,13 +819,123 @@ impl SequenceRenderer {
         let tr = clip.transform_at(t);
         let rotation = tr.rotation + m.rotation + sh.spin;
         let k = self.k();
-        self.placed.push(Placed {
-            clip: clip.id,
-            center,
-            size: (draw.0 * grow, draw.1 * grow),
-            rotation,
-            tilt: clip.tilt_at(t),
-        });
+        // in a frame: the framed whole fits where the picture would be, the picture fills its
+        // screen (covering it, its corners the screen's), the frame's body under it and its
+        // parts over the screen above it, all turned about the same centre
+        let opacity = tr.opacity * sh.opacity * m.opacity * clip.fade_at(t);
+        let tilt = clip.tilt_at(t);
+        let mut frame_over: Vec<Pic> = Vec::new();
+        let (center_pic, draw_pic, cut, placed_size) =
+            match clip.frame.as_ref().filter(|_| draw.0.abs() > 1.0 && draw.1.abs() > 1.0) {
+                None => (center, (draw.0 * grow, draw.1 * grow), cut, (draw.0 * grow, draw.1 * grow)),
+                Some(frame) => {
+                    let aspect = (draw.0 / draw.1).abs();
+                    let l = crate::frames::layout(frame, aspect);
+                    let bx = ((draw.0 * grow).abs(), (draw.1 * grow).abs());
+                    let u = (bx.0 / l.outer.0).min(bx.1 / l.outer.1).max(1e-3);
+                    let (sx, sy, sw, sh_) = l.screen;
+                    let a = rotation.to_radians();
+                    let turn = |dx: f32, dy: f32| {
+                        (center.0 + dx * a.cos() - dy * a.sin(), center.1 + dx * a.sin() + dy * a.cos())
+                    };
+                    let screen_c = turn((sx + sw / 2.0 - l.outer.0 / 2.0) * u, (sy + sh_ / 2.0 - l.outer.1 / 2.0) * u);
+                    // the picture covering the screen: what's left of its crop window, centred
+                    let sa = sw / sh_;
+                    if aspect > sa {
+                        let nw = uv.2 * sa / aspect;
+                        uv.0 += (uv.2 - nw) / 2.0;
+                        uv.2 = nw;
+                    } else {
+                        let nh = uv.3 * aspect / sa;
+                        uv.1 += (uv.3 - nh) / 2.0;
+                        uv.3 = nh;
+                    }
+                    let (pw, ph) = (size.0 as f32, size.1 as f32);
+                    let (tw, th) = (uv.2.abs() * pw, uv.3.abs() * ph);
+                    let screen_px = (sw * u, sh_ * u);
+                    let cut = Some(crate::compose::Cut {
+                        centre: ((uv.0 + uv.2 / 2.0) * pw, (uv.1 + uv.3 / 2.0) * ph),
+                        half: (tw / 2.0, th / 2.0),
+                        radius: l.screen_radius / sw * tw,
+                        feather: tw / (screen_px.0 * k).max(1.0),
+                        border: 0.0,
+                        border_color: [0.0; 4],
+                    });
+                    if let Some(d) = self.frame_drawn(frame, aspect, u * k) {
+                        let whole = ((l.outer.0 + 2.0 * l.pad) * u * k, (l.outer.1 + 2.0 * l.pad) * u * k);
+                        let part = |px: Vec<u8>| Pic {
+                            picture: Picture::Rgba(px),
+                            size: d.size,
+                            center: (center.0 * k, center.1 * k),
+                            draw: whole,
+                            rotation,
+                            opacity,
+                            premultiplied: true,
+                            filter: Default::default(),
+                            masks: Vec::new(),
+                            effects: Vec::new(),
+                            time: 0.0,
+                            uv: (0.0, 0.0, 1.0, 1.0),
+                            cut: None,
+                            blend: Default::default(),
+                            key: None,
+                            mask: None,
+                            unpremultiply: false,
+                            tilt,
+                            adjust: false,
+                            grade: None,
+                            curves: None,
+                        };
+                        out.push(part(d.under.clone()));
+                        if let Some(over) = &d.over {
+                            frame_over.push(part(over.clone()));
+                        }
+                    }
+                    // the browser's address, in its bar
+                    if let (Some((fx, fy, fw, fh)), false) = (l.address, frame.address.trim().is_empty()) {
+                        let size_px = ((fh * u * 0.5) / 2.0).round().max(4.0) * 2.0;
+                        let content = crate::sequence::Content::Text(crate::sequence::TextStyle {
+                            text: frame.address.trim().to_string(),
+                            size: size_px,
+                            color: if frame.dark { 0xC8C8CC } else { 0x55555C },
+                            bold: false,
+                            align: 1,
+                            background: None,
+                            outline: None,
+                            width: (fw * u * 0.9).max(16.0),
+                            font: None,
+                        });
+                        let r = self.made.get(&content);
+                        let c = turn((fx + fw / 2.0 - l.outer.0 / 2.0) * u, (fy + fh / 2.0 - l.outer.1 / 2.0) * u);
+                        let fit = ((fw * u * 0.9) / r.size.0.max(1) as f32).min(1.0);
+                        frame_over.push(Pic {
+                            picture: Picture::Rgba(r.rgba),
+                            size: r.size,
+                            center: (c.0 * k, c.1 * k),
+                            draw: (r.size.0 as f32 * fit * k, r.size.1 as f32 * fit * k),
+                            rotation,
+                            opacity,
+                            premultiplied: true,
+                            filter: Default::default(),
+                            masks: Vec::new(),
+                            effects: Vec::new(),
+                            time: 0.0,
+                            uv: (0.0, 0.0, 1.0, 1.0),
+                            cut: None,
+                            blend: Default::default(),
+                            key: None,
+                            mask: None,
+                            unpremultiply: false,
+                            tilt,
+                            adjust: false,
+                            grade: None,
+                            curves: None,
+                        });
+                    }
+                    (screen_c, screen_px, cut, (l.outer.0 * u, l.outer.1 * u))
+                }
+            };
+        self.placed.push(Placed { clip: clip.id, center, size: placed_size, rotation, tilt });
         // the clip's filter and effects, then its track's
         let mut filter = clip.filter_at(t);
         let mut effects = clip.effects_at(t);
@@ -843,11 +957,11 @@ impl SequenceRenderer {
         out.push(Pic {
             picture,
             size,
-            center: (center.0 * k, center.1 * k),
-            draw: (draw.0 * grow * k, draw.1 * grow * k),
+            center: (center_pic.0 * k, center_pic.1 * k),
+            draw: (draw_pic.0 * k, draw_pic.1 * k),
             rotation,
             // faded in and out, with its sound
-            opacity: tr.opacity * sh.opacity * m.opacity * clip.fade_at(t),
+            opacity,
             premultiplied,
             filter,
             masks: clip.hidden.clone(),
@@ -859,11 +973,41 @@ impl SequenceRenderer {
             key: clip.key_at(t),
             mask,
             unpremultiply: clip.compound.is_some(),
-            tilt: clip.tilt_at(t),
+            tilt,
             adjust: false,
             curves: self.curves_of(grade.as_ref()),
             grade,
         });
+        out.extend(frame_over);
+    }
+
+    /// `frame` drawn for a picture of `aspect` at about `px_per_unit` frame pixels a unit (in
+    /// steps, kept while it's shown).
+    fn frame_drawn(
+        &mut self,
+        frame: &crate::sequence::Frame,
+        aspect: f32,
+        px_per_unit: f32,
+    ) -> Option<std::sync::Arc<crate::frames::Drawn>> {
+        use std::hash::{Hash, Hasher};
+        let k = crate::frames::step(px_per_unit);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        frame.kind.hash(&mut h);
+        frame.colour.hash(&mut h);
+        frame.shadow.hash(&mut h);
+        frame.dark.hash(&mut h);
+        ((aspect * 1000.0).round() as i64).hash(&mut h);
+        k.to_bits().hash(&mut h);
+        let key = h.finish();
+        if let Some(d) = self.frames.get(&key) {
+            return Some(d.clone());
+        }
+        let d = std::sync::Arc::new(crate::frames::raster(frame, aspect, k)?);
+        if self.frames.len() >= 12 {
+            self.frames.clear();
+        }
+        self.frames.insert(key, d.clone());
+        Some(d)
     }
 
     /// An adjustment layer at `t`: the whole frame drawn so far, through its filter, effects,
