@@ -199,12 +199,16 @@ impl Session {
             plan = plan.quick();
         }
         plan.rate = plan.rate.with_kbps(kbps, settings.max_bitrate_kbps);
-        // BGRA is converted to NV12 here, so the encoder sees NV12
+        // BGRA is converted to NV12 here, so the encoder sees NV12; for a 10-bit stream AMF gets
+        // P010, since it makes 10-bit pictures from 10-bit input only (from NV12, its Init says
+        // AMF_INVALID_FORMAT for HEVC Main 10 and AV1 alike)
+        let ten_from_bgra = settings.input == InputFormat::Bgra && plan.ten_bit && backend == Backend::Amf;
+        plan.input_ten_bit |= ten_from_bgra;
         let engine = open_engine(backend, device, &adapter, plan.clone())?;
         let taken = engine.plan().clone();
         let converter = if settings.input == InputFormat::Bgra {
             let size = pool_size.max(2) + MAX_QUEUE as u32 + engine.capacity() as u32;
-            Some(Arc::new(Converter::new(device, settings, size, false)?))
+            Some(Arc::new(Converter::new(device, settings, size, ten_from_bgra)?))
         } else {
             None
         };
