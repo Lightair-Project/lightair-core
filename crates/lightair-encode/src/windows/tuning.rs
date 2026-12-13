@@ -665,6 +665,110 @@ pub fn av1_profile_level_tier(obu: &[u8]) -> Option<(u8, u8, bool)> {
     Some((profile, level, high_tier))
 }
 
+/// Where a sequence header OBU keeps its frame size: the bit offset of `max_frame_width_minus_1`
+/// from the OBU's start, and the widths of it and of `max_frame_height_minus_1`, which follows it
+/// (AV1 specification §5.5.1).
+fn av1_frame_size_field(obu: &[u8]) -> Option<(usize, u32, u32)> {
+    let header = *obu.first()?;
+    let extension = (header >> 2) & 1 == 1;
+    let has_size = (header >> 1) & 1 == 1;
+    let mut at = 1 + extension as usize;
+    if has_size {
+        at += leb128(obu.get(at..)?)?.1;
+    }
+    let mut r = Bits { data: obu.get(at..)?, at: 0 };
+    r.bits(3)?; // seq_profile
+    r.bit()?; // still_picture
+    let reduced = r.bit()? == 1;
+    if reduced {
+        r.bits(5)?; // seq_level_idx[0]
+    } else {
+        let mut decoder_model_info_present = false;
+        let mut buffer_delay_length = 0;
+        if r.bit()? == 1 {
+            // timing_info: num_units_in_display_tick, time_scale, equal_picture_interval
+            r.bits(32)?;
+            r.bits(32)?;
+            if r.bit()? == 1 {
+                r.uvlc()?;
+            }
+            decoder_model_info_present = r.bit()? == 1;
+            if decoder_model_info_present {
+                buffer_delay_length = r.bits(5)? + 1;
+                r.bits(32)?;
+                r.bits(5)?;
+                r.bits(5)?;
+            }
+        }
+        let initial_display_delay_present = r.bit()? == 1;
+        let operating_points = r.bits(5)? + 1;
+        for _ in 0..operating_points {
+            r.bits(12)?; // operating_point_idc
+            if r.bits(5)? > 7 {
+                r.bit()?; // seq_tier
+            }
+            if decoder_model_info_present && r.bit()? == 1 {
+                // decoder_buffer_delay, encoder_buffer_delay, low_delay_mode_flag
+                r.bits(buffer_delay_length)?;
+                r.bits(buffer_delay_length)?;
+                r.bit()?;
+            }
+            if initial_display_delay_present && r.bit()? == 1 {
+                r.bits(4)?;
+            }
+        }
+    }
+    let width_bits = r.bits(4)? + 1;
+    let height_bits = r.bits(4)? + 1;
+    Some((at * 8 + r.at, width_bits, height_bits))
+}
+
+/// Makes the sequence headers in a temporal unit give the asked frame size where the encoder
+/// padded it to whole 8×8 blocks: the decoder then crops the padding off. Only a size within
+/// the same blocks is written, so nothing else the stream codes changes.
+pub fn av1_set_frame_size(data: &mut [u8], width: u32, height: u32) {
+    let mut at = 0;
+    while at < data.len() {
+        let header = data[at];
+        let kind = (header >> 3) & 0xF;
+        let extension = (header >> 2) & 1 == 1;
+        let has_size = (header >> 1) & 1 == 1;
+        let start = at + 1 + extension as usize;
+        let Some((size, len)) = (if has_size { data.get(start..).and_then(leb128) } else { None }) else {
+            return;
+        };
+        let end = start.saturating_add(len).saturating_add(size as usize);
+        if end > data.len() {
+            return;
+        }
+        if kind == OBU_SEQUENCE_HEADER {
+            let obu = &mut data[at..end];
+            if let Some((pos, width_bits, height_bits)) = av1_frame_size_field(obu) {
+                let mut r = Bits { data: obu, at: pos };
+                let (Some(coded_w), Some(coded_h)) = (r.bits(width_bits), r.bits(height_bits)) else { return };
+                let (coded_w, coded_h) = (coded_w + 1, coded_h + 1);
+                let same_blocks =
+                    |coded: u32, asked: u32| asked > 0 && asked <= coded && coded.div_ceil(8) == asked.div_ceil(8);
+                if (coded_w, coded_h) != (width, height) && same_blocks(coded_w, width) && same_blocks(coded_h, height)
+                {
+                    put_bits(obu, pos, width_bits, width - 1);
+                    put_bits(obu, pos + width_bits as usize, height_bits, height - 1);
+                }
+            }
+        }
+        at = end;
+    }
+}
+
+/// Writes `n` bits of `value`, most significant first, from bit `pos`.
+fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
+    for k in 0..n as usize {
+        let bit = (value >> (n as usize - 1 - k)) & 1;
+        let (byte, shift) = ((pos + k) / 8, 7 - (pos + k) % 8);
+        data[byte] = (data[byte] & !(1 << shift)) | ((bit as u8) << shift);
+    }
+}
+
 /// AV1's level index for a picture size and rate when the stream doesn't say (AV1
 /// specification, annex A: the smallest level whose picture size and sample rate fit).
 pub fn av1_level_for(width: u32, height: u32, fps: f64) -> u8 {

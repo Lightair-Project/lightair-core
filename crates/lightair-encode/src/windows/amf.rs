@@ -735,11 +735,15 @@ impl Amf {
         let size = unsafe { slot::<unsafe extern "system" fn(Obj) -> usize>(buffer, BUFFER_GET_SIZE)(buffer) };
         let native =
             unsafe { slot::<unsafe extern "system" fn(Obj) -> *mut c_void>(buffer, BUFFER_GET_NATIVE)(buffer) };
-        let bytes = if native.is_null() {
+        let mut bytes = if native.is_null() {
             Vec::new()
         } else {
             unsafe { std::slice::from_raw_parts(native as *const u8, size) }.to_vec()
         };
+        if self.plan.codec == VideoCodec::Av1 {
+            // the encoder pads AV1 to whole 8×8 blocks whatever its alignment mode
+            tuning::av1_set_frame_size(&mut bytes, self.plan.width, self.plan.height);
+        }
         let pts =
             self.names.output_pts.and_then(|name| get_property(buffer, name)).and_then(|v| v.as_int()).unwrap_or_else(
                 || unsafe { slot::<unsafe extern "system" fn(Obj) -> i64>(buffer, DATA_GET_PTS)(buffer) },
@@ -904,6 +908,9 @@ impl Engine for Amf {
         }
         // the variant held a reference of its own
         release(obj);
+        if self.plan.codec == VideoCodec::Av1 {
+            tuning::av1_set_frame_size(&mut out, self.plan.width, self.plan.height);
+        }
         out
     }
 }
