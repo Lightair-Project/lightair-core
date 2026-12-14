@@ -438,6 +438,9 @@ pub fn amf_usage(codec: VideoCodec, plan: &Plan) -> i64 {
         // low latency (AV1 numbers it 1, the others 2)
         (Use::Live, VideoCodec::Av1) => 1,
         (Use::Live, _) => 2,
+        // 10 bits: the high-quality usage refuses them (Init says AMF_INVALID_ARG on the RX 9070
+        // XT, for HEVC Main 10 and AV1 alike), transcoding takes them
+        (Use::Recording, _) if plan.ten_bit => 0,
         // high quality: B-frames and pre-analysis allowed, still in real time
         (Use::Recording, _) => 4,
     }
