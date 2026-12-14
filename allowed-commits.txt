@@ -18,3 +18,7 @@ f0fa5d5
 2b7197a
 14e0fbc
 e4d7009
+# lightair-core #27 and #30 (two AMF fixes by a contributor, merged 14 December 2026 on the
+# owner's decision, the CLA signed on the pull requests): those two commits only, not the author.
+0339b90
+589843d
