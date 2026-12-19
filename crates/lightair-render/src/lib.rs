@@ -47,6 +47,7 @@ pub mod sequence;
 pub mod shapes;
 pub mod sound;
 pub mod speech;
+pub mod splice;
 pub mod subtitles;
 #[cfg(target_os = "macos")]
 pub mod surface;
