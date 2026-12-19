@@ -111,6 +111,9 @@ pub enum Hardware {
     Prefer,
     /// The media engine or nothing (macOS; iOS encoders are always hardware).
     Require,
+    /// Apple's software encoder, never the media engine (macOS: an output's software choice;
+    /// iOS has no software encoders).
+    Never,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -621,13 +624,14 @@ fn encoder_specification(hardware: Hardware) -> Option<CFRetained<CFDictionary<C
         kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
         kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
     };
-    let key = unsafe {
+    let (key, on) = unsafe {
         match hardware {
-            Hardware::Prefer => kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
-            Hardware::Require => kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+            Hardware::Prefer => (kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, true),
+            Hardware::Require => (kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, true),
+            Hardware::Never => (kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, false),
         }
     };
-    let values: [&CFType; 1] = [CFBoolean::new(true).as_ref()];
+    let values: [&CFType; 1] = [CFBoolean::new(on).as_ref()];
     Some(CFDictionary::from_slices(&[key], &values))
 }
 

@@ -1001,21 +1001,27 @@ pub enum VideoEncoder {
     Hevc,
     /// ProRes 422: editing quality, large files, MOV only, no bitrate.
     ProRes,
-    /// AV1 on the graphics card (Windows: NVIDIA RTX 40, AMD RX 7000, Intel Arc and later):
-    /// the smallest files; recordings only.
+    /// AV1: the graphics card's encoder where it has one (Windows: NVIDIA RTX 40, AMD RX 7000,
+    /// Intel Arc and later), else SVT-AV1 in software. The smallest files; recordings only.
     Av1,
-    /// x264 in software: uses the CPU.
-    X264,
+    /// H.264 in software, on the processor: Apple's encoder on macOS, Microsoft's on Windows.
+    /// Saved as `"x264"` before 20 December 2026 (the choice was named for an encoder Lightair
+    /// never ran); that still reads as this.
+    #[serde(rename = "software", alias = "x264")]
+    Software,
 }
 
 impl VideoEncoder {
+    /// The software choice's old name.
+    pub const X264: VideoEncoder = VideoEncoder::Software;
+
     pub fn label(self) -> &'static str {
         match self {
             VideoEncoder::H264 => "H.264",
             VideoEncoder::Hevc => "HEVC",
             VideoEncoder::ProRes => "ProRes 422",
             VideoEncoder::Av1 => "AV1",
-            VideoEncoder::X264 => "x264",
+            VideoEncoder::Software => "Software (H.264)",
         }
     }
 }

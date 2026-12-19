@@ -35,6 +35,8 @@ pub enum Hardware {
     Prefer,
     /// A GPU's media engine or nothing.
     Require,
+    /// Software only, never a media engine (an output's software choice).
+    Never,
 }
 
 #[derive(Debug, Clone, PartialEq)]

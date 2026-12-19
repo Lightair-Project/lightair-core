@@ -27,6 +27,9 @@ use crate::encoder::{EncodedVideo, InputFormat, VideoEncode, VideoOutput, VideoS
 use crate::format::{VideoCodec, VideoFormat};
 use crate::video_config::{Av1Params, av1_config};
 
+/// Whether this build has SVT-AV1 (the library is found or built when the crate is compiled).
+pub const AVAILABLE: bool = svt::AVAILABLE;
+
 /// SVT-AV1 knobs beyond [`VideoSettings`].
 #[derive(Debug, Clone)]
 pub struct Options {

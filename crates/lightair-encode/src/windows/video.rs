@@ -298,6 +298,9 @@ impl VideoEncoder {
     /// encoder for the codec this fails with [`Error::Unsupported`] (for `Hardware::Prefer`
     /// too), and the host uses a software encoder instead.
     pub fn with_options(settings: VideoSettings, options: Options, sink: VideoSink) -> Result<VideoEncoder, Error> {
+        if settings.hardware == Hardware::Never {
+            return Err(Error::Unsupported("the GPU's encoders don't encode in software (use SoftwareH264)".into()));
+        }
         if subtype(settings.codec).is_none() && !tuning::vendor_sdk_codec(settings.codec) {
             return Err(Error::Unsupported(format!("Windows has no {} encoder", settings.codec.name())));
         }
@@ -908,7 +911,7 @@ fn start_any(
     }
     let fallback = match settings.hardware {
         Hardware::Prefer => " (use a software encoder)",
-        Hardware::Require => "",
+        Hardware::Require | Hardware::Never => "",
     };
     Err(last.unwrap_or_else(|| {
         Error::Unsupported(format!("this PC has no hardware {} encoder{fallback}", settings.codec.name()))
@@ -950,7 +953,7 @@ fn start(
     if candidates.is_empty() {
         let fallback = match settings.hardware {
             Hardware::Prefer => " (use the software encoder)",
-            Hardware::Require => "",
+            Hardware::Require | Hardware::Never => "",
         };
         return Err(Error::Unsupported(format!("this PC has no hardware {} encoder{fallback}", settings.codec.name())));
     }
@@ -1009,7 +1012,7 @@ fn start(
     Err(last.unwrap_or(Error::Unsupported("no hardware encoder took the settings".into())))
 }
 
-fn media_type(major: &GUID, subtype: &GUID) -> Result<IMFMediaType, Error> {
+pub(super) fn media_type(major: &GUID, subtype: &GUID) -> Result<IMFMediaType, Error> {
     let what = "Media Foundation couldn't describe the stream";
     unsafe {
         let t = MFCreateMediaType().map_err(platform(what))?;
@@ -1020,7 +1023,7 @@ fn media_type(major: &GUID, subtype: &GUID) -> Result<IMFMediaType, Error> {
 }
 
 /// Size, rate, square pixels, progressive and the colour tags, on an input or output type.
-fn describe_picture(t: &IMFMediaType, settings: &VideoSettings) -> Result<(), Error> {
+pub(super) fn describe_picture(t: &IMFMediaType, settings: &VideoSettings) -> Result<(), Error> {
     let what = "Media Foundation couldn't describe the picture";
     unsafe {
         t.SetUINT64(&MF_MT_FRAME_SIZE, pack(settings.width, settings.height)).map_err(platform(what))?;
