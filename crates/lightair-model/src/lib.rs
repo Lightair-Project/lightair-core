@@ -8,6 +8,7 @@ pub mod command_list;
 pub mod diff;
 pub mod document;
 pub mod hierarchy;
+pub mod keycaps;
 pub mod kinds;
 pub mod model;
 pub mod nested;
@@ -19,6 +20,7 @@ pub use colour::Colour;
 pub use command::{Command, CommandError};
 pub use diff::{ObjectPatch, Patch, diff, diff_objects};
 pub use document::{Change, Document};
+pub use keycaps::{KeyPosition, KeyStyle, KeyWhich, Keycaps};
 pub use hierarchy::Frame;
 pub use model::{
     AccountKey, AudioMix, AudioSetup, Bus, Canvas, CanvasColour, ClipSettings, ColourMatrix, ColourRange, ColourSpace,

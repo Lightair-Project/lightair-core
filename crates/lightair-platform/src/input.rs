@@ -111,6 +111,13 @@ pub fn can_listen() -> bool {
     imp::can_listen()
 }
 
+/// Whether the OS is in secure input (macOS: a password field has the keyboard, so keys typed
+/// are private), when the keys pressed are never shown or recorded. Windows has no such mode
+/// (a password box can't be told from outside), so it is always `false` there.
+pub fn secure_input() -> bool {
+    imp::secure_input()
+}
+
 /// Shows the Input Monitoring pane of the OS's privacy settings (macOS), where the user turns
 /// it on; Lightair never turns it on itself. Nothing to show on Windows.
 pub fn open_input_monitoring_settings() {
@@ -369,6 +376,15 @@ mod imp {
         unsafe { CGPreflightListenEventAccess() }
     }
 
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn IsSecureEventInputEnabled() -> bool;
+    }
+
+    pub fn secure_input() -> bool {
+        unsafe { IsSecureEventInputEnabled() }
+    }
+
     pub fn request_listen() -> bool {
         unsafe { CGRequestListenEventAccess() }
     }
@@ -594,6 +610,10 @@ mod imp {
         true
     }
 
+    pub fn secure_input() -> bool {
+        false
+    }
+
     pub fn open_settings() {}
 
     pub fn request_listen() -> bool {
@@ -783,6 +803,9 @@ mod imp {
         None
     }
     pub fn can_listen() -> bool {
+        false
+    }
+    pub fn secure_input() -> bool {
         false
     }
     pub fn open_settings() {}

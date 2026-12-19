@@ -66,6 +66,8 @@ pub struct Renderer {
     edit: Edit,
     camera: Camera,
     pointer: Option<Track>,
+    /// The keys pressed, drawn over the result (`None`: off or no keys recorded).
+    keys: Option<crate::keycaps::Track>,
     compositor: Compositor,
     /// The size the screen is decoded at (enough for a 2× zoom of its box).
     decode_size: (u32, u32),
@@ -84,6 +86,7 @@ impl Renderer {
         let probe = media::probe(&source.video)?;
         let log = source.log.as_ref().and_then(|p| Log::read(p).ok());
         let pointer = log.as_ref().map(|l| Track::build_with(l, probe.duration_ms, &edit.pointer));
+        let keys = Self::keys_of(log.as_ref(), edit);
         let mut compositor = Compositor::new(edit.size, edit.look).map_err(MediaError::Failed)?;
         Self::set_picture(&mut compositor, edit);
         let aspect = probe.width as f32 / probe.height.max(1) as f32;
@@ -97,6 +100,7 @@ impl Renderer {
             edit: edit.clone(),
             camera,
             pointer,
+            keys,
             compositor,
             decode_size,
             subtitles: None,
@@ -104,9 +108,11 @@ impl Renderer {
         })
     }
 
-    fn camera_of(edit: &Edit, probe: &Probe, pointer: Option<&Track>) -> Camera {
-        Camera::build_with(&edit.zooms, probe.duration_ms, &edit.zoom_feel, |t| pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y)))
+    fn keys_of(log: Option<&Log>, edit: &Edit) -> Option<crate::keycaps::Track> {
+        let log = log.filter(|_| edit.keys.on)?;
+        Some(crate::keycaps::Track::build(&crate::keycaps::events_of(log), &edit.keys, &edit.keys_hidden))
     }
+
     /// The backdrop's picture (if the edit has one and it opens): read to cover the result, at
     /// most as wide as 2560.
     fn set_picture(compositor: &mut Compositor, edit: &Edit) {
@@ -119,6 +125,9 @@ impl Renderer {
         }
     }
 
+    fn camera_of(edit: &Edit, probe: &Probe, pointer: Option<&Track>) -> Camera {
+        Camera::build_with(&edit.zooms, probe.duration_ms, &edit.zoom_feel, |t| pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y)))
+    }
 
     /// Takes changed zooms (only the camera is made again).
     pub fn set_zooms(&mut self, zooms: &[crate::edit::Zoom]) {
@@ -175,7 +184,12 @@ impl Renderer {
             click_style: p.clicks,
             clicks,
         };
-        self.compositor.render(&frame)
+        let mut out = self.compositor.render(&frame);
+        // the keys pressed, over the result (not zoomed with the screen)
+        if let Some(k) = self.keys.as_ref().filter(|k| k.active_at(source_ms)) {
+            crate::keycaps::blend_over(&mut out, self.edit.size, &k.shown(source_ms, self.edit.size));
+        }
+        out
     }
 
     /// The result's frame at `t_ms` (result time), RGBA at the edit's size.

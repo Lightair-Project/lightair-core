@@ -139,6 +139,12 @@ pub struct Edit {
     /// gradient: its file's path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
+    /// The keys pressed, drawn over the screen (docs/plans/keycaps.md), and the stretches of the
+    /// take (source ms) where none are shown.
+    #[serde(default)]
+    pub keys: lightair_model::Keycaps,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys_hidden: Vec<(u64, u64)>,
     /// The result's size (width, height).
     pub size: (u32, u32),
 }
@@ -155,6 +161,8 @@ impl Edit {
             look: Look::default(),
             zoom_feel: ZoomFeel::default(),
             picture: None,
+            keys: Default::default(),
+            keys_hidden: Vec::new(),
             size: (1920, 1080),
         }
     }

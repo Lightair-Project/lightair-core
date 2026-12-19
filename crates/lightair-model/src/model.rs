@@ -506,6 +506,8 @@ pub struct ScreenZoomPointer {
     pub pointer_color: Colour,
     /// 0 none, 1 circle, 2 ripple.
     pub clicks: i64,
+    /// The keys pressed, drawn over the screen (off by default).
+    pub keys: crate::keycaps::Keycaps,
 }
 
 impl ScreenZoomPointer {
@@ -533,6 +535,7 @@ impl Default for ScreenZoomPointer {
             pointer_tilt: true,
             pointer_color: Colour::from_obs(0xFFFF_9000),
             clicks: 2,
+            keys: Default::default(),
         }
     }
 }
