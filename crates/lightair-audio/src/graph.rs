@@ -200,6 +200,8 @@ pub struct Graph {
     /// Sidechain keys (mono post-fader signals of strips something listens to).
     keys: Vec<Box<[f32]>>,
     scratch: [Box<[f32]>; 5],
+    /// Program without some tracks' sound ([`Self::process_minus`]), one per exclusion set.
+    minus: Vec<Stereo>,
     /// A delayed path's block.
     dl: Stereo,
     /// Each bus's arrival latency, worked out each block.
@@ -209,6 +211,9 @@ pub struct Graph {
     frames: usize,
     pub(crate) warnings: Vec<Warning>,
 }
+
+/// The most mix-minus sets a block makes at once ([`Graph::process_minus`]).
+pub const MAX_MINUS: usize = 16;
 
 /// Balance pan: unity on both sides at the centre; the far side fades on a cosine.
 fn pan_gains(pan: f32) -> (f32, f32) {
@@ -410,6 +415,7 @@ impl Graph {
             program,
             keys: (0..keys.len()).map(|_| vec![0.0; MAX_BLOCK].into_boxed_slice()).collect(),
             scratch: std::array::from_fn(|_| vec![0.0; MAX_BLOCK].into_boxed_slice()),
+            minus: (0..MAX_MINUS).map(|_| Stereo::new()).collect(),
             dl: Stereo::new(),
             bus_in: vec![0; bus_count],
             latency: 0,
@@ -585,11 +591,39 @@ impl Graph {
 
     /// Mixes one block of `frames` (≤ [`MAX_BLOCK`]) from `inputs`. Real-time safe.
     pub fn process(&mut self, inputs: &(impl Inputs + ?Sized), frames: usize) {
+        self.process_minus(inputs, frames, &[]);
+    }
+
+    /// [`Self::process`], and for each of up to [`MAX_MINUS`] sets of inputs also makes the
+    /// program without the tracks taking those inputs ([`Self::minus`]): the sum of every strip
+    /// routed straight to Program (and every mix sent to it) but those, after the faders, with
+    /// Program's trim and fader but before its inserts. A mix-minus for someone who hears the
+    /// program but mustn't hear themselves. Costs nothing when `minus` is empty. Real-time safe.
+    pub fn process_minus(&mut self, inputs: &(impl Inputs + ?Sized), frames: usize, minus: &[&[NodeId]]) {
         let n = frames.min(MAX_BLOCK);
+        let active = minus.len().min(MAX_MINUS);
+        let minus = &minus[..active];
         self.frames = n;
         self.plan();
         let sr = self.sample_rate;
-        let Self { strips, bus_sums, mixes, program, keys, scratch, cue, program_to_cue, others_to_cue, dl, .. } = self;
+        let Self {
+            strips,
+            bus_sums,
+            mixes,
+            program,
+            keys,
+            scratch,
+            cue,
+            program_to_cue,
+            others_to_cue,
+            dl,
+            minus: minus_sums,
+            ..
+        } = self;
+        let minus_sums = &mut minus_sums[..active];
+        for m in minus_sums.iter_mut() {
+            m.clear(n);
+        }
         program.sum.clear(n);
         for m in mixes.iter_mut() {
             m.sum.clear(n);
@@ -681,11 +715,21 @@ impl Graph {
                 Out::Nowhere => None,
             };
             if let Some(dest) = dest {
-                if s.out_tap.idle() {
+                let idle = s.out_tap.idle();
+                if idle {
                     add_scaled(dest, &s.post.l[..n], &s.post.r[..n], &g3[..n]);
                 } else {
                     delayed(&s.line, &mut s.out_tap, n, dl, post_gains);
                     add_scaled(dest, &dl.l[..n], &dl.r[..n], &g3[..n]);
+                }
+                // what a mix-minus takes away (summed here, taken off Program's sum below)
+                if let (Out::Program, Source::Track { input, .. }) = (&s.out, &s.source) {
+                    for (set, sum) in minus.iter().zip(minus_sums.iter_mut()) {
+                        if set.contains(input) {
+                            let (l, r) = if idle { (&s.post.l, &s.post.r) } else { (&dl.l, &dl.r) };
+                            add_scaled(sum, &l[..n], &r[..n], &g3[..n]);
+                        }
+                    }
                 }
             }
             for send in &mut s.sends {
@@ -711,11 +755,15 @@ impl Graph {
                 }
             }
         }
-        let master = |m: &mut MixRt, g: &mut [f32], gl: &mut [f32], gr: &mut [f32]| {
+        let master = |m: &mut MixRt, g: &mut [f32], gl: &mut [f32], gr: &mut [f32], mm: &mut [Stereo]| {
             m.trim.fill(&mut g[..n]);
             for (i, g) in g[..n].iter().enumerate() {
                 m.sum.l[i] *= g;
                 m.sum.r[i] *= g;
+                for x in mm.iter_mut() {
+                    x.l[i] *= g;
+                    x.r[i] *= g;
+                }
             }
             for slot in m.inserts.iter_mut().filter(|e| e.enabled) {
                 let ctx = Ctx { sample_rate: sr, key: slot.key.map(|k| &keys[k][..n]) };
@@ -727,6 +775,10 @@ impl Graph {
             for i in 0..n {
                 m.sum.l[i] *= g[i] * gl[i];
                 m.sum.r[i] *= g[i] * gr[i];
+                for x in mm.iter_mut() {
+                    x.l[i] *= g[i] * gl[i];
+                    x.r[i] *= g[i] * gr[i];
+                }
             }
             m.meter.feed(&m.sum.l[..n], &m.sum.r[..n]);
             m.loudness.feed(&m.sum.l[..n], &m.sum.r[..n], &m.meter);
@@ -740,7 +792,7 @@ impl Graph {
             if Some(k) == cue {
                 continue;
             }
-            master(&mut mixes[k], g0, g1, g2);
+            master(&mut mixes[k], g0, g1, g2, &mut []);
             let m = &mut mixes[k];
             m.line.push(&m.sum.l[..n], &m.sum.r[..n]);
             if m.to_program {
@@ -767,7 +819,14 @@ impl Graph {
                 }
             }
         }
-        master(program, g0, g1, g2);
+        // Program's sum, less the excluded tracks (each set's sum becomes the mix-minus here)
+        for m in minus_sums.iter_mut() {
+            for i in 0..n {
+                m.l[i] = program.sum.l[i] - m.l[i];
+                m.r[i] = program.sum.r[i] - m.r[i];
+            }
+        }
+        master(program, g0, g1, g2, minus_sums);
         program.line.push(&program.sum.l[..n], &program.sum.r[..n]);
         if let Some(c) = cue {
             if *program_to_cue {
@@ -778,7 +837,7 @@ impl Graph {
                     add_scaled(&mut mixes[c].sum, &dl.l[..n], &dl.r[..n], &g4[..n]);
                 }
             }
-            master(&mut mixes[c], g0, g1, g2);
+            master(&mut mixes[c], g0, g1, g2, &mut []);
         }
     }
 
@@ -791,6 +850,17 @@ impl Graph {
     pub fn mix(&self, id: NodeId) -> Option<(&[f32], &[f32])> {
         let m = self.mixes.iter().find(|m| m.id == id)?;
         Some((&m.sum.l[..self.frames], &m.sum.r[..self.frames]))
+    }
+
+    /// Set `k`'s program without its tracks in the last block ([`Self::process_minus`]).
+    pub fn minus(&self, k: usize) -> Option<(&[f32], &[f32])> {
+        let m = self.minus.get(k)?;
+        Some((&m.l[..self.frames], &m.r[..self.frames]))
+    }
+
+    /// Latency (frames) of a mix-minus: Program's, before its inserts.
+    pub fn minus_latency(&self) -> usize {
+        self.program.lat_in
     }
 
     /// A strip's signal in the last block.

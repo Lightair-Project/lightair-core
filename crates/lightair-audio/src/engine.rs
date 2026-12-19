@@ -73,6 +73,11 @@ impl Engine {
 impl Renderer {
     /// Processes one block: takes up the newest graph first. Real-time safe.
     pub fn process(&mut self, inputs: &(impl Inputs + ?Sized), frames: usize) -> &Graph {
+        self.process_minus(inputs, frames, &[])
+    }
+
+    /// [`Self::process`] that also makes mix-minus sets ([`Graph::process_minus`]).
+    pub fn process_minus(&mut self, inputs: &(impl Inputs + ?Sized), frames: usize, minus: &[&[NodeId]]) -> &Graph {
         while let Ok(mut next) = self.incoming.pop() {
             next.adopt(&mut self.graph);
             let old = std::mem::replace(&mut self.graph, next);
@@ -81,7 +86,7 @@ impl Renderer {
                 std::mem::forget(old);
             }
         }
-        self.graph.process(inputs, frames);
+        self.graph.process_minus(inputs, frames, minus);
         &self.graph
     }
 
