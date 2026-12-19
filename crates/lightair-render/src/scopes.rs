@@ -127,6 +127,8 @@ pub struct ScopeFrame {
     pub stats: ScopeStats,
     /// Which frame this is, counting up from 1 (a panel draws again when it changes).
     pub generation: u64,
+    /// A fingerprint of the pictures: a still scene makes the same one again and again.
+    pub signature: u64,
 }
 
 struct Inner {
@@ -137,6 +139,12 @@ struct Inner {
     playing: AtomicBool,
     last: Mutex<Option<Instant>>,
     false_colour: AtomicBool,
+    /// A monitor (the Studio's): scopes at most 15 a second always, and 2 a second once the
+    /// picture has stopped changing.
+    monitor: AtomicBool,
+    /// How many scopes in a row came out the same, and the last one's signature.
+    still: AtomicU64,
+    signature: AtomicU64,
     /// Scopes made, and the microseconds they took (encode to read back).
     count: AtomicU64,
     micros: AtomicU64,
@@ -161,6 +169,9 @@ impl ScopeLink {
             playing: AtomicBool::new(false),
             last: Mutex::new(None),
             false_colour: AtomicBool::new(false),
+            monitor: AtomicBool::new(false),
+            still: AtomicU64::new(0),
+            signature: AtomicU64::new(0),
             count: AtomicU64::new(0),
             micros: AtomicU64::new(0),
         }))
@@ -169,6 +180,11 @@ impl ScopeLink {
     /// What the panel wants (`None`: it's closed, and no scope is made).
     pub fn want(&self, settings: Option<ScopeSettings>) {
         let mut w = self.0.want.lock().unwrap();
+        if *w != settings {
+            // (new scopes are wanted at once, still picture or not)
+            self.0.still.store(0, Ordering::Relaxed);
+            *self.0.last.lock().unwrap() = None;
+        }
         if settings.is_none() {
             self.0.latest.lock().unwrap().take();
         }
@@ -182,6 +198,17 @@ impl ScopeLink {
     /// The viewer is playing: scopes are made at most 15 times a second.
     pub fn set_playing(&self, playing: bool) {
         self.0.playing.store(playing, Ordering::Relaxed);
+    }
+
+    /// The link is a monitor's, not an editor's: its frames come whether or not anything was
+    /// drawn, so scopes are made at most 15 a second, and 2 a second while the picture is still.
+    pub fn set_monitor(&self, on: bool) {
+        self.0.monitor.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether `other` is this very link.
+    pub fn same(&self, other: &ScopeLink) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub fn set_false_colour(&self, on: bool) {
@@ -207,9 +234,11 @@ impl ScopeLink {
     /// What to make for the frame just drawn: `None` when closed or too soon after the last.
     fn due(&self) -> Option<ScopeSettings> {
         let s = self.wanted()?;
-        if self.0.playing.load(Ordering::Relaxed) {
+        let monitor = self.0.monitor.load(Ordering::Relaxed);
+        if monitor || self.0.playing.load(Ordering::Relaxed) {
+            let wait = if monitor && self.0.still.load(Ordering::Relaxed) >= 3 { 500 } else { 66 };
             let mut last = self.0.last.lock().unwrap();
-            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(66)) {
+            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(wait)) {
                 return None;
             }
             *last = Some(Instant::now());
@@ -225,6 +254,12 @@ impl ScopeLink {
     fn publish(&self, mut f: ScopeFrame, micros: u64) {
         let g = self.0.generation.fetch_add(1, Ordering::Relaxed) + 1;
         f.generation = g;
+        f.signature = signature_of(&f);
+        if self.0.signature.swap(f.signature, Ordering::Relaxed) == f.signature {
+            self.0.still.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.0.still.store(0, Ordering::Relaxed);
+        }
         // (closed meanwhile: nothing is kept)
         if self.wanted().is_some() {
             *self.0.latest.lock().unwrap() = Some(Arc::new(f));
@@ -281,6 +316,21 @@ impl ScopeTap {
             self.link.publish(frame, micros);
         }
     }
+}
+
+/// A quick fingerprint of a frame's pictures (a word at a time).
+fn signature_of(f: &ScopeFrame) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in &f.pictures {
+        let (words, rest) = p.bgra.as_chunks::<8>();
+        for w in words {
+            h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x100000001b3);
+        }
+        for b in rest {
+            h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
 }
 
 const COLS: u32 = 512;
@@ -565,7 +615,7 @@ impl Analyzer {
         };
         self.stage.unmap();
         let micros = pending.started.elapsed().as_micros() as u64;
-        Some((ScopeFrame { settings: pending.settings, pictures, stats, generation: 0 }, micros))
+        Some((ScopeFrame { settings: pending.settings, pictures, stats, generation: 0, signature: 0 }, micros))
     }
 }
 
