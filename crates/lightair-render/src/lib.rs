@@ -5,7 +5,8 @@
 //! and a finished file:
 //!
 //! - [`edit`]: the edit document (`edit.json` beside the take): cuts, speed, zooms, the look.
-//! - [`timeline`]: output time ↔ source time through cuts and speed.
+//! - [`timeline`]: output time ↔ source time through cuts and speed; [`timecode`]: a canvas's
+//!   frames on the timeline (exact at 23.976, 29.97, 59.94) and its timecode.
 //! - [`compose`]: one frame on the GPU; [`media`]: reading media (Lightair's own reader);
 //!   [`export`]: both, for a take's preview; [`seqrender`]: a sequence drawn and exported.
 //! - [`zoom`]: automatic zooms from the take's clicks and typing, and the camera that follows
@@ -54,6 +55,7 @@ pub mod texture;
 #[cfg(windows)]
 pub mod texture_win;
 pub mod thumbs;
+pub mod timecode;
 pub mod timeline;
 pub mod to_yuv;
 pub mod tracking;

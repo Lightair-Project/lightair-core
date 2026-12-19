@@ -431,10 +431,11 @@ impl SequenceRenderer {
     /// Frames for the player from `from` to the end (see [`SequenceRenderer::play`]).
     pub fn play_shown(&mut self, from: u64, mut each: impl FnMut(u64, Shown) -> bool) {
         let end = self.seq.duration_ms();
-        let step = 1000.0 / self.fps;
-        let mut i = (from as f64 / step).ceil() as u64;
+        // frames on the canvas's grid (exact at 29.97: crate::timecode)
+        let rate = crate::timecode::Rate::of_fps(self.fps);
+        let mut i = rate.frame_from(from);
         loop {
-            let t = (i as f64 * step) as u64;
+            let t = rate.start_of(i);
             if t >= end {
                 break;
             }
@@ -456,10 +457,11 @@ impl SequenceRenderer {
         mut each: impl FnMut(u64, Shown) -> bool,
     ) {
         let end = self.seq.duration_ms();
-        let step = 1000.0 / self.fps;
-        let mut i = (from as f64 / step).ceil() as u64;
+        // frames on the canvas's grid (exact at 29.97: crate::timecode)
+        let rate = crate::timecode::Rate::of_fps(self.fps);
+        let mut i = rate.frame_from(from);
         loop {
-            let t = (i as f64 * step) as u64;
+            let t = rate.start_of(i);
             if t >= end {
                 break;
             }
@@ -1470,10 +1472,11 @@ impl SequenceRenderer {
     /// Frames from `from` to the end at the sequence's rate: `each(t, rgba)` until it says stop.
     pub fn play(&mut self, from: u64, mut each: impl FnMut(u64, Vec<u8>) -> bool) {
         let end = self.seq.duration_ms();
-        let step = 1000.0 / self.fps;
-        let mut i = (from as f64 / step).ceil() as u64;
+        // frames on the canvas's grid (exact at 29.97: crate::timecode)
+        let rate = crate::timecode::Rate::of_fps(self.fps);
+        let mut i = rate.frame_from(from);
         loop {
-            let t = (i as f64 * step) as u64;
+            let t = rate.start_of(i);
             if t >= end {
                 break;
             }
@@ -1564,15 +1567,23 @@ impl SequenceRenderer {
     }
 
     /// The export's frame `i` from `start_ms` at `fps` (numerator, denominator), as
-    /// [`SequenceRenderer::export_frame`] draws it: web compositions at its exact time,
-    /// `start_ms / 1000 + i * den / num` seconds (worked out in f64 from the integers, never
-    /// rounded to milliseconds), other clips at the millisecond an export has always drawn them
-    /// at (the first at or after it).
+    /// [`SequenceRenderer::export_frame`] draws it: on the frame grid of that rate
+    /// ([`crate::timecode`]), frame `i` after `start_ms`'s (a start off the grid: `i` frames'
+    /// length after it); web compositions at its exact time (`frame * den / num` seconds,
+    /// worked out in f64 from the integers, never rounded to milliseconds), other clips at its
+    /// first millisecond.
     pub fn export_frame_index(&mut self, start_ms: u64, i: u64, fps: (u32, u32)) -> wgpu::Texture {
-        let (num, den) = (fps.0.max(1) as f64, fps.1.max(1) as f64);
-        let step = 1000.0 / (num / den);
-        let t = start_ms + (i as f64 * step - 1e-6).ceil().max(0.0) as u64;
-        self.exact_s = Some(start_ms as f64 / 1000.0 + i as f64 * den / num);
+        let rate = crate::timecode::Rate::new(fps.0, fps.1);
+        let first = rate.frame_from(start_ms);
+        let per = rate.den as f64 / rate.num as f64;
+        let (t, exact) = if rate.start_of(first) == start_ms {
+            (rate.start_of(first + i), (first + i) as f64 * per)
+        } else {
+            // a start off the grid (marks from before frame time): the frames from it, as the
+            // sound is
+            (start_ms + rate.start_of(i), start_ms as f64 / 1000.0 + i as f64 * per)
+        };
+        self.exact_s = Some(exact);
         self.draw_frame(t);
         self.exact_s = None;
         self.compositor.target().clone()

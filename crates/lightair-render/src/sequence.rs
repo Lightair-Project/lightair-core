@@ -1461,8 +1461,14 @@ impl Track {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequence {
     pub size: (u32, u32),
-    /// Frames a second (23.976, 29.97… too; projects from before wrote a whole number).
+    /// Frames a second (23.976, 29.97… too; projects from before wrote a whole number). Read
+    /// as an exact fraction by [`Sequence::rate`] (29.97 is 30000/1001, however it was written):
+    /// frames sit on the timeline by that ([`crate::timecode`]).
     pub fps: f64,
+    /// Timecode counts every frame number even where the rate drops some (29.97, 59.94; drop
+    /// frame is the default there).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_drop: bool,
     pub tracks: Vec<Track>,
     /// Markers on the timeline, in time order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1926,6 +1932,7 @@ impl Sequence {
         Sequence {
             size,
             fps: fps as f64,
+            non_drop: false,
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             markers: Vec::new(),
             range: None,
@@ -1954,6 +1961,33 @@ impl Sequence {
                 }
             }
         }
+    }
+
+    /// Its frame rate, exactly (29.97 as 30000/1001).
+    pub fn rate(&self) -> crate::timecode::Rate {
+        crate::timecode::Rate::of_fps(self.fps)
+    }
+
+    /// Sets its frame rate (and whether its timecode drops frames, where the rate can).
+    pub fn set_rate(&mut self, rate: crate::timecode::Rate, drop_frame: bool) {
+        self.fps = rate.fps();
+        self.non_drop = rate.can_drop() && !drop_frame;
+    }
+
+    /// Whether its timecode drops frame numbers (29.97 and 59.94, unless set not to).
+    pub fn drop_frame(&self) -> bool {
+        self.rate().can_drop() && !self.non_drop
+    }
+
+    /// `ms` on the timeline as its timecode (`HH:MM:SS:FF`, `;` before the frames for drop
+    /// frame).
+    pub fn timecode(&self, ms: u64) -> String {
+        self.rate().timecode(ms, self.drop_frame())
+    }
+
+    /// `ms` moved to the nearest frame's start on its timeline.
+    pub fn snap_frame(&self, ms: u64) -> u64 {
+        self.rate().snap(ms)
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -3286,6 +3320,7 @@ impl Project {
         used.dedup();
         let mut nested = Sequence::new(s.size, 30);
         nested.fps = s.fps;
+        nested.non_drop = s.non_drop;
         nested.background = s.background.clone();
         nested.tracks = used
             .iter()
