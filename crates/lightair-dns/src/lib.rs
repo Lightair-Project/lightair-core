@@ -89,7 +89,13 @@ pub fn lookup(host: &str, port: u16, dns: &Dns) -> io::Result<Vec<SocketAddr>> {
     let dns = if is_local_name(bare) { Dns::System } else { effective_for(bare, dns) };
     let ips = match &dns {
         Dns::Auto | Dns::System => {
-            return (host, port).to_socket_addrs().map(|a| a.collect());
+            // IPv4 first, as for a provider's answer (`localhost` is `::1` first on a Mac, and
+            // the senders take the first address)
+            return (host, port).to_socket_addrs().map(|a| {
+                let mut all: Vec<SocketAddr> = a.collect();
+                all.sort_by_key(|a| a.is_ipv6());
+                all
+            });
         }
         _ => ask_cached(&dns, host)?,
     };
