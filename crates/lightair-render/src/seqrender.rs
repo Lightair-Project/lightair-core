@@ -68,6 +68,8 @@ struct Pic {
     time: f32,
     /// The part of the picture drawn (x, y, w, h; negative: mirrored).
     uv: (f32, f32, f32, f32),
+    /// That part turned about its centre (radians: a stabilised clip's).
+    turn: f32,
     /// Its corners rounded and its ring (a clip's radius and border).
     cut: Option<crate::compose::Cut>,
     blend: crate::sequence::BlendMode,
@@ -804,6 +806,7 @@ impl SequenceRenderer {
             effects: Vec::new(),
             time: 0.0,
             uv: (0.0, 0.0, 1.0, 1.0),
+            turn: 0.0,
             cut: None,
             blend: Default::default(),
             key: None,
@@ -835,6 +838,7 @@ impl SequenceRenderer {
             effects: Vec::new(),
             time: 0.0,
             uv: (0.0, 0.0, 1.0, 1.0),
+            turn: 0.0,
             cut: None,
             blend: Default::default(),
             key: None,
@@ -884,6 +888,7 @@ impl SequenceRenderer {
                     effects: Vec::new(),
                     time: m.time,
                     uv: m.uv,
+                    turn: m.turn,
                     cut: None,
                     blend: Default::default(),
                     key: None,
@@ -981,6 +986,15 @@ impl SequenceRenderer {
         let center = (center.0 + (l - r) / 2.0 * draw.0, center.1 + (top - b) / 2.0 * draw.1);
         let draw = (draw.0 * (1.0 - l - r), draw.1 * (1.0 - top - b));
         let mut uv = (l, top, 1.0 - l - r, 1.0 - top - b);
+        // stabilised: the window into the picture moved, narrowed and turned against the shake
+        let mut turn = 0.0;
+        if clip.stabilise.is_some()
+            && clip.angle.is_none()
+            && let Some(m) = media.as_ref()
+            && let Some(w) = crate::stabilise::warp_at(clip, m, clip.source_held(t), self.fps)
+        {
+            (uv, turn) = w.apply(uv, size);
+        }
         if clip.flip_h {
             uv = (uv.0 + uv.2, uv.1, -uv.2, uv.3);
         }
@@ -1073,6 +1087,7 @@ impl SequenceRenderer {
                             effects: Vec::new(),
                             time: 0.0,
                             uv: (0.0, 0.0, 1.0, 1.0),
+                            turn: 0.0,
                             cut: None,
                             blend: Default::default(),
                             key: None,
@@ -1118,6 +1133,7 @@ impl SequenceRenderer {
                             effects: Vec::new(),
                             time: 0.0,
                             uv: (0.0, 0.0, 1.0, 1.0),
+                            turn: 0.0,
                             cut: None,
                             blend: Default::default(),
                             key: None,
@@ -1165,6 +1181,7 @@ impl SequenceRenderer {
             effects,
             time: t.saturating_sub(clip.start_ms) as f32 / 1000.0,
             uv,
+            turn,
             cut,
             blend: clip.blend,
             key: clip.key_at(t),
@@ -1247,6 +1264,7 @@ impl SequenceRenderer {
             effects,
             time: t.saturating_sub(clip.start_ms) as f32 / 1000.0,
             uv: (0.0, 0.0, 1.0, 1.0),
+            turn: 0.0,
             cut: None,
             blend: clip.blend,
             key: None,
@@ -1466,6 +1484,7 @@ impl SequenceRenderer {
                 effects: &p.effects,
                 time: p.time,
                 uv: p.uv,
+                uv_turn: p.turn,
                 cut: p.cut,
                 tilt: p.tilt,
                 keep: None,

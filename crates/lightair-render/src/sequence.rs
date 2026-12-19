@@ -771,6 +771,9 @@ pub struct Clip {
     /// How the word being said is drawn (a caption with `words`).
     #[serde(default, skip_serializing_if = "crate::highlight::is_off")]
     pub highlight: crate::highlight::WordHighlight,
+    /// Camera shake taken out (a video clip): its settings, and the stretch studied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilise: Option<crate::stabilise::Stabilise>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1259,6 +1262,7 @@ impl Clip {
             bind: BTreeMap::new(),
             words: Vec::new(),
             highlight: Default::default(),
+            stabilise: None,
             extra: Default::default(),
         }
     }

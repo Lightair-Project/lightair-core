@@ -50,6 +50,7 @@ pub mod sequence;
 pub mod shapes;
 pub mod sound;
 pub mod speech;
+pub mod stabilise;
 pub mod splice;
 pub mod subtitles;
 #[cfg(target_os = "macos")]

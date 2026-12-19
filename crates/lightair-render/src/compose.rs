@@ -254,6 +254,14 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         return vec4(c, 1.0);
     }
     var uv = u.uv.xy + v.local * u.uv.zw;
+    // picture layers: the part drawn turned about its centre (in the picture's pixels)
+    if (mode > 1.5 && abs(u.mode.y) > 0.00001) {
+        let px = max(u.spare.yz, vec2(1.0, 1.0));
+        let c = u.uv.xy + u.uv.zw * 0.5;
+        let o = (uv - c) * px;
+        let a = u.mode.y;
+        uv = c + vec2(o.x * cos(a) - o.y * sin(a), o.x * sin(a) + o.y * cos(a)) / px;
+    }
     if (mode < 1.5) {
         let dims = vec2<f32>(textureDimensions(tex));
         // hidden areas: big blocks of colour
@@ -485,6 +493,9 @@ pub struct Layer<'a> {
     pub time: f32,
     /// The part of the picture drawn: x, y, w, h (fractions; a negative size mirrors it).
     pub uv: (f32, f32, f32, f32),
+    /// That part turned about its centre (radians, picture layers): the picture turns inside
+    /// its box, the box stays (a stabilised clip).
+    pub uv_turn: f32,
     /// A cut-out of the picture (a scene object's shape).
     pub cut: Option<Cut>,
     /// 3D tilt in degrees, with perspective: around the horizontal axis (positive: the bottom
@@ -1450,7 +1461,7 @@ impl Compositor {
                 ]);
                 u[8..12].copy_from_slice(&[l.uv.0, l.uv.1, l.uv.2, l.uv.3]);
                 let mode = if l.premultiplied { 2.0 } else { 3.0 };
-                u[12..16].copy_from_slice(&[mode, 0.0, l.opacity.clamp(0.0, 1.0), l.rotation.to_radians()]);
+                u[12..16].copy_from_slice(&[mode, l.uv_turn, l.opacity.clamp(0.0, 1.0), l.rotation.to_radians()]);
                 u[16..20].copy_from_slice(&[l.center.0, l.center.1, 0.0, 0.0]);
                 let f = l.filter;
                 u[20..24].copy_from_slice(&[f.brightness, f.contrast, f.saturation, f.temperature]);

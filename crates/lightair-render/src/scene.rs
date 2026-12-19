@@ -335,6 +335,7 @@ impl SceneRenderer {
                 effects: &d.effects,
                 time: time_s,
                 uv: d.uv,
+                uv_turn: 0.0,
                 cut: d.cut,
                 tilt: d.tilt,
                 keep: d.keep,
