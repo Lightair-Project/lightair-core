@@ -540,6 +540,7 @@ pub struct Cut {
 enum Tex {
     Blank,
     Screen,
+    Wallpaper,
     Sprite(Sprite),
     Slot(usize),
     /// A slot's picture through its effects.
@@ -551,7 +552,6 @@ enum Tex {
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    Wallpaper,
     pipeline: wgpu::RenderPipeline,
     /// The same shader writing its colour as it is (layers with a blend mode, which work out the
     /// whole result themselves; the finished frame copied on to the target).
@@ -573,6 +573,8 @@ pub struct Compositor {
     blank: wgpu::Texture,
     screen: Option<(wgpu::Texture, (u32, u32))>,
     sprites: HashMap<Sprite, (wgpu::Texture, (f32, f32))>,
+    /// A picture drawn as the backdrop instead of its gradient (a wallpaper or the person's own).
+    wallpaper: Option<(wgpu::Texture, (u32, u32))>,
     /// Picture layers' textures, by position in the frame.
     slots: Vec<(wgpu::Texture, (u32, u32))>,
     /// macOS, iOS: the decoders' buffers drawn in the last frame (their memory is the slots'
@@ -584,8 +586,6 @@ pub struct Compositor {
     imported: std::collections::HashSet<usize>,
     /// macOS, iOS: decoders' Y'CbCr pictures converted for drawing ([`crate::convert`]), by slot:
     /// each slot's texture used again for the next picture of the same size.
-    /// A picture drawn as the backdrop instead of its gradient (a wallpaper or the person's own).
-    wallpaper: Option<(wgpu::Texture, (u32, u32))>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     converted: HashMap<usize, wgpu::Texture>,
     /// Frames stay in [`Compositor::target`], neither read back nor presented.
@@ -1038,6 +1038,7 @@ impl Compositor {
             size,
             look,
             screen: None,
+            wallpaper: None,
             sprites: HashMap::new(),
             slots: Vec::new(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1049,7 +1050,6 @@ impl Compositor {
             fx: None,
             fx_out: Vec::new(),
             adjust: Vec::new(),
-            wallpaper: None,
             #[cfg(target_os = "macos")]
             surface: None,
             #[cfg(target_os = "macos")]
@@ -1119,11 +1119,24 @@ impl Compositor {
         );
     }
 
+    /// A picture drawn behind the screen in place of the backdrop's gradient (`None`: the gradient
+    /// again). RGBA, `size` pixels; it covers the result, cropped to fit.
+    pub fn set_wallpaper(&mut self, picture: Option<(&[u8], (u32, u32))>) {
+        self.wallpaper = picture.map(|(rgba, size)| (Self::texture_of(&self.device, &self.queue, rgba, size), size));
+    }
+
     /// Where the screen sits in the result (x, y, w, h), for a screen of `aspect`.
     pub fn screen_box(&self, aspect: f32) -> (f32, f32, f32, f32) {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let pad = h * (self.look.padding + self.look.inset);
         fit(aspect, pad, pad, w - 2.0 * pad, h - 2.0 * pad)
+    }
+
+    /// The take's rounded, shadowed edge: the picture's box grown by the inset.
+    pub fn card_box(&self, aspect: f32) -> (f32, f32, f32, f32) {
+        let b = self.screen_box(aspect);
+        let i = self.size.1 as f32 * self.look.inset;
+        (b.0 - i, b.1 - i, b.2 + 2.0 * i, b.3 + 2.0 * i)
     }
 
     /// Composites one frame; RGBA, top row first.
@@ -1137,12 +1150,6 @@ impl Compositor {
     pub fn render_with_blur(&mut self, f: &Frame, blur: Option<&crate::motion_blur::Blur>) -> Vec<u8> {
         // the screen's texture, made again only when its size changes
         if self.screen.as_ref().is_none_or(|(_, s)| *s != f.screen_size) {
-    /// A picture drawn behind the screen in place of the backdrop's gradient (`None`: the gradient
-    /// again). RGBA, `size` pixels; it covers the result, cropped to fit.
-    pub fn set_wallpaper(&mut self, picture: Option<(&[u8], (u32, u32))>) {
-        self.wallpaper = picture.map(|(rgba, size)| (Self::texture_of(&self.device, &self.queue, rgba, size), size));
-    }
-
             let t = Self::texture_of(&self.device, &self.queue, f.screen, f.screen_size);
             self.screen = Some((t, f.screen_size));
         } else if let Some((t, s)) = &self.screen {
@@ -1150,13 +1157,6 @@ impl Compositor {
         }
         let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
         let aspect = f.screen_size.0 as f32 / f.screen_size.1.max(1) as f32;
-    /// The take's rounded, shadowed edge: the picture's box grown by the inset.
-    pub fn card_box(&self, aspect: f32) -> (f32, f32, f32, f32) {
-        let b = self.screen_box(aspect);
-        let i = self.size.1 as f32 * self.look.inset;
-        (b.0 - i, b.1 - i, b.2 + 2.0 * i, b.3 + 2.0 * i)
-    }
-
         let bx = self.screen_box(aspect);
         // rounded only with space around it (full-bleed, the frame's own corners are the screen's)
         let card = self.card_box(aspect);
@@ -1178,6 +1178,13 @@ impl Compositor {
         let mut draws: Vec<Draw> = Vec::new();
         let mut back = base([0.0, 0.0, ow, oh]);
         back[12..16].copy_from_slice(&[0.0, card_radius, 1.0, 0.0]);
+        // a wallpaper: covering the result, the part of the picture that fits
+        if let Some((_, (pw, ph))) = &self.wallpaper {
+            let (pa, oa) = (*pw as f32 / (*ph).max(1) as f32, ow / oh);
+            let (cw, ch) = if pa > oa { (oa / pa, 1.0) } else { (1.0, pa / oa) };
+            back[8..12].copy_from_slice(&[(1.0 - cw) / 2.0, (1.0 - ch) / 2.0, cw, ch]);
+            back[14] = 2.0;
+        }
         back[20..24].copy_from_slice(&rgb(colours[0]));
         back[24..28].copy_from_slice(&rgb(colours[1]));
         back[28..32].copy_from_slice(&rgb(colours[2]));
@@ -1189,13 +1196,6 @@ impl Compositor {
         }
         let (vx, vy, vw, vh) = f.view.rect();
         let mut screen = base([bx.0, bx.1, bx.2, bx.3]);
-        // a wallpaper: covering the result, the part of the picture that fits
-        if let Some((_, (pw, ph))) = &self.wallpaper {
-            let (pa, oa) = (*pw as f32 / (*ph).max(1) as f32, ow / oh);
-            let (cw, ch) = if pa > oa { (oa / pa, 1.0) } else { (1.0, pa / oa) };
-            back[8..12].copy_from_slice(&[(1.0 - cw) / 2.0, (1.0 - ch) / 2.0, cw, ch]);
-            back[14] = 2.0;
-        }
         screen[8..12].copy_from_slice(&[vx, vy, vw, vh]);
         screen[12..16].copy_from_slice(&[1.0, radius, 1.0, 0.0]);
         let masks: Vec<_> = f.masks.iter().take(4).collect();
@@ -1877,6 +1877,7 @@ impl Compositor {
                 let tex = match t {
                     Tex::Sprite(s) => &self.sprites[s].0,
                     Tex::Screen => self.screen.as_ref().map_or(&self.blank, |(t, _)| t),
+                    Tex::Wallpaper => self.wallpaper.as_ref().map_or(&self.blank, |(t, _)| t),
                     Tex::Slot(i) => self.slots.get(*i).map_or(&self.blank, |(t, _)| t),
                     Tex::Fx(i) => self.fx_out.get(*i).and_then(Option::as_ref).unwrap_or(&self.blank),
                     Tex::Blank => &self.blank,
@@ -1889,7 +1890,6 @@ impl Compositor {
                 Some((self.bind(u, tex, if blended { &back } else { &self.blank }, mask, curves), blended))
             })
             .collect();
-                    Tex::Wallpaper => self.wallpaper.as_ref().map_or(&self.blank, |(t, _)| t),
         let clear = if self.transparent { wgpu::Color::TRANSPARENT } else { wgpu::Color::BLACK };
         let pass =
             |encoder: &'_ mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>| {
