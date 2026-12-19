@@ -14,7 +14,18 @@ pub struct Track {
     samples: Vec<(f32, f32, f32)>,
     shapes: Vec<(u64, u8)>,
     clicks: Vec<(u64, f32, f32)>,
+    /// Times the pointer moved by a visible amount (ms), and keys went down.
+    moved: Vec<u64>,
+    keys: Vec<u64>,
+    idle_hide: bool,
+    hide_typing: bool,
 }
+
+/// Still this long (ms) and the pointer starts to fade, over [`FADE_MS`].
+const IDLE_MS: u64 = 2_000;
+const FADE_MS: u64 = 300;
+/// A key held the pointer away for this long after it (ms).
+const TYPING_MS: u64 = 1_200;
 
 fn spring(x: f32, v: f32, target: f32, omega: f32, dt: f32) -> (f32, f32) {
     let f = 1.0 + 2.0 * dt * omega;
@@ -27,6 +38,12 @@ fn spring(x: f32, v: f32, target: f32, omega: f32, dt: f32) -> (f32, f32) {
 impl Track {
     /// The pointer of a take `duration_ms` long; `smoothing` 0 exact .. 1 a slow glide.
     pub fn build(log: &Log, duration_ms: u64, smoothing: f32) -> Track {
+        Self::build_with(log, duration_ms, &crate::edit::Pointer { smoothing, ..Default::default() })
+    }
+
+    /// The pointer as the take's pointer settings say (smoothing, hiding when idle or typing).
+    pub fn build_with(log: &Log, duration_ms: u64, settings: &crate::edit::Pointer) -> Track {
+        let smoothing = settings.smoothing;
         let (mut ox, mut oy, mut w, mut h) = (0.0, 0.0, 1.0, 1.0);
         for r in &log.records {
             match r.entry {
@@ -38,9 +55,20 @@ impl Track {
         let norm = |x: f32, y: f32| ((x - ox) / w, (y - oy) / h);
         let mut shapes = Vec::new();
         let mut clicks = Vec::new();
+        let mut moved = Vec::new();
+        let mut keys = Vec::new();
+        let mut last = (f32::NAN, f32::NAN);
         for r in &log.records {
             let t = r.at.as_millis() as u64;
             match r.entry {
+                Entry::Move { x, y } => {
+                    // the hand's tremor isn't movement: a few points or more is
+                    if !last.0.is_finite() || (x - last.0).abs() + (y - last.1).abs() > 3.0 {
+                        moved.push(t);
+                        last = (x, y);
+                    }
+                }
+                Entry::KeyDown { .. } => keys.push(t),
                 Entry::Shape(s) => shapes.push((t, s)),
                 Entry::Down { x, y, .. } => {
                     let p = norm(x, y);
@@ -87,7 +115,7 @@ impl Track {
             state = Some((nx, ny, nvx, nvy));
             samples.push((nx, ny, nvx));
         }
-        Track { samples, shapes, clicks }
+        Track { samples, shapes, clicks, moved, keys, idle_hide: settings.idle_hide, hide_typing: settings.hide_typing }
     }
 
     /// The pointer at source time `t_ms` (`None` before it's known). `screen_w_px`: the screen's
@@ -100,7 +128,30 @@ impl Track {
         }
         let shape = self.shapes.iter().rev().find(|(t, _)| *t <= t_ms).map_or(0, |s| s.1);
         let tilt = (vx * screen_w_px * 0.012).clamp(-14.0, 14.0);
-        Some(PointerDraw { x, y, shape, opacity: 1.0, tilt })
+        Some(PointerDraw { x, y, shape, opacity: self.opacity_at(t_ms), tilt })
+    }
+
+    /// 1 shown .. 0 hidden: faded out once it has been still a while (clicks count as activity),
+    /// or while keys are pressed (unless it has moved since).
+    fn opacity_at(&self, t_ms: u64) -> f32 {
+        let last = |v: &[u64]| v.partition_point(|&t| t <= t_ms).checked_sub(1).map(|i| v[i]);
+        let mut o = 1.0f32;
+        let active =
+            [last(&self.moved), self.clicks.iter().rev().map(|c| c.0).find(|&t| t <= t_ms)].into_iter().flatten().max();
+        if self.idle_hide {
+            let since = active.map_or(t_ms, |a| t_ms - a);
+            o = o.min(1.0 - (since.saturating_sub(IDLE_MS) as f32 / FADE_MS as f32).clamp(0.0, 1.0));
+        }
+        if self.hide_typing
+            && let Some(k) = last(&self.keys)
+            && !active.is_some_and(|a| a > k)
+        {
+            let since = t_ms - k;
+            let fade_in = since.saturating_sub(TYPING_MS) as f32 / FADE_MS as f32;
+            let fade_out = (since as f32 / 120.0).min(1.0);
+            o = o.min(1.0 - fade_out * (1.0 - fade_in.clamp(0.0, 1.0)));
+        }
+        o
     }
 
     /// Clicks to draw at `t_ms`: where, and how far along their effect (0..1).

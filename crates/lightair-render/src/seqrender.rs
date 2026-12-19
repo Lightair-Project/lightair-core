@@ -935,9 +935,9 @@ impl SequenceRenderer {
                 let Ok(log) = lightair_store::input_log::Log::read(&folder.join("input.bin")) else { continue };
                 let look = m.look.clone().unwrap_or_else(|| folder.join("edit.json"));
                 let edit = Edit::load(&look).unwrap_or_else(|_| Edit::new(m.duration_ms.max(1)));
-                let track = crate::pointer::Track::build(&log, m.duration_ms, edit.pointer.smoothing);
+                let track = crate::pointer::Track::build_with(&log, m.duration_ms, &edit.pointer);
                 // the screen inside the take's picture (its look's padding), then the picture's box
-                let pad = edit.look.padding * fh;
+                let pad = (edit.look.padding + edit.look.inset) * fh;
                 let aspect = m.width.max(1) as f32 / m.height.max(1) as f32;
                 let sb = crate::compose::fit(aspect, pad, pad, fw - 2.0 * pad, fh - 2.0 * pad);
                 let (center, draw) = self.placement(c, Some(m), None, c.start_ms);

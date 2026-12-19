@@ -244,7 +244,9 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         let centre = u.shadow_rect.xy + u.shadow_rect.zw * 0.5 + vec2(0.0, blur * 0.35);
         let d = rounded_box(v.px - centre, u.shadow_rect.zw * 0.5, u.mode.y);
         let s = 1.0 - smoothstep(-blur, blur, d);
-        c = c * (1.0 - u.dir_shadow.w * s);
+        // only outside the card: the inset shows the backdrop
+        let outside = smoothstep(-1.0, 1.0, rounded_box(v.px - (u.shadow_rect.xy + u.shadow_rect.zw * 0.5), u.shadow_rect.zw * 0.5, u.mode.y));
+        c = c * (1.0 - u.dir_shadow.w * s * outside);
         return vec4(c, 1.0);
     }
     var uv = u.uv.xy + v.local * u.uv.zw;
@@ -1096,7 +1098,7 @@ impl Compositor {
     /// Where the screen sits in the result (x, y, w, h), for a screen of `aspect`.
     pub fn screen_box(&self, aspect: f32) -> (f32, f32, f32, f32) {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let pad = h * self.look.padding;
+        let pad = h * (self.look.padding + self.look.inset);
         fit(aspect, pad, pad, w - 2.0 * pad, h - 2.0 * pad)
     }
 
@@ -1111,9 +1113,21 @@ impl Compositor {
         }
         let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
         let aspect = f.screen_size.0 as f32 / f.screen_size.1.max(1) as f32;
+    /// The take's rounded, shadowed edge: the picture's box grown by the inset.
+    pub fn card_box(&self, aspect: f32) -> (f32, f32, f32, f32) {
+        let b = self.screen_box(aspect);
+        let i = self.size.1 as f32 * self.look.inset;
+        (b.0 - i, b.1 - i, b.2 + 2.0 * i, b.3 + 2.0 * i)
+    }
+
         let bx = self.screen_box(aspect);
         // rounded only with space around it (full-bleed, the frame's own corners are the screen's)
-        let radius = if self.look.padding > 0.0 { bx.2.min(bx.3) * self.look.radius } else { 0.0 };
+        let card = self.card_box(aspect);
+        let inset_px = oh * self.look.inset;
+        let framed = self.look.padding > 0.0 || self.look.inset > 0.0;
+        let card_radius = if framed { card.2.min(card.3) * self.look.radius } else { 0.0 };
+        // the picture's corners follow the card's, round the inset
+        let radius = (card_radius - inset_px).max(0.0);
         let (colours, angle) = BACKDROPS[(self.look.backdrop.max(0) as usize).min(BACKDROPS.len() - 1)];
         let a = angle.to_radians();
         let base = |rect: [f32; 4]| {
@@ -1126,12 +1140,12 @@ impl Compositor {
         // draws: (uniforms, texture)
         let mut draws: Vec<Draw> = Vec::new();
         let mut back = base([0.0, 0.0, ow, oh]);
-        back[12..16].copy_from_slice(&[0.0, radius, 1.0, 0.0]);
+        back[12..16].copy_from_slice(&[0.0, card_radius, 1.0, 0.0]);
         back[20..24].copy_from_slice(&rgb(colours[0]));
         back[24..28].copy_from_slice(&rgb(colours[1]));
         back[28..32].copy_from_slice(&rgb(colours[2]));
         back[32..36].copy_from_slice(&[a.cos(), a.sin(), oh * 0.035, self.look.shadow]);
-        back[36..40].copy_from_slice(&[bx.0, bx.1, bx.2, bx.3]);
+        back[36..40].copy_from_slice(&[card.0, card.1, card.2, card.3]);
         // no backdrop: nothing behind the screen (the frame as cleared)
         if self.look.backdrop >= 0 {
             draws.push((back, Tex::Blank, None, None));

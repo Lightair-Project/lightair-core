@@ -11,6 +11,8 @@
 
 use lightair_store::input_log::{Entry, Log};
 
+use crate::edit::ZoomFeel;
+
 use crate::edit::{Focus, Zoom};
 
 /// Before the first click of a moment, the zoom is already on its way.
@@ -135,10 +137,34 @@ fn spring(x: f32, v: f32, target: f32, omega: f32, dt: f32) -> (f32, f32) {
     ((f * x + dt * v + hhoo * target) * inv, (v + hoo * (target - x)) * inv)
 }
 
+/// One step toward `target`: the critically damped spring, or (`damping` under 1) a springier one.
+fn step(x: f32, v: f32, target: f32, omega: f32, damping: f32, dt: f32) -> (f32, f32) {
+    if damping >= 1.0 {
+        return spring(x, v, target, omega, dt);
+    }
+    let a = omega * omega * (target - x) - 2.0 * damping * omega * v;
+    let v = v + a * dt;
+    (x + v * dt, v)
+}
+
 impl Camera {
     /// Steps the camera through `duration_ms` of source time. `pointer(t_ms)` gives the pointer
     /// as fractions of the screen (for zooms that follow it).
     pub fn build(zooms: &[Zoom], duration_ms: u64, pointer: impl Fn(u64) -> Option<(f32, f32)>) -> Camera {
+        Self::build_with(zooms, duration_ms, &ZoomFeel::default(), pointer)
+    }
+
+    /// As [`Camera::build`], moving as `feel` says (pace, overshoot, or cutting straight over).
+    pub fn build_with(
+        zooms: &[Zoom],
+        duration_ms: u64,
+        feel: &ZoomFeel,
+        pointer: impl Fn(u64) -> Option<(f32, f32)>,
+    ) -> Camera {
+        let pace = feel.speed.clamp(0.2, 4.0);
+        let (w_zoom, w_pan) = if feel.instant { (400.0, 400.0) } else { (7.0 * pace, 5.0 * pace) };
+        // a springier ease: the same pull, less damping (settles after a small overshoot)
+        let damping = if feel.ease == 1 && !feel.instant { 0.55 } else { 1.0 };
         let n = (duration_ms as f64 / 1000.0 * HZ).ceil() as usize + 1;
         let dt = (1.0 / HZ) as f32;
         let mut samples = Vec::with_capacity(n);
@@ -157,9 +183,9 @@ impl Camera {
                 }
                 None => (1.0, 0.5, 0.5),
             };
-            (s, vs) = spring(s, vs, ts, 7.0, dt);
-            (x, vx) = spring(x, vx, tx, 5.0, dt);
-            (y, vy) = spring(y, vy, ty, 5.0, dt);
+            (s, vs) = step(s, vs, ts, w_zoom, damping, dt);
+            (x, vx) = step(x, vx, tx, w_pan, damping, dt);
+            (y, vy) = step(y, vy, ty, w_pan, damping, dt);
             // the view stays on the screen
             let half = 0.5 / s.max(1.0);
             samples.push(View { scale: s.max(1.0), x: x.clamp(half, 1.0 - half), y: y.clamp(half, 1.0 - half) });

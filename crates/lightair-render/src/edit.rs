@@ -63,11 +63,17 @@ pub struct Pointer {
     pub hidden: bool,
     /// Clicks: 0 none, 1 circle, 2 ripple.
     pub clicks: i64,
+    /// Fade the pointer out after it has been still for a while.
+    #[serde(default)]
+    pub idle_hide: bool,
+    /// Fade the pointer out while keys are pressed.
+    #[serde(default)]
+    pub hide_typing: bool,
 }
 
 impl Default for Pointer {
     fn default() -> Self {
-        Pointer { style: 0, size: 1.5, smoothing: 0.5, hidden: false, clicks: 2 }
+        Pointer { style: 0, size: 1.5, smoothing: 0.5, hidden: false, clicks: 2, idle_hide: false, hide_typing: false }
     }
 }
 
@@ -84,11 +90,32 @@ pub struct Look {
     pub radius: f32,
     /// The shadow under the screen (with a backdrop only).
     pub shadow: f32,
+    /// Space between the take's rounded, shadowed edge and its picture, as a fraction of the
+    /// result's height: the backdrop shows through it.
+    #[serde(default)]
+    pub inset: f32,
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { backdrop: -1, padding: 0.0, radius: 0.015, shadow: 0.5 }
+        Look { backdrop: -1, padding: 0.0, radius: 0.015, shadow: 0.5, inset: 0.0 }
+    }
+}
+
+/// How the zoom camera moves between views.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ZoomFeel {
+    /// 1 is the default pace; 0.4 slower .. 2.5 faster.
+    pub speed: f32,
+    /// 0 a smooth glide, 1 a small overshoot that settles.
+    pub ease: i64,
+    /// Zooms cut straight to their view (no move).
+    pub instant: bool,
+}
+
+impl Default for ZoomFeel {
+    fn default() -> Self {
+        ZoomFeel { speed: 1.0, ease: 0, instant: false }
     }
 }
 
@@ -106,6 +133,8 @@ pub struct Edit {
     pub pointer: Pointer,
     #[serde(default)]
     pub look: Look,
+    #[serde(default)]
+    pub zoom_feel: ZoomFeel,
     /// The result's size (width, height).
     pub size: (u32, u32),
 }
@@ -120,6 +149,7 @@ impl Edit {
             masks: Vec::new(),
             pointer: Pointer::default(),
             look: Look::default(),
+            zoom_feel: ZoomFeel::default(),
             size: (1920, 1080),
         }
     }

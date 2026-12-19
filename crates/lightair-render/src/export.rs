@@ -83,7 +83,8 @@ impl Renderer {
     pub fn new(source: Source, edit: &Edit) -> Result<Renderer, MediaError> {
         let probe = media::probe(&source.video)?;
         let log = source.log.as_ref().and_then(|p| Log::read(p).ok());
-        let pointer = log.as_ref().map(|l| Track::build(l, probe.duration_ms, edit.pointer.smoothing));
+        let pointer = log.as_ref().map(|l| Track::build_with(l, probe.duration_ms, &edit.pointer));
+        let keys = Self::keys_of(log.as_ref(), edit);
         let compositor = Compositor::new(edit.size, edit.look).map_err(MediaError::Failed)?;
         let aspect = probe.width as f32 / probe.height.max(1) as f32;
         let bx = compositor.screen_box(aspect);
@@ -104,7 +105,7 @@ impl Renderer {
     }
 
     fn camera_of(edit: &Edit, probe: &Probe, pointer: Option<&Track>) -> Camera {
-        Camera::build(&edit.zooms, probe.duration_ms, |t| pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y)))
+        Camera::build_with(&edit.zooms, probe.duration_ms, &edit.zoom_feel, |t| pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y)))
     }
 
     /// Takes changed zooms (only the camera is made again).
