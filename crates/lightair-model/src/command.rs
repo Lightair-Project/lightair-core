@@ -328,6 +328,11 @@ pub enum Command {
     SetTransition {
         settings: TransitionSettings,
     },
+    /// One of Studio mode's four quick transitions (`index` 0 to 3).
+    SetQuickTransition {
+        index: u8,
+        settings: TransitionSettings,
+    },
     SetStinger {
         stinger: Option<Stinger>,
     },
@@ -487,6 +492,7 @@ impl Command {
             Command::SetRecordingSettings { .. } => "Change recording settings".into(),
             Command::SetStreamBitrate { .. } => "Change stream bitrate".into(),
             Command::SetTransition { .. } => "Change transition".into(),
+            Command::SetQuickTransition { .. } => "Change quick transition".into(),
             Command::SetStinger { .. } => "Change stinger".into(),
             Command::SetClipSettings { .. } => "Change clip settings".into(),
             Command::UpdateDestination { .. } => "Change destination".into(),
@@ -1041,6 +1047,12 @@ impl Command {
             Command::SetTransition { settings } => {
                 workspace.transition =
                     TransitionSettings { duration_ms: settings.duration_ms.clamp(50, 5000), ..*settings }
+            }
+            Command::SetQuickTransition { index, settings } => {
+                // (a slot that isn't there changes nothing)
+                if let Some(slot) = workspace.quick_transitions.get_mut(*index as usize) {
+                    *slot = TransitionSettings { duration_ms: settings.duration_ms.clamp(50, 5000), ..*settings };
+                }
             }
             Command::SetStinger { stinger } => workspace.stinger = stinger.clone(),
             Command::AddSourceEffect { source, effect, index } => {

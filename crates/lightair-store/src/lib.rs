@@ -70,6 +70,8 @@ struct Manifest {
     transition: lightair_model::TransitionSettings,
     #[serde(default)]
     stinger: Option<lightair_model::Stinger>,
+    #[serde(default = "lightair_model::default_quick_transitions")]
+    quick_transitions: [lightair_model::TransitionSettings; 4],
     #[serde(default, skip_serializing_if = "lightair_model::Show::is_empty")]
     show: lightair_model::Show,
     /// The rotated journals (`journal/<n>.log`) this snapshot includes: up to this number.
@@ -138,6 +140,7 @@ fn save_upto(dir: &Path, workspace: &Workspace, journal: Option<u64>) -> Result<
             scenes: workspace.scenes.iter().map(|s| s.id).collect(),
             transition: workspace.transition,
             stinger: workspace.stinger.clone(),
+            quick_transitions: workspace.quick_transitions,
             show: workspace.show.clone(),
             journal,
         },
@@ -203,6 +206,7 @@ pub fn load_snapshot(dir: &Path) -> Result<Workspace, StoreError> {
         outputs,
         transition: manifest.transition,
         stinger: manifest.stinger,
+        quick_transitions: manifest.quick_transitions,
         show: manifest.show,
     };
     // canvas 1 stored OBS's macOS capture ids

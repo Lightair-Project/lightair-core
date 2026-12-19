@@ -164,23 +164,45 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "studio_mode",
         title: "Studio mode: stage, then take",
-        description: "Studio mode prepares a scene off air, then takes it to air with a transition. on / off turns it on or off; state says what's staged and on air and which transition a take uses; stage puts a scene in preview (turning studio mode on); take sends the staged scene to air (Lightair asks the person first while live), with `transition` for that take only.",
+        description: "Studio mode prepares a scene off air, then takes it to air with a transition. on / off turns it on or off; state says what's staged and on air, which transition a take uses, the four quick transitions and the T-bar; stage puts a scene in preview (turning studio mode on); take sends the staged scene to air (Lightair asks the person first while live), with `transition` for that take only; swap puts the staged scene on air and stages the one that was; quick puts it on air at once with quick transition `index` (1 to 4); preview plays the take transition on the stage without going on air; tbar moves the T-bar to `position` (0 to 1: mixes the staged scene in by hand), and `release` (default true) lets go: at 1 it takes the scene, below it goes back.",
         actions: &[
             ("state", "staging.get", ""),
             ("on", "staging.enable", r#"{"enabled": true}"#),
             ("off", "staging.enable", r#"{"enabled": false}"#),
             ("stage", "staging.stage", ""),
             ("take", "staging.take", ""),
+            ("swap", "staging.swap", ""),
+            ("quick", "staging.quick", ""),
+            ("preview", "staging.preview", ""),
+            ("tbar", "staging.tbar", ""),
         ],
-        properties: r#"{"scene": {"type": "string", "description": "stage: the scene's id or name"}, "transition": {"type": "object", "description": "take: {\"kind\": cut|fade|move|slide|wipe|dip|stinger, \"duration_ms\"} for this take only", "properties": {"kind": {"type": "string"}, "duration_ms": {"type": "integer"}}}}"#,
+        properties: r#"{"scene": {"type": "string", "description": "stage: the scene's id or name"}, "transition": {"type": "object", "description": "take: {\"kind\": cut|fade|move|slide|wipe|dip|stinger, \"duration_ms\"} for this take only", "properties": {"kind": {"type": "string"}, "duration_ms": {"type": "integer"}}}, "index": {"type": "integer", "description": "quick: which quick transition, 1 to 4"}, "position": {"type": "number", "description": "tbar: 0 (top) to 1 (bottom)"}, "release": {"type": "boolean", "description": "tbar: let go of the T-bar (default true)"}}"#,
         ..BASE
     },
     Tool {
         name: "transitions",
         title: "Transitions",
         description: "How scenes change on air. get: the default transition and each scene's own; set: the default (no `scene`) or one scene's (`scene`; `clear` to use the default again). Kinds: cut, fade, move, slide, wipe, dip, stinger (a video: `stinger` {path, cut_ms}, the moment the scene changes under it), scene (a scene played as the transition: `transition_scene`).",
-        actions: &[("get", "transition.get", ""), ("set", "transition.set", "")],
-        properties: r#"{"scene": {"type": "string", "description": "set: a scene's id or name (default: the workspace's default transition)"}, "kind": {"type": "string", "enum": ["cut", "fade", "move", "slide", "wipe", "dip", "stinger", "scene"]}, "duration_ms": {"type": "integer"}, "direction": {"type": "string", "enum": ["left", "right", "up", "down"], "description": "move, slide and wipe"}, "stinger": {"type": "object", "properties": {"path": {"type": "string", "description": "A video file"}, "cut_ms": {"type": "integer"}}}, "transition_scene": {"type": "string", "description": "kind scene: the scene played as the transition"}, "clear": {"type": "boolean", "description": "set with scene: the scene uses the default again"}}"#,
+        actions: &[
+            ("get", "transition.get", ""),
+            ("set", "transition.set", ""),
+            ("set_quick", "transition.quick_set", ""),
+        ],
+        properties: r#"{"scene": {"type": "string", "description": "set: a scene's id or name (default: the workspace's default transition)"}, "kind": {"type": "string", "enum": ["cut", "fade", "move", "slide", "wipe", "dip", "stinger", "scene"]}, "duration_ms": {"type": "integer"}, "direction": {"type": "string", "enum": ["left", "right", "up", "down"], "description": "move, slide and wipe"}, "stinger": {"type": "object", "properties": {"path": {"type": "string", "description": "A video file"}, "cut_ms": {"type": "integer"}}}, "transition_scene": {"type": "string", "description": "kind scene: the scene played as the transition"}, "clear": {"type": "boolean", "description": "set with scene: the scene uses the default again"}, "index": {"type": "integer", "description": "set_quick: which of Studio mode's four quick transitions (1 to 4); give its kind, duration_ms and direction"}}"#,
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "privacy_cut",
+        title: "Privacy cut",
+        description: "Cuts everything that is sent out (stream, recording, virtual camera, NDI) to black or a slate scene, and back; the person's own screen keeps the real picture under a red banner. Not saved: it is off when Lightair starts. state says whether it is on and what it shows; on / off turn it on or off (`slate`: a scene id or name sent instead of black, `mute`: silence what is sent, default as the person set it in Lightair); set changes what it shows while on.",
+        actions: &[
+            ("state", "privacy.get", ""),
+            ("on", "privacy.set", r#"{"on": true}"#),
+            ("off", "privacy.set", r#"{"on": false}"#),
+            ("set", "privacy.set", ""),
+        ],
+        properties: r#"{"slate": {"type": "string", "description": "A scene's id or name shown instead of black; \"\" or \"black\" for black"}, "mute": {"type": "boolean", "description": "Mute the sound that is sent"}}"#,
         idempotent: true,
         ..BASE
     },

@@ -69,6 +69,10 @@ pub struct Workspace {
     /// The stinger video used by the Stinger transition.
     #[serde(default)]
     pub stinger: Option<Stinger>,
+    /// Studio mode's four quick transitions: each puts the cued scene on air at once with its own
+    /// kind and duration.
+    #[serde(default = "default_quick_transitions")]
+    pub quick_transitions: [TransitionSettings; 4],
     /// The show around the scenes: overlays on every scene, the soundboard, the rundown, the
     /// scene a Scene transition plays.
     #[serde(default, skip_serializing_if = "Show::is_empty")]
@@ -214,6 +218,7 @@ impl Workspace {
             outputs: OutputSettings::default(),
             transition: TransitionSettings::default(),
             stinger: None,
+            quick_transitions: default_quick_transitions(),
             show: Show::default(),
         }
     }
@@ -233,6 +238,7 @@ impl Workspace {
             outputs: self.outputs.clone(),
             transition: self.transition,
             stinger: self.stinger.clone(),
+            quick_transitions: self.quick_transitions,
             show: self.show.clone(),
         }
     }
@@ -1493,6 +1499,17 @@ impl Direction {
             Self::Down => "down",
         }
     }
+}
+
+/// The four quick transitions a new workspace has: Cut, Fade 0.3 s, Dip 0.7 s and Move 0.5 s.
+pub fn default_quick_transitions() -> [TransitionSettings; 4] {
+    let t = |kind, duration_ms| TransitionSettings { kind, duration_ms, direction: Direction::Left };
+    [
+        t(TransitionKind::Cut, 300),
+        t(TransitionKind::Fade, 300),
+        t(TransitionKind::Dip, 700),
+        t(TransitionKind::Move, 500),
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

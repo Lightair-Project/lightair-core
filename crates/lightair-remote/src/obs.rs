@@ -45,6 +45,18 @@ const SUB_ALL: u64 = 0x7FF;
 
 type Status = (u64, String);
 
+/// Lightair's transitions under OBS's names: (name, kind).
+const TRANSITIONS: [(&str, &str); 8] = [
+    ("Cut", "cut_transition"),
+    ("Fade", "fade_transition"),
+    ("Move", "move_transition"),
+    ("Slide", "slide_transition"),
+    ("Wipe", "wipe_transition"),
+    ("Dip", "fade_to_color_transition"),
+    ("Stinger", "obs_stinger_transition"),
+    ("Scene", "scene_transition"),
+];
+
 pub(crate) fn run(stream: TcpStream, req: &Request, shared: &Arc<Shared>, peer: String) -> io::Result<()> {
     stream.set_read_timeout(Some(crate::ws::READ_TIMEOUT))?;
     let ws = crate::ws::accept(stream, req, Some("obswebsocket.json"))?;
@@ -309,6 +321,25 @@ impl Session {
         self.call("state.get", json!({}))
     }
 
+    /// Studio mode's state, or OBS's "studio mode is not active" while it's off.
+    fn studio_mode(&self) -> Result<Value, Status> {
+        let st = self.call("staging.get", json!({}))?;
+        if st["enabled"].as_bool() == Some(true) {
+            Ok(st)
+        } else {
+            Err((STUDIO_MODE_OFF, "Studio mode is not active.".into()))
+        }
+    }
+
+    /// The default transition as OBS names it: (name, kind, duration in ms).
+    fn default_transition(&self) -> Result<(&'static str, &'static str, u64), Status> {
+        let t = self.call("transition.get", json!({}))?;
+        let kind = t["default"]["kind"].as_str().unwrap_or("fade");
+        let (name, k) =
+            TRANSITIONS.iter().find(|(n, _)| n.eq_ignore_ascii_case(kind)).copied().unwrap_or(TRANSITIONS[1]);
+        Ok((name, k, t["default"]["duration_ms"].as_u64().unwrap_or(300)))
+    }
+
     fn respond(&self, r: &Value) -> Value {
         let kind = r.get("requestType").and_then(Value::as_str).unwrap_or("");
         let data = r.get("requestData").cloned().unwrap_or(json!({}));
@@ -442,9 +473,51 @@ impl Session {
                 self.call("scene.switch", json!({"scene": scene_ref(d)?}))?;
                 Value::Null
             }
-            "GetStudioModeEnabled" => json!({"studioModeEnabled": false}),
-            "GetCurrentPreviewScene" | "SetCurrentPreviewScene" | "TriggerStudioModeTransition" => {
-                return Err((STUDIO_MODE_OFF, "Studio mode is not active.".into()));
+            "GetStudioModeEnabled" => {
+                let st = self.call("staging.get", json!({}))?;
+                json!({"studioModeEnabled": st["enabled"].as_bool().unwrap_or(false)})
+            }
+            "SetStudioModeEnabled" => {
+                let on = d
+                    .get("studioModeEnabled")
+                    .and_then(Value::as_bool)
+                    .ok_or((MISSING_FIELD, "Your request is missing the `studioModeEnabled` field.".to_string()))?;
+                self.call("staging.enable", json!({"enabled": on}))?;
+                Value::Null
+            }
+            "GetCurrentPreviewScene" => {
+                let st = self.studio_mode()?;
+                // with nothing staged the preview is what is on air, as in OBS
+                let id = if st["staged"].is_null() { &st["program"] } else { &st["staged"] };
+                let s = self.state()?;
+                let scene =
+                    named(s["scenes"].as_array().map(Vec::as_slice).unwrap_or(&[]), "scene", id.as_str().unwrap_or(""));
+                let (name, uuid) =
+                    scene.map_or((Value::Null, Value::Null), |sc| (sc["name"].clone(), sc["id"].clone()));
+                json!({"sceneName": name, "sceneUuid": uuid, "currentPreviewSceneName": name, "currentPreviewSceneUuid": uuid})
+            }
+            "SetCurrentPreviewScene" => {
+                self.studio_mode()?;
+                self.call("staging.stage", json!({"scene": scene_ref(d)?}))?;
+                Value::Null
+            }
+            "TriggerStudioModeTransition" => {
+                self.studio_mode()?;
+                self.call("staging.take", json!({}))?;
+                Value::Null
+            }
+            "SetTBarPosition" => {
+                self.studio_mode()?;
+                let position = d
+                    .get("position")
+                    .and_then(Value::as_f64)
+                    .ok_or((MISSING_FIELD, "Your request is missing the `position` field.".to_string()))?;
+                if !(0.0..=1.0).contains(&position) {
+                    return Err((INVALID_FIELD, "Your `position` field must be between 0.0 and 1.0.".into()));
+                }
+                let release = d.get("release").and_then(Value::as_bool).unwrap_or(true);
+                self.call("staging.tbar", json!({"position": position, "release": release}))?;
+                Value::Null
             }
             "CreateScene" => {
                 let r = self.call("scene.create", json!({"name": str_field(d, "sceneName")?}))?;
@@ -889,10 +962,39 @@ impl Session {
             }
             "GetProfileList" => json!({"currentProfileName": "Lightair", "profiles": ["Lightair"]}),
             "GetCurrentSceneTransition" => {
-                json!({"transitionName": "Fade", "transitionUuid": Value::Null, "transitionKind": "fade_transition", "transitionFixed": false, "transitionDuration": 300, "transitionConfigurable": false, "transitionSettings": Value::Null})
+                let (name, kind, ms) = self.default_transition()?;
+                json!({"transitionName": name, "transitionUuid": Value::Null, "transitionKind": kind, "transitionFixed": name == "Cut", "transitionDuration": ms, "transitionConfigurable": false, "transitionSettings": Value::Null})
             }
             "GetSceneTransitionList" => {
-                json!({"currentSceneTransitionName": "Fade", "currentSceneTransitionUuid": Value::Null, "currentSceneTransitionKind": "fade_transition", "transitions": [{"transitionName": "Fade", "transitionUuid": Value::Null, "transitionKind": "fade_transition", "transitionFixed": false, "transitionConfigurable": false}]})
+                let (name, kind, _) = self.default_transition()?;
+                let all: Vec<Value> = TRANSITIONS
+                    .iter()
+                    .map(|(n, k)| json!({"transitionName": n, "transitionUuid": Value::Null, "transitionKind": k, "transitionFixed": *n == "Cut", "transitionConfigurable": false}))
+                    .collect();
+                json!({"currentSceneTransitionName": name, "currentSceneTransitionUuid": Value::Null, "currentSceneTransitionKind": kind, "transitions": all})
+            }
+            "SetCurrentSceneTransition" => {
+                let name = str_field(d, "transitionName")?;
+                let (n, _) = TRANSITIONS
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .ok_or((NOT_FOUND, format!("No transition was found with the name `{name}`.")))?;
+                self.call("transition.set", json!({"kind": n.to_lowercase()}))?;
+                Value::Null
+            }
+            "SetCurrentSceneTransitionDuration" => {
+                let ms = d
+                    .get("transitionDuration")
+                    .and_then(Value::as_u64)
+                    .ok_or((MISSING_FIELD, "Your request is missing the `transitionDuration` field.".to_string()))?;
+                if !(50..=20_000).contains(&ms) {
+                    return Err((
+                        INVALID_FIELD,
+                        "Your `transitionDuration` field must be between 50 and 20000.".into(),
+                    ));
+                }
+                self.call("transition.set", json!({"duration_ms": ms}))?;
+                Value::Null
             }
             "GetHotkeyList" => json!({"hotkeys": []}),
             "GetSourceActive" => json!({"videoActive": true, "videoShowing": true}),
@@ -958,6 +1060,13 @@ const REQUESTS: &[&str] = &[
     "GetCurrentProgramScene",
     "SetCurrentProgramScene",
     "GetStudioModeEnabled",
+    "SetStudioModeEnabled",
+    "GetCurrentPreviewScene",
+    "SetCurrentPreviewScene",
+    "TriggerStudioModeTransition",
+    "SetTBarPosition",
+    "SetCurrentSceneTransition",
+    "SetCurrentSceneTransitionDuration",
     "CreateScene",
     "RemoveScene",
     "SetSceneName",

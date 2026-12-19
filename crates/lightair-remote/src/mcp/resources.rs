@@ -128,7 +128,7 @@ pub(super) fn touched_by(event: &str) -> &'static [&'static str] {
         "record.state" | "stream.state" | "vcam.state" | "output.changed" => &[STATE, OUTPUTS],
         "output.health" => &[OUTPUTS],
         "scene.program" | "scene.list" | "canvas.changed" | "audio.mute" | "audio.volume" | "object.visible"
-        | "workspace.changed" | "clip.saved" | "staging.state" | "panic.state" | "source.tally" => &[STATE],
+        | "workspace.changed" | "clip.saved" | "staging.state" | "panic.state" | "privacy.state" | "source.tally" => &[STATE],
         "chat.message" | "chat.removed" | "activity.item" => &[CHAT],
         "issue.raised" | "issue.cleared" => &[ISSUES],
         "editor.changed" => &[EDITOR_TIMELINE, EDITOR_COMPOSITIONS],
