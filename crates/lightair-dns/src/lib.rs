@@ -2,7 +2,9 @@
 //! RFC 8484) at a provider whose addresses are written here. A network that blocks a platform
 //! by its name (its DNS answering with a block page, as some internet providers do for Kick)
 //! can't change that answer, and nothing here asks the system's DNS, not even to find the
-//! provider (only a custom provider's own name, if it has one).
+//! provider (only a custom provider's own name, if it has one). Names only this computer or its
+//! network knows (`localhost`, single labels, `.local`, `.lan`, `.home.arpa`, `.internal`, the
+//! hosts file's) always go to the system's DNS ([`is_local_name`]).
 //!
 //! [`set_default`] is the app's choice; [`set_for_host`] a destination's own for its server
 //! ([`Dns::Auto`]: the app's). [`lookup`] answers with every address found, IPv4 first; [`resolver`] gives HTTP
@@ -84,7 +86,7 @@ pub fn lookup(host: &str, port: u16, dns: &Dns) -> io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let dns = effective_for(bare, dns);
+    let dns = if is_local_name(bare) { Dns::System } else { effective_for(bare, dns) };
     let ips = match &dns {
         Dns::Auto | Dns::System => {
             return (host, port).to_socket_addrs().map(|a| a.collect());
@@ -95,6 +97,41 @@ pub fn lookup(host: &str, port: u16, dns: &Dns) -> io::Result<Vec<SocketAddr>> {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{host} wasn't found ({})", dns.label())));
     }
     Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
+}
+
+/// Names that only this computer or its own network can answer: `localhost` and `*.localhost`,
+/// a name of one label, `.local` (mDNS), `.lan`, `.home.arpa`, `.internal`, and any name in the
+/// hosts file. They go to the system's DNS whatever is chosen: a public provider can't know
+/// them.
+pub fn is_local_name(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.parse::<IpAddr>().is_ok() || !h.contains('.') {
+        return true;
+    }
+    const SUFFIXES: [&str; 5] = ["localhost", "local", "lan", "home.arpa", "internal"];
+    if SUFFIXES.iter().any(|s| h == *s || h.ends_with(&format!(".{s}"))) {
+        return true;
+    }
+    in_hosts_file(&h)
+}
+
+/// Whether the hosts file names `host` (lower case).
+fn in_hosts_file(host: &str) -> bool {
+    #[cfg(windows)]
+    let path = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32\\drivers\\etc\\hosts");
+    #[cfg(not(windows))]
+    let path = std::path::PathBuf::from("/etc/hosts");
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    hosts_names(&text).any(|n| n == host)
+}
+
+/// The names a hosts file's lines give (after the address; `#` starts a comment).
+fn hosts_names(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.lines().flat_map(|l| {
+        let l = l.split('#').next().unwrap_or("");
+        l.split_whitespace().skip(1).map(|n| n.to_ascii_lowercase()).collect::<Vec<_>>()
+    })
 }
 
 /// A name's answer, kept until it runs out.
@@ -373,7 +410,7 @@ impl ureq::unversioned::resolver::Resolver for Resolver {
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
         let effective = effective_for(host, &self.dns);
-        if matches!(effective, Dns::System) {
+        if matches!(effective, Dns::System) || is_local_name(host) {
             return ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout);
         }
         let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("http") { 80 } else { 443 });
