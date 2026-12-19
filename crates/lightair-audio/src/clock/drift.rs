@@ -55,14 +55,24 @@ pub const MOST_CORRECTION: f64 = 0.005;
 /// A PI controller on a buffer's fill level, giving a ratio correction (`ratio = nominal ×
 /// (1 + correction)`). The fill is smoothed first (devices deliver in bursts); the loop starts
 /// wide (locks in seconds) and narrows to a slow one (a steady ratio, no audible wobble).
+///
+/// A new target isn't jumped to: the level the loop holds (its reference) moves there at a
+/// bounded pace, and the ratio that moves it is fed forward, outside the loop. So the integral
+/// only ever learns the clocks' difference: a target that falls (a source's burst forgotten
+/// after start-up or a hiccup) used to be followed by the integral, which then held a drain
+/// the clocks didn't need and took the level hundreds of frames under the target, playing
+/// blocks short for tens of seconds.
 #[derive(Debug, Clone)]
 pub struct DriftControl {
-    /// The fill it holds (frames).
+    /// The fill it should hold (frames).
     target: f64,
+    /// The fill it holds now, on its way to `target` (frames; `None`: from the next fill seen).
+    reference: Option<f64>,
     /// Seconds between updates.
     dt: f64,
     /// Frames a second the buffer is drained at (the loop's gain).
     rate: f64,
+    /// The smoothed difference between the fill and the reference.
     smooth: Option<f64>,
     integral: f64,
     /// Seconds since it started (the loop narrows with time).
@@ -75,26 +85,42 @@ const NARROW: f64 = 0.15;
 const SETTLE: f64 = 10.0;
 /// Damping.
 const ZETA: f64 = 0.8;
+/// How fast the reference moves to a new target, as a ratio correction (7 cents at most),
+/// leaving the loop room within [`MOST_CORRECTION`].
+const SLEW: f64 = 0.004;
+/// The most the smoothed fill strays from the reference before the reference is moved to it
+/// (frames): a source's backlog dumped at once, or a sudden gap, is then brought back to the
+/// target at the reference's pace, and the integral never learns it as the clocks' difference.
+const BAND: f64 = 512.0;
 
 impl DriftControl {
     /// Holds a buffer drained at `rate` frames a second at `target` frames, updated every
     /// `block` frames.
     pub fn new(target: f64, rate: f64, block: usize) -> Self {
-        Self { target, dt: block as f64 / rate.max(1.0), rate: rate.max(1.0), smooth: None, integral: 0.0, age: 0.0 }
+        Self {
+            target,
+            reference: Some(target),
+            dt: block as f64 / rate.max(1.0),
+            rate: rate.max(1.0),
+            smooth: None,
+            integral: 0.0,
+            age: 0.0,
+        }
     }
 
     pub fn target(&self) -> f64 {
         self.target
     }
 
-    /// Moves the fill level it holds (the loop follows smoothly).
+    /// Moves the fill level it holds (the loop follows at a bounded pace).
     pub fn set_target(&mut self, target: f64) {
         self.target = target;
     }
 
     /// The smoothed fill (frames).
     pub fn level(&self) -> f64 {
-        self.smooth.unwrap_or(self.target)
+        let reference = self.reference.unwrap_or(self.target);
+        reference + self.smooth.unwrap_or(0.0)
     }
 
     /// The correction it holds now (what the clocks differ by, once settled).
@@ -102,9 +128,11 @@ impl DriftControl {
         self.integral
     }
 
-    /// Starts over (after a gap), keeping what it learned of the clocks' difference.
+    /// Starts over (after a gap), keeping what it learned of the clocks' difference: the level
+    /// it finds next is where it moves to the target from.
     pub fn restart(&mut self) {
         self.smooth = None;
+        self.reference = None;
         self.age = 0.0;
     }
 
@@ -112,18 +140,34 @@ impl DriftControl {
     pub fn update(&mut self, fill: f64) -> f64 {
         let w = NARROW + (WIDE - NARROW) * (-self.age / SETTLE * 3.0).exp().min(1.0);
         self.age += self.dt;
-        // smoothing 5× faster than the loop
+        // the reference, a step nearer the target; the drain that step takes is fed forward
+        let reference = self.reference.unwrap_or(fill);
+        let most = SLEW * self.rate * self.dt;
+        let step = (self.target - reference).clamp(-most, most);
+        let mut reference = reference + step;
+        let forward = -step / (self.dt * self.rate);
+        // the error, smoothed 5× faster than the loop (smoothing the error, not the fill, so a
+        // moving reference adds no lag the integral would learn)
         let alpha = (self.dt * 5.0 * w).min(1.0);
-        let s = match self.smooth {
-            Some(s) => s + (fill - s) * alpha,
-            None => fill,
+        let mut e = match self.smooth {
+            Some(s) => s + (fill - reference - s) * alpha,
+            None => fill - reference,
         };
-        self.smooth = Some(s);
-        let e = s - self.target;
+        // far off: the reference moves to the fill (and back to the target at its pace)
+        let off = e - e.clamp(-BAND, BAND);
+        reference += off;
+        e -= off;
+        self.reference = Some(reference);
+        self.smooth = Some(e);
         let kp = 2.0 * ZETA * w / self.rate;
         let ki = w * w / self.rate;
-        self.integral = (self.integral + ki * e * self.dt).clamp(-MOST_CORRECTION, MOST_CORRECTION);
-        (kp * e + self.integral).clamp(-MOST_CORRECTION, MOST_CORRECTION)
+        let integral = (self.integral + ki * e * self.dt).clamp(-MOST_CORRECTION, MOST_CORRECTION);
+        let wanted = kp * e + integral + forward;
+        // no winding up while the correction is at its limit
+        if wanted.abs() <= MOST_CORRECTION || (integral - self.integral) * wanted < 0.0 {
+            self.integral = integral;
+        }
+        (kp * e + self.integral + forward).clamp(-MOST_CORRECTION, MOST_CORRECTION)
     }
 }
 
@@ -286,14 +330,17 @@ impl DriftInput {
         }
         self.looked = true;
         let block_in = self.block as f64 * self.nominal;
-        let mut target = (self.least.max(self.block * 2) as f64).max(self.burst + block_in * 1.25 + JITTER);
+        // what the source's bursts need
+        let needs = ((self.block * 2) as f64).max(self.burst + block_in * 1.25 + JITTER);
+        let mut target = (self.least as f64).max(needs);
         if self.is_timed()
             && let Some(stamp) = &self.stamp
         {
-            // a timed source: its set latency, unless its bursts and lag need more
+            // a timed source: its set latency, unless its bursts and lag need more (its latency
+            // is its floor: `least` doesn't add to it)
             let lag = stamp.last().saturating_sub(stamp.captured()) as f64 * self.per_ns;
             self.lag += (lag - self.lag) * 0.05;
-            target = self.timed.max(target + self.lag);
+            target = self.timed.max(needs + self.lag);
         }
         if (target - self.control.target()).abs() > 1.0 {
             self.control.set_target(target);
