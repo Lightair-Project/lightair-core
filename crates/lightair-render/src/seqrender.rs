@@ -253,6 +253,8 @@ pub struct SequenceRenderer {
     canvas: Option<(Vec<crate::edit::Zoom>, crate::zoom::Camera)>,
     /// Previews drawn into IOSurfaces for the window (macOS), not read back.
     zero_copy: bool,
+    /// The viewer's scopes and false colour, run on a preview's frames.
+    scope_link: Option<crate::scopes::ScopeLink>,
     /// Windows: the composition visual previews are presented into (`IDCompositionVisual*`).
     #[cfg(windows)]
     visual: usize,
@@ -326,6 +328,7 @@ impl SequenceRenderer {
             placed: Vec::new(),
             canvas: None,
             zero_copy: false,
+            scope_link: None,
             #[cfg(windows)]
             visual: 0,
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
@@ -353,6 +356,13 @@ impl SequenceRenderer {
 
     /// macOS: previews drawn into IOSurfaces the window shows as they are (see
     /// [`SequenceRenderer::shown`]). Elsewhere it does nothing.
+    /// The scopes panel and false colour of the viewer this preview is for (see
+    /// [`crate::scopes`]): run on every frame drawn while the link wants them. `None`: none.
+    pub fn set_scope_link(&mut self, link: Option<crate::scopes::ScopeLink>) {
+        self.scope_link = link;
+        self.compositor.set_scope_link(if self.preview.is_some() { self.scope_link.clone() } else { None });
+    }
+
     pub fn set_zero_copy(&mut self, on: bool) {
         self.zero_copy = on;
         self.attach();
@@ -396,6 +406,10 @@ impl SequenceRenderer {
     }
 
     fn attach(&mut self) {
+        // (a new compositor of a preview: the viewer's scopes with it)
+        if self.preview.is_some() && self.scope_link.is_some() && !self.compositor.has_scopes() {
+            self.compositor.set_scope_link(self.scope_link.clone());
+        }
         // (a preview only: an export reads its frames back)
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         if self.layer != 0 && self.preview.is_some() && !self.compositor.presents_into_layer() {

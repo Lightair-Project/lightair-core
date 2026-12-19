@@ -605,6 +605,8 @@ pub struct Compositor {
     out_format: wgpu::TextureFormat,
     /// Frames start transparent instead of black (an export that keeps transparency).
     transparent: bool,
+    /// A viewer's scopes and false colour, run on the frames drawn ([`Compositor::set_scope_link`]).
+    scopes: Option<crate::scopes::ScopeTap>,
 }
 
 /// Windows: set when a visual's swap chain was (re)made: DirectComposition shows it once the
@@ -1042,6 +1044,7 @@ impl Compositor {
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             out_format,
             transparent: false,
+            scopes: None,
         };
         let pointer = rgb(0x0090FF);
         let col = [pointer[0], pointer[1], pointer[2]];
@@ -1205,6 +1208,32 @@ impl Compositor {
     /// sampleable. Its content is the last frame drawn while [`Compositor::keep_on_gpu`] is on.
     pub fn target(&self) -> &wgpu::Texture {
         &self.target
+    }
+
+    /// The scopes and false colour of a viewer's panel, run on every frame drawn from now on while
+    /// the link wants them (see [`crate::scopes`]); `None`: none.
+    pub fn set_scope_link(&mut self, link: Option<crate::scopes::ScopeLink>) {
+        self.scopes = link.map(crate::scopes::ScopeTap::new);
+    }
+
+    /// The scope pass (and false colour) for the frame just drawn into our own texture.
+    fn scope_encode(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let Some(tap) = self.scopes.as_mut() else { return false };
+        #[cfg(target_os = "macos")]
+        let frame = self.surface.as_ref().map_or(&self.target, |s| &s.texture);
+        #[cfg(not(target_os = "macos"))]
+        let frame = &self.target;
+        tap.encode(&self.device, &self.queue, encoder, frame)
+    }
+
+    pub fn has_scopes(&self) -> bool {
+        self.scopes.is_some()
+    }
+
+    fn scope_collect(&mut self) {
+        if let Some(tap) = self.scopes.as_mut() {
+            tap.collect(&self.device);
+        }
     }
 
     pub fn set_transparent(&mut self, transparent: bool) {
@@ -1650,6 +1679,10 @@ impl Compositor {
     }
 
     fn draw(&mut self, draws: Vec<Draw>) -> Vec<u8> {
+        // scopes or false colour on: the frame is drawn into our own texture (Windows: read back,
+        // not presented into the window's visual), where they can read it
+        #[cfg(windows)]
+        let tapped = self.scopes.as_ref().is_some_and(|t| t.active());
         // a layer's drawable, when frames are presented into one
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         let drawable = match (&self.layer, &self.layer_config) {
@@ -1673,12 +1706,12 @@ impl Compositor {
         };
         #[cfg(windows)]
         let presented = match (&self.visual, &self.visual_config) {
-            (Some(s), Some(c)) if !self.keep => acquire(s, &self.device, c),
+            (Some(s), Some(c)) if !self.keep && !tapped => acquire(s, &self.device, c),
             _ => None,
         };
         #[cfg(windows)]
         {
-            self.missed = !self.keep && self.visual.is_some() && presented.is_none();
+            self.missed = !self.keep && !tapped && self.visual.is_some() && presented.is_none();
         }
         #[cfg(windows)]
         let view = match &presented {
@@ -1827,6 +1860,18 @@ impl Compositor {
                 p.draw(0..6, 0..1);
             }
         }
+        // (a frame drawn into a layer's or visual's texture is theirs: no scopes)
+        #[allow(unused_mut)]
+        let mut direct = self.keep;
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
+        {
+            direct |= drawable.is_some();
+        }
+        #[cfg(windows)]
+        {
+            direct |= presented.is_some();
+        }
+        let scoped = !direct && self.scope_encode(&mut encoder);
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         if let Some(d) = drawable {
             self.queue.submit([encoder.finish()]);
@@ -1848,6 +1893,9 @@ impl Compositor {
             // the IOSurface is complete once the GPU is done
             self.queue.submit([encoder.finish()]);
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            if scoped {
+                self.scope_collect();
+            }
             return Vec::new();
         }
         #[cfg(windows)]
@@ -1883,6 +1931,9 @@ impl Compositor {
         let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if scoped && let Some(tap) = self.scopes.as_mut() {
+            tap.collect(&self.device);
+        }
         let mut out = Vec::with_capacity((self.size.0 * self.size.1 * 4) as usize);
         {
             let Ok(data) = slice.get_mapped_range() else { return out };

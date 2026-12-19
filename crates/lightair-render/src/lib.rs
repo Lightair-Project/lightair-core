@@ -42,6 +42,7 @@ pub mod pointer;
 #[cfg(feature = "export")]
 pub mod proxy;
 pub mod scene;
+pub mod scopes;
 pub mod seqrender;
 pub use seqrender::{FrameRequest, FrameSource};
 pub mod sequence;
