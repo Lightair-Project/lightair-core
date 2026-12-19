@@ -558,6 +558,17 @@ impl Amf {
             _ => 1,
         };
         self.require(n.profile, Variant::int(profile))?;
+        // AMF's levels: 41 for H.264 4.1, 123 for HEVC 4.1 (thirty times it); the encoder's own
+        // when it refuses one
+        if let Some(level) = p.level {
+            let (name, value) = match p.codec {
+                VideoCodec::H264 => ("ProfileLevel", level as i64),
+                _ => ("HevcProfileLevel", level as i64 * 3),
+            };
+            if !matches!(p.codec, VideoCodec::Av1) && !self.set(name, Variant::int(value)) {
+                tracing::warn!(level, "AMF didn't take the level; its own instead");
+            }
+        }
         if let Some(depth) = n.bit_depth {
             self.require(depth, Variant::int(if p.ten_bit { 10 } else { 8 }))?;
         }

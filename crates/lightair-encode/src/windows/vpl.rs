@@ -639,6 +639,13 @@ impl Vpl {
             VideoCodec::Hevc { .. } => MFX_PROFILE_HEVC_MAIN,
             _ => MFX_PROFILE_AV1_MAIN,
         };
+        // MFX_LEVEL_AVC_41 is 41, MFX_LEVEL_HEVC_41 is 123 (thirty times the level)
+        if let Some(level) = p.level {
+            mfx.CodecLevel = match p.codec {
+                VideoCodec::Hevc { .. } => level as u16 * 3,
+                _ => level as u16,
+            };
+        }
         // AV1 is coded by the low-power engine only
         if p.codec == VideoCodec::Av1 {
             mfx.LowPower = MFX_CODINGOPTION_ON;

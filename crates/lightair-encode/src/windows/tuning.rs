@@ -233,6 +233,8 @@ pub struct Plan {
     /// The pictures given are 10-bit (P010).
     pub input_ten_bit: bool,
     pub h264_profile: H264Profile,
+    /// H.264's or HEVC's level, ten times it (41 is 4.1); `None`: the encoder picks.
+    pub level: Option<u8>,
     pub vui: Vui,
     /// No reordering delay: each picture comes out before the next goes in.
     pub low_latency: bool,
@@ -288,8 +290,8 @@ impl Plan {
         };
         let bframes = match purpose {
             Use::Live => 0,
-            Use::Recording => 2,
-            Use::Export => EXPORT_BFRAMES,
+            Use::Recording => settings.bframes.unwrap_or(2),
+            Use::Export => settings.bframes.unwrap_or(EXPORT_BFRAMES),
         };
         let lookahead = if purpose == Use::Export { EXPORT_LOOKAHEAD } else { 0 };
         let multipass = match (purpose, &rate) {
@@ -321,6 +323,7 @@ impl Plan {
             ten_bit,
             input_ten_bit: settings.input == InputFormat::P010,
             h264_profile: settings.h264_profile,
+            level: settings.h264_level.filter(|_| matches!(settings.codec, VideoCodec::H264 | VideoCodec::Hevc { .. })),
             vui: Vui::of(&settings.color),
             low_latency: purpose == Use::Live,
         }

@@ -21,7 +21,8 @@ pub use document::{Change, Document};
 pub use hierarchy::Frame;
 pub use model::{
     default_quick_transitions,
-    AccountKey, AudioMix, AudioSetup, Bus, Canvas, ClipSettings, Crop, Destination, Direction, Dns, Effect, Encoding,
+    AccountKey, AudioMix, AudioSetup, Bus, Canvas, ClipSettings, Crop, Destination, Direction, Dns, Effect,
+    EncoderAdvanced, Encoding, ProResFlavour, RateControl, VideoProfile,
     EnhancedBroadcasting, Fit, Id, IpFamily, Layout, MASTER_ID, Master, MixerStrip, MultitrackFormat, MultitrackPoint,
     NetworkOptions, Object, OutputSettings, Pad, PtzCamera, Reconnect, RecordingSettings, Route, Scene,
     ScreenZoomPointer, Segment, Send, Shape, ShapeKind, Show, Source, Stinger, StreamDelay, StreamOptions, Track,

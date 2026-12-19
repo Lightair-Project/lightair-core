@@ -10,8 +10,8 @@
 //! picture and whenever the sets change.
 //!
 //! It follows the settings' rate control (constant bitrate, peak-constrained variable bitrate
-//! under the ceiling, or constant quality), keyframe interval, B-frames (two when
-//! `allow_reordering`) and profile. Bitrate changes apply from the next picture.
+//! under the ceiling, or constant quality), keyframe interval, B-frames (`allow_reordering`, as many
+//! as `bframes`, else two), profile and level. Bitrate changes apply from the next picture.
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -25,7 +25,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFMediaType, IMFTransform,
     MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MFMediaType_Video,
+    MF_MT_DEFAULT_STRIDE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MFMediaType_Video,
     MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
@@ -38,7 +38,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::Interface;
 
 use super::mf::{self, Runtime, platform, set_bool, set_u32};
-use super::video::{describe_picture, media_type};
+use super::video::{describe_picture, level_code, media_type};
 use crate::Error;
 use crate::encoder::{EncodedVideo, VideoEncode, VideoOutput, VideoSettings, VideoSink, frame_ns, keyframe_frames};
 use crate::format::{H264Profile, VideoCodec, VideoFormat};
@@ -122,7 +122,7 @@ impl SoftwareH264 {
 
         // what it reads when its types are set: B-frames, rate control, keyframe interval
         let wanted_b = if settings.allow_reordering && settings.h264_profile != H264Profile::Baseline {
-            DEFAULT_BFRAMES
+            settings.bframes.unwrap_or(DEFAULT_BFRAMES)
         } else {
             0
         };
@@ -175,6 +175,9 @@ impl SoftwareH264 {
         unsafe {
             output.SetUINT32(&MF_MT_AVG_BITRATE, bps).map_err(platform(what))?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile).map_err(platform(what))?;
+            if let Some(level) = level_code(&settings) {
+                output.SetUINT32(&MF_MT_MPEG2_LEVEL, level).map_err(platform(what))?;
+            }
             transform.SetOutputType(output_id, &output, 0).map_err(|e| {
                 Error::Unsupported(format!(
                     "Windows' H.264 encoder can't make {}×{} at that profile (0x{:08X})",

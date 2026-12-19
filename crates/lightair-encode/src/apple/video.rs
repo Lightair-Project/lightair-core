@@ -155,6 +155,13 @@ pub struct VideoSettings {
     /// Constant quality instead of an average bitrate, 0.0 (smallest) to 1.0 (best), under
     /// `max_bitrate_kbps` when one is given; `None`: the bitrate. Apple's encoders follow it.
     pub quality: Option<f32>,
+    /// B-frames between references when `allow_reordering` (`None`: the encoder's own, two
+    /// where it takes a count). VideoToolbox takes no count (on or off only); Windows' encoders,
+    /// NVENC, AMF and oneVPL follow it.
+    pub bframes: Option<u32>,
+    /// H.264's or HEVC's level, ten times it (41 is 4.1); `None`: the encoder picks. VideoToolbox
+    /// follows it for H.264; Windows' encoders for both.
+    pub h264_level: Option<u8>,
     /// Spatial adaptive quantisation on or off; `None`: the encoder's own choice. Apple's
     /// encoders follow it (macOS 15 and later).
     pub spatial_aq: Option<bool>,
@@ -185,6 +192,8 @@ impl VideoSettings {
             hardware: Hardware::Prefer,
             h264_profile: H264Profile::High,
             av1_ten_bit: false,
+            bframes: None,
+            h264_level: None,
             quality: None,
             spatial_aq: None,
             alpha: None,
@@ -572,7 +581,25 @@ fn make_session(
                 let _ = set(s, kVTCompressionPropertyKey_TargetQualityForAlpha, &q);
             }
         }
-        if let Some(profile) = profile {
+        // H.264 at a given level: VideoToolbox's names for them ("H264_High_4_1"), the encoder's own
+        // level when it refuses it
+        let leveled = match (settings.codec, settings.h264_level) {
+            (VideoCodec::H264, Some(level)) => {
+                let p = match settings.h264_profile {
+                    H264Profile::Baseline => "Baseline",
+                    H264Profile::Main => "Main",
+                    H264Profile::High => "High",
+                };
+                let name = CFString::from_str(&format!("H264_{p}_{}_{}", level / 10, level % 10));
+                let status = set(s, kVTCompressionPropertyKey_ProfileLevel, &name);
+                if status != 0 {
+                    tracing::warn!(status, level, "VideoToolbox doesn't take that H.264 level; its own instead");
+                }
+                status == 0
+            }
+            _ => false,
+        };
+        if let Some(profile) = profile.filter(|_| !leveled) {
             let status = set(s, kVTCompressionPropertyKey_ProfileLevel, profile);
             if status != 0 {
                 session.invalidate();

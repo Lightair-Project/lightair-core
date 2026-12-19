@@ -1005,7 +1005,8 @@ pub enum VideoEncoder {
     H264,
     /// HEVC (H.265) on the media engine: smaller files; YouTube takes it live, most don't.
     Hevc,
-    /// ProRes 422: editing quality, large files, MOV only, no bitrate.
+    /// ProRes (422 unless the recording's flavour says otherwise): editing quality, large files,
+    /// MOV only, no bitrate.
     ProRes,
     /// AV1: the graphics card's encoder where it has one (Windows: NVIDIA RTX 40, AMD RX 7000,
     /// Intel Arc and later), else SVT-AV1 in software. The smallest files; recordings only.
@@ -1025,10 +1026,159 @@ impl VideoEncoder {
         match self {
             VideoEncoder::H264 => "H.264",
             VideoEncoder::Hevc => "HEVC",
-            VideoEncoder::ProRes => "ProRes 422",
+            VideoEncoder::ProRes => "ProRes",
             VideoEncoder::Av1 => "AV1",
             VideoEncoder::Software => "Software (H.264)",
         }
+    }
+}
+
+/// How an encoder spends its bits (Advanced › Rate control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateControl {
+    /// Constant bitrate: what live platforms expect.
+    Cbr,
+    /// Variable bitrate: the Bitrate is the average, rising for busy pictures up to `max_kbps`
+    /// (`None`: one and a half times the average).
+    Vbr {
+        #[serde(default)]
+        max_kbps: Option<u32>,
+    },
+    /// Constant quality: CQ 16 (best) to 36 (smallest); the bitrate follows the picture.
+    Cqp { q: u8 },
+}
+
+impl RateControl {
+    /// Constant quality's default CQ.
+    pub const DEFAULT_CQ: u8 = 24;
+    pub const CQ_RANGE: std::ops::RangeInclusive<u8> = 16..=36;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RateControl::Cbr => "CBR",
+            RateControl::Vbr { .. } => "VBR",
+            RateControl::Cqp { .. } => "CQP",
+        }
+    }
+
+    /// Constant quality as the encoders take it, 0.0 (smallest) to 1.0 (best): CQ 10 is 1.0
+    /// and each step down a 45th (SVT-AV1's CRF scale, which the others follow).
+    pub fn quality(self) -> Option<f32> {
+        match self {
+            RateControl::Cqp { q } => Some((1.0 - (f32::from(q) - 10.0) / 45.0).clamp(0.0, 1.0)),
+            _ => None,
+        }
+    }
+}
+
+/// H.264's and HEVC's profile (Advanced › Profile).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoProfile {
+    /// H.264.
+    Baseline,
+    /// H.264 and HEVC.
+    Main,
+    /// H.264.
+    High,
+    /// HEVC in 10 bits.
+    Main10,
+}
+
+impl VideoProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoProfile::Baseline => "Baseline",
+            VideoProfile::Main => "Main",
+            VideoProfile::High => "High",
+            VideoProfile::Main10 => "Main 10",
+        }
+    }
+}
+
+/// ProRes's flavour (a ProRes recording's Advanced › Flavour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProResFlavour {
+    Proxy,
+    Lt,
+    #[default]
+    Standard,
+    Hq,
+    /// 4444: full colour, keeps alpha.
+    P4444,
+    P4444Xq,
+}
+
+impl ProResFlavour {
+    pub const ALL: [ProResFlavour; 6] = [
+        ProResFlavour::Proxy,
+        ProResFlavour::Lt,
+        ProResFlavour::Standard,
+        ProResFlavour::Hq,
+        ProResFlavour::P4444,
+        ProResFlavour::P4444Xq,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProResFlavour::Proxy => "Proxy",
+            ProResFlavour::Lt => "LT",
+            ProResFlavour::Standard => "422",
+            ProResFlavour::Hq => "422 HQ",
+            ProResFlavour::P4444 => "4444",
+            ProResFlavour::P4444Xq => "4444 XQ",
+        }
+    }
+
+    /// Apple's target data rate at 1920×1080 and 29.97 fps, Mbps (the size scales with the
+    /// pixels a second).
+    pub fn mbps_1080p30(self) -> u32 {
+        match self {
+            ProResFlavour::Proxy => 45,
+            ProResFlavour::Lt => 102,
+            ProResFlavour::Standard => 147,
+            ProResFlavour::Hq => 220,
+            ProResFlavour::P4444 => 330,
+            ProResFlavour::P4444Xq => 500,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == ProResFlavour::Standard
+    }
+}
+
+/// An encoder's Advanced settings (a destination's own quality, a recording); every one `None`:
+/// the output's defaults (constant bitrate for a stream, variable for a recording; the
+/// encoder's B-frames, profile and level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncoderAdvanced {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_control: Option<RateControl>,
+    /// B-frames between references (0 turns them off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bframes: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<VideoProfile>,
+    /// Ten times the level (41 is 4.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+}
+
+impl EncoderAdvanced {
+    /// The levels offered, ten times each.
+    pub const LEVELS: [u8; 10] = [31, 32, 40, 41, 42, 50, 51, 52, 60, 62];
+
+    pub fn is_default(&self) -> bool {
+        *self == EncoderAdvanced::default()
+    }
+
+    /// A level as people write it: 41 is "4.1".
+    pub fn level_label(level: u8) -> String {
+        format!("{}.{}", level / 10, level % 10)
     }
 }
 
@@ -1045,6 +1195,9 @@ pub struct Encoding {
     /// Encode every this many canvas frames: 1 sends all of them, 2 half (60 fps → 30 fps).
     #[serde(default = "one_divisor")]
     pub fps_divisor: u32,
+    /// Rate control, B-frames, profile and level (all the defaults unless changed).
+    #[serde(default, skip_serializing_if = "EncoderAdvanced::is_default")]
+    pub advanced: EncoderAdvanced,
 }
 
 fn one_divisor() -> u32 {
@@ -1060,6 +1213,7 @@ impl Default for Encoding {
             height: None,
             audio_kbps: 160,
             fps_divisor: 1,
+            advanced: EncoderAdvanced::default(),
         }
     }
 }
@@ -1177,6 +1331,15 @@ pub struct RecordingSettings {
     /// Mixes recorded as extra audio tracks in the video file (after the program; up to 5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mixes: Vec<Id>,
+    /// Rate control, B-frames, profile and level (all the defaults unless changed).
+    #[serde(default, skip_serializing_if = "EncoderAdvanced::is_default")]
+    pub advanced: EncoderAdvanced,
+    /// Milliseconds between keyframes (500 to 10,000); `None`: 2 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyframe_ms: Option<u32>,
+    /// ProRes's flavour (a ProRes recording only).
+    #[serde(default, skip_serializing_if = "ProResFlavour::is_default")]
+    pub prores: ProResFlavour,
 }
 
 /// The sample format of multitrack audio files.
@@ -1225,6 +1388,9 @@ impl Default for RecordingSettings {
             multitrack_format: MultitrackFormat::Pcm24,
             multitrack_point: MultitrackPoint::PreFader,
             file_mixes: Vec::new(),
+            advanced: EncoderAdvanced::default(),
+            keyframe_ms: None,
+            prores: ProResFlavour::Standard,
         }
     }
 }

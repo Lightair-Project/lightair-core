@@ -981,6 +981,10 @@ impl Nvenc {
                         h.flags |= H264_FILLER_DATA;
                     }
                     h.idrPeriod = plan.gop;
+                    // NV_ENC_LEVEL_H264_41 is 41
+                    if let Some(level) = plan.level {
+                        h.level = level as u32;
+                    }
                     h.chromaFormatIDC = 1;
                     h.useBFramesAsRef = ref_mode;
                     h.outputBitDepth = 8;
@@ -996,6 +1000,10 @@ impl Nvenc {
                         h.flags |= HEVC_FILLER_DATA;
                     }
                     h.idrPeriod = plan.gop;
+                    // NV_ENC_LEVEL_HEVC_41 is 123: thirty times the level
+                    if let Some(level) = plan.level {
+                        h.level = level as u32 * 3;
+                    }
                     h.useBFramesAsRef = ref_mode;
                     h.outputBitDepth = out_depth;
                     h.inputBitDepth = in_depth;

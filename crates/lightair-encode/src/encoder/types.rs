@@ -75,6 +75,13 @@ pub struct VideoSettings {
     /// `max_bitrate_kbps` when one is given; `None`: the bitrate. Apple's encoders follow it, and
     /// Media Foundation's where the encoder takes constant quality.
     pub quality: Option<f32>,
+    /// B-frames between references when `allow_reordering` (`None`: the encoder's own, two
+    /// where it takes a count). VideoToolbox takes no count (on or off only); Windows' encoders,
+    /// NVENC, AMF and oneVPL follow it.
+    pub bframes: Option<u32>,
+    /// H.264's or HEVC's level, ten times it (41 is 4.1); `None`: the encoder picks. VideoToolbox
+    /// follows it for H.264; Windows' encoders for both.
+    pub h264_level: Option<u8>,
     /// Spatial adaptive quantisation on or off; `None`: the encoder's own choice. Apple's
     /// encoders follow it (macOS 15 and later).
     pub spatial_aq: Option<bool>,
@@ -104,6 +111,8 @@ impl VideoSettings {
             hardware: Hardware::Prefer,
             h264_profile: H264Profile::High,
             av1_ten_bit: false,
+            bframes: None,
+            h264_level: None,
             quality: None,
             spatial_aq: None,
             alpha: None,
