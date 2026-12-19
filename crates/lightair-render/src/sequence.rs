@@ -3588,6 +3588,9 @@ impl Project {
         }
         for c in p.canvases.iter_mut().chain(p.compounds.iter_mut()) {
             c.sequence.name_effect_keys();
+            // a rate written to a few places (29.97) read as the exact one it stands for
+            // (30000/1001); times stay where they are: the frame grid finds the frame each is in
+            c.sequence.fps = c.sequence.rate().fps();
         }
         Ok(p)
     }
