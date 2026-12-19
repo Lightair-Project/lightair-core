@@ -690,7 +690,10 @@ impl SequenceRenderer {
     /// its pixels, its size, and whether it's premultiplied (made pictures).
     fn picture(&mut self, clip: &Clip, t: u64) -> Option<(Picture, (u32, u32), bool)> {
         if let Some(content) = clip.content_at(t) {
-            let r = self.made.get(&content);
+            let r = match (&content, clip.active_word(t)) {
+                (Content::Text(style), Some(a)) => self.made.get_highlighted(style, &clip.highlight, a),
+                _ => self.made.get(&content),
+            };
             return Some((Picture::Rgba(r.rgba), r.size, true));
         }
         if let Some(id) = clip.compound {

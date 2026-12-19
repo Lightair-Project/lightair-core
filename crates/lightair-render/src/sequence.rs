@@ -764,6 +764,13 @@ pub struct Clip {
     /// composition clip's variable). Filled by [`Project::resolved`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bind: BTreeMap<String, String>,
+    /// A caption's words (start, end) in ms from the clip's start, one for each word of its text:
+    /// when the highlight reaches each (docs/plans/word-captions.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<(i32, i32)>,
+    /// How the word being said is drawn (a caption with `words`).
+    #[serde(default, skip_serializing_if = "crate::highlight::is_off")]
+    pub highlight: crate::highlight::WordHighlight,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1250,6 +1257,8 @@ impl Clip {
             frame: None,
             values: BTreeMap::new(),
             bind: BTreeMap::new(),
+            words: Vec::new(),
+            highlight: Default::default(),
             extra: Default::default(),
         }
     }
@@ -2268,6 +2277,19 @@ impl Sequence {
     /// Captions: a text clip for each line (start, end, text) in `style` at `place`, on the captions track
     /// (made at the top, or emptied first). The track's index.
     pub fn set_captions(&mut self, lines: &[(u64, u64, String)], style: &TextStyle, place: Transform) -> usize {
+        let timed: Vec<_> = lines.iter().map(|(a, b, t)| (*a, *b, t.clone(), Vec::new())).collect();
+        self.set_captions_timed(&timed, style, place, crate::highlight::WordHighlight::default())
+    }
+
+    /// Captions with each line's words' timings (start, end, in the project's time), drawn with
+    /// `highlight` for the word being said.
+    pub fn set_captions_timed(
+        &mut self,
+        lines: &[crate::highlight::TimedLine],
+        style: &TextStyle,
+        place: Transform,
+        highlight: crate::highlight::WordHighlight,
+    ) -> usize {
         let t = match self.tracks.iter().position(|t| t.captions) {
             Some(t) => t,
             None => {
@@ -2278,13 +2300,19 @@ impl Sequence {
             }
         };
         let mut clips: Vec<Clip> = Vec::new();
-        for (a, b, text) in lines {
+        for (a, b, text, words) in lines {
             // never over the line before; at least 0.4 s on screen
             let a = (*a).max(clips.last().map_or(0, Clip::end_ms));
             let b = (*b).max(a + 400);
             let mut c = Clip::new(Id::nil(), a, b - a);
             c.content = Some(Content::Text(TextStyle { text: text.clone(), ..style.clone() }));
             c.transform = place;
+            c.words = words
+                .iter()
+                .map(|(s, e)| (*s as i64 - a as i64, *e as i64 - a as i64))
+                .map(|(s, e)| (s as i32, e as i32))
+                .collect();
+            c.highlight = highlight;
             clips.push(c);
         }
         // the gap before the next line closed, so they don't flicker
@@ -2431,6 +2459,11 @@ impl Sequence {
             transition: None,
             fade_in_ms: 0,
             motion: crate::motion::Motions { enter: None, ..cl.motion },
+            words: cl
+                .words
+                .iter()
+                .map(|(a, b)| (a - (at - cl.start_ms) as i32, b - (at - cl.start_ms) as i32))
+                .collect(),
             ..cl
         };
         let id = second.id;

@@ -61,11 +61,7 @@ fn fonts(guard: &mut Option<Fonts>) -> Option<&mut Fonts> {
 /// Splits text into runs drawn in one family each: `None` is the chosen family; emoji go to the
 /// emoji font, and characters the chosen family lacks to their script's Noto family, when those
 /// are loaded (cosmic-text's own fallback only knows the system's font names).
-fn spans<'t>(
-    text: &'t str,
-    chosen: &str,
-    db: &lightair_fonts::fontdb::Database,
-) -> Vec<(&'t str, Option<&'static str>)> {
+fn spans(text: &str, chosen: &str, db: &lightair_fonts::fontdb::Database) -> Vec<(usize, usize, Option<&'static str>)> {
     use lightair_fonts::{bundled, fallback, set};
     let emoji_loaded = set::has_family(db, bundled::EMOJI);
     let mut out: Vec<(usize, usize, Option<&'static str>)> = Vec::new();
@@ -90,7 +86,7 @@ fn spans<'t>(
         }
         prev = family;
     }
-    out.into_iter().map(|(a, b, f)| (&text[a..b], f)).collect()
+    out
 }
 
 fn paint(rgb: u32, alpha: f32) -> Paint<'static> {
@@ -122,9 +118,31 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
 /// The colour plain glyphs are drawn in (a mark: colour glyphs, emoji, come in their own).
 const PLAIN: (u8, u8, u8) = (1, 2, 3);
 
+/// The colour of words left out of a drawing (they are drawn apart, highlighted).
+const SKIP: (u8, u8, u8) = (4, 5, 6);
+
+/// Where a word sits in a laid-out text (pixels from the text's own top-left).
+#[derive(Clone, Copy)]
+struct WordBox {
+    x0: f32,
+    x1: f32,
+    top: f32,
+    h: f32,
+}
+
 /// Lays text out; draws its glyph coverage through `each(x, y, alpha, colour)` (pixels from the
 /// text's own top-left; the colour of colour glyphs, emoji) and returns its size.
-fn layout(style: &TextStyle, mut each: impl FnMut(i32, i32, u8, Option<u32>)) -> (f32, f32) {
+fn layout(style: &TextStyle, each: impl FnMut(i32, i32, u8, Option<u32>)) -> (f32, f32) {
+    layout_words(style, &[], &mut Vec::new(), each)
+}
+
+/// [`layout`] leaving out the words `skip` (counted from 0) and saying where each word sits.
+fn layout_words(
+    style: &TextStyle,
+    skip: &[usize],
+    boxes: &mut Vec<WordBox>,
+    mut each: impl FnMut(i32, i32, u8, Option<u32>),
+) -> (f32, f32) {
     let mut guard = FONTS.lock().unwrap();
     let Some(fonts) = fonts(&mut guard) else { return (0.0, 0.0) };
     let metrics = Metrics::new(style.size.max(4.0), style.size.max(4.0) * 1.2);
@@ -145,26 +163,61 @@ fn layout(style: &TextStyle, mut each: impl FnMut(i32, i32, u8, Option<u32>)) ->
         2 => Align::Right,
         _ => Align::Center,
     };
-    match fonts.sans.clone() {
+    let ranges = crate::highlight::word_ranges(&style.text);
+    let cuts: Vec<(usize, usize)> = skip.iter().filter_map(|i| ranges.get(*i).copied()).collect();
+    // the runs (a range, a family of its own), cut where a left-out word starts and ends
+    let runs: Vec<(usize, usize, Option<&'static str>)> = match fonts.sans.clone() {
         // the caller's fonts: emoji and other scripts in their families explicitly
         Some(sans) => {
             let chosen = style.font.as_ref().map(|f| f.family.clone()).unwrap_or(sans);
-            let runs = spans(&style.text, &chosen, fonts.system.db());
-            let rich = runs.iter().map(|(t, f)| match f {
-                Some(name) => (*t, attrs.clone().family(Family::Name(name))),
-                None => (*t, attrs.clone()),
-            });
-            buf.set_rich_text(rich, &attrs, Shaping::Advanced, Some(align));
+            spans(&style.text, &chosen, fonts.system.db())
         }
-        None => buf.set_text(&style.text, &attrs, Shaping::Advanced, Some(align)),
+        None => vec![(0, style.text.len(), None)],
+    };
+    let explicit = fonts.sans.is_some();
+    let mut pieces: Vec<(usize, usize, Option<&'static str>, bool)> = Vec::new();
+    for (a, b, f) in runs {
+        let mut at = a;
+        let mut marks: Vec<(usize, usize)> =
+            cuts.iter().filter(|(x, y)| *x < b && *y > a).map(|(x, y)| ((*x).max(a), (*y).min(b))).collect();
+        marks.sort();
+        for (x, y) in marks {
+            if x > at {
+                pieces.push((at, x, f, false));
+            }
+            pieces.push((x, y, f, true));
+            at = y;
+        }
+        if at < b {
+            pieces.push((at, b, f, false));
+        }
     }
+    let skipped = Color::rgb(SKIP.0, SKIP.1, SKIP.2);
+    let rich = pieces.iter().map(|(a, b, f, left_out)| {
+        let mut at = attrs.clone();
+        if explicit && let Some(name) = f {
+            at = at.family(Family::Name(name));
+        }
+        if *left_out {
+            at = at.color(skipped);
+        }
+        (&style.text[*a..*b], at)
+    });
+    buf.set_rich_text(rich, &attrs, Shaping::Advanced, Some(align));
     buf.shape_until_scroll(&mut fonts.system, false);
     // what the lines cover (alignment moves them inside the wrapping width)
     let (mut left, mut right, mut bottom) = (f32::MAX, 0.0f32, 0.0f32);
+    let mut found: Vec<Option<WordBox>> = vec![None; ranges.len()];
     for run in buf.layout_runs() {
         for g in run.glyphs {
             left = left.min(g.x);
             right = right.max(g.x + g.w);
+            if let Some(i) = ranges.iter().position(|(a, b)| g.start >= *a && g.start < *b) {
+                let w =
+                    found[i].get_or_insert(WordBox { x0: g.x, x1: g.x + g.w, top: run.line_top, h: run.line_height });
+                w.x0 = w.x0.min(g.x);
+                w.x1 = w.x1.max(g.x + g.w);
+            }
         }
         bottom = bottom.max(run.line_top + run.line_height);
     }
@@ -172,7 +225,15 @@ fn layout(style: &TextStyle, mut each: impl FnMut(i32, i32, u8, Option<u32>)) ->
         return (0.0, 0.0);
     }
     let dx = left.floor() as i32;
+    boxes.clear();
+    boxes.extend(found.into_iter().map(|w| {
+        let w = w.unwrap_or(WordBox { x0: 0.0, x1: 0.0, top: 0.0, h: 0.0 });
+        WordBox { x0: w.x0 - dx as f32, x1: w.x1 - dx as f32, ..w }
+    }));
     buf.draw(&mut fonts.system, &mut fonts.cache, Color::rgb(PLAIN.0, PLAIN.1, PLAIN.2), |x, y, w, h, c| {
+        if (c.r(), c.g(), c.b()) == SKIP {
+            return;
+        }
         let own =
             ((c.r(), c.g(), c.b()) != PLAIN).then(|| ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32);
         for yy in y..y + h as i32 {
@@ -186,22 +247,117 @@ fn layout(style: &TextStyle, mut each: impl FnMut(i32, i32, u8, Option<u32>)) ->
 
 /// Text as a picture: its words, an outline and a box behind them if the style asks.
 pub fn text(style: &TextStyle) -> Raster {
+    text_with(style, None)
+}
+
+/// A caption with its spoken word drawn as `hl` says (colour, a box behind it, larger); the
+/// picture is the size of the plain caption's, whichever word it is.
+pub fn text_highlighted(
+    style: &TextStyle,
+    hl: &crate::highlight::WordHighlight,
+    a: crate::highlight::Active,
+) -> Raster {
+    text_with(style, Some((hl, a)))
+}
+
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 255) as f32, ((b >> s) & 255) as f32);
+        (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+fn luma(c: u32) -> f32 {
+    (0.299 * ((c >> 16) & 255) as f32 + 0.587 * ((c >> 8) & 255) as f32 + 0.114 * (c & 255) as f32) / 255.0
+}
+
+fn text_with(style: &TextStyle, hl: Option<(&crate::highlight::WordHighlight, crate::highlight::Active)>) -> Raster {
+    let words: Vec<(usize, usize)> = crate::highlight::word_ranges(&style.text);
+    // the words drawn apart: the spoken one, and the one the highlight is leaving
+    let apart: Vec<usize> = hl.map(|(_, a)| std::iter::once(a.idx).chain(a.prev).collect()).unwrap_or_default();
     let mut cover: Vec<(i32, i32, u8, Option<u32>)> = Vec::new();
-    let (w, h) = layout(style, |x, y, a, own| {
+    let mut boxes: Vec<WordBox> = Vec::new();
+    let (w, h) = layout_words(style, &apart, &mut boxes, |x, y, a, own| {
         if a > 0 {
             cover.push((x, y, a, own));
         }
     });
     let pad = if style.background.is_some() { style.size * 0.35 } else { style.size * 0.12 };
-    let (cw, ch) = ((w + 2.0 * pad).ceil().max(2.0) as u32, (h + 2.0 * pad).ceil().max(2.0) as u32);
+    // room around for a larger word and a box behind one
+    let (ex, ey) = match hl {
+        Some((hl, _)) => {
+            let grow = hl.scale.unwrap_or(1.0).max(1.0) - 1.0;
+            let widest = boxes.iter().map(|b| b.x1 - b.x0).fold(0.0f32, f32::max);
+            let (bx, by) = if hl.box_colour.is_some() { (style.size * 0.2, style.size * 0.1) } else { (0.0, 0.0) };
+            (
+                (widest * grow / 2.0 + style.size * 0.06 * grow + bx - pad).max(0.0).ceil(),
+                (style.size * 1.2 * grow / 2.0 + by - pad).max(0.0).ceil(),
+            )
+        }
+        None => (0.0, 0.0),
+    };
+    let (bw, bh) = ((w + 2.0 * pad).ceil().max(2.0) as u32, (h + 2.0 * pad).ceil().max(2.0) as u32);
+    let (cw, ch) = (bw + 2 * ex as u32, bh + 2 * ey as u32);
     let Some(mut pm) = Pixmap::new(cw, ch) else { return Raster { rgba: vec![0; 16], size: (2, 2) } };
     if let Some((bg, alpha)) = style.background
-        && let Some(path) = rounded(0.0, 0.0, cw as f32, ch as f32, style.size * 0.25)
+        && let Some(path) = rounded(ex, ey, bw as f32, bh as f32, style.size * 0.25)
     {
         pm.fill_path(&path, &paint(bg, alpha), FillRule::Winding, Transform::identity(), None);
     }
     let (pw, ph) = (cw as i32, ch as i32);
-    let off = pad.round() as i32;
+    let off = (pad.round() as i32 + ex as i32, pad.round() as i32 + ey as i32);
+    if let Some((hl, a)) = hl {
+        let ease = a.progress();
+        // the box behind the spoken word, sliding on from the word before
+        if let (Some(colour), Some(cur)) = (hl.box_colour, boxes.get(a.idx)) {
+            let rect = |b: &WordBox| {
+                (
+                    b.x0 - style.size * 0.18,
+                    b.top + style.size * 0.04,
+                    b.x1 - b.x0 + style.size * 0.36,
+                    b.h - style.size * 0.08,
+                )
+            };
+            let (mut x, mut y, mut rw, mut rh) = rect(cur);
+            if let Some(prev) = a.prev.and_then(|p| boxes.get(p)) {
+                let (px, py, pw_, ph_) = rect(prev);
+                let l = |p: f32, c: f32| p + (c - p) * ease;
+                (x, y, rw, rh) = (l(px, x), l(py, y), l(pw_, rw), l(ph_, rh));
+            }
+            if let Some(path) = rounded(x + off.0 as f32, y + off.1 as f32, rw, rh, style.size * 0.2) {
+                pm.fill_path(&path, &paint(colour, 1.0), FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        // each word drawn apart, centred where it sat
+        for (i, strength) in std::iter::once((a.idx, ease)).chain(a.prev.map(|p| (p, 1.0 - ease))) {
+            let (Some(b), Some((r0, r1))) = (boxes.get(i), words.get(i)) else { continue };
+            let colour = match (hl.colour, hl.box_colour) {
+                (Some(c), _) => mix(style.color, c, strength),
+                (None, Some(bc)) => mix(style.color, if luma(bc) > 0.55 { 0x000000 } else { 0xFFFFFF }, strength),
+                (None, None) => style.color,
+            };
+            let scale = 1.0 + (hl.scale.unwrap_or(1.0).max(1.0) - 1.0) * strength;
+            let one = TextStyle {
+                text: style.text[*r0..*r1].to_string(),
+                size: style.size * scale,
+                width: 100_000.0,
+                align: 0,
+                background: None,
+                outline: None,
+                ..style.clone()
+            };
+            let mut mine: Vec<(i32, i32, u8, Option<u32>)> = Vec::new();
+            let (sw, sh) = layout(&one, |x, y, al, own| {
+                if al > 0 {
+                    mine.push((x, y, al, own));
+                }
+            });
+            let (cx, cy) = ((b.x0 + b.x1) / 2.0, b.top + b.h / 2.0);
+            let (ox, oy) = ((cx - sw / 2.0).round() as i32, (cy - sh / 2.0).round() as i32);
+            cover.extend(mine.into_iter().map(|(x, y, al, own)| (x + ox, y + oy, al, Some(own.unwrap_or(colour)))));
+        }
+    }
     let data = pm.data_mut();
     let mut put = |x: i32, y: i32, rgb: u32, a: u8| {
         if x < 0 || y < 0 || x >= pw || y >= ph || a == 0 {
@@ -219,12 +375,12 @@ pub fn text(style: &TextStyle) -> Raster {
         let r = (style.size * 0.06).max(1.5) as i32;
         for (x, y, a, _) in &cover {
             for (dx, dy) in [(-r, 0), (r, 0), (0, -r), (0, r), (-r, -r), (r, r), (-r, r), (r, -r)] {
-                put(x + off + dx, y + off + dy, o, *a);
+                put(x + off.0 + dx, y + off.1 + dy, o, *a);
             }
         }
     }
     for (x, y, a, own) in &cover {
-        put(x + off, y + off, own.unwrap_or(style.color), *a);
+        put(x + off.0, y + off.1, own.unwrap_or(style.color), *a);
     }
     Raster { rgba: pm.data().to_vec(), size: (cw, ch) }
 }
@@ -283,6 +439,26 @@ impl Cache {
             Content::Shape(s) => shape(s),
         };
         // a few hundred at most: drop the lot when it grows (cheap to make again)
+        if self.made.len() > 400 {
+            self.made.clear();
+        }
+        self.made.insert(key, r.clone());
+        r
+    }
+
+    /// A caption's picture with its spoken word highlighted.
+    pub fn get_highlighted(
+        &mut self,
+        style: &TextStyle,
+        hl: &crate::highlight::WordHighlight,
+        a: crate::highlight::Active,
+    ) -> Raster {
+        let key =
+            format!("{}|{:?}|{}|{:?}|{}", serde_json::to_string(style).unwrap_or_default(), hl, a.idx, a.prev, a.step);
+        if let Some(r) = self.made.get(&key) {
+            return r.clone();
+        }
+        let r = text_highlighted(style, hl, a);
         if self.made.len() > 400 {
             self.made.clear();
         }

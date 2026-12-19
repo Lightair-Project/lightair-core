@@ -29,6 +29,7 @@ pub mod frames;
 pub mod fx;
 pub mod generate;
 pub mod grade;
+pub mod highlight;
 pub mod keys;
 pub mod loudness;
 pub mod mask;

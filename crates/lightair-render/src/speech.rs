@@ -304,6 +304,30 @@ pub fn caption_lines(t: &Transcript, max_chars: usize) -> Vec<(u64, u64, String)
     )
 }
 
+/// Captions with their words' timings: each line (start, end, text, words' (start, end)), one
+/// timing for each whitespace-separated word of the text.
+pub fn caption_lines_timed(t: &Transcript, max_chars: usize) -> Vec<crate::highlight::TimedLine> {
+    let kept: Vec<&Word> = t.words.iter().filter(|w| !is_filler(&w.text, &t.language)).collect();
+    let mut out: Vec<crate::highlight::TimedLine> = Vec::new();
+    for (a, b, text) in lines(kept.iter().map(|w| (w.start_ms, w.end_ms, w.text.as_str())), max_chars) {
+        out.push((a, b, text, Vec::new()));
+    }
+    // the words go to the lines in order, by their pieces
+    let mut it = kept.iter();
+    for line in &mut out {
+        let n = line.2.split_whitespace().count();
+        while line.3.len() < n {
+            let Some(w) = it.next() else { break };
+            for _ in w.text.split_whitespace() {
+                if line.3.len() < n {
+                    line.3.push((w.start_ms, w.end_ms));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Subtitles (SubRip) for the result: the transcript's words through the edit's cuts and speed,
 /// in lines of up to `max_chars`, a line ending at a pause or after 3 seconds.
 pub fn srt(edit: &Edit, t: &Transcript, max_chars: usize) -> String {
