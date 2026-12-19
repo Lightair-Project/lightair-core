@@ -10,6 +10,7 @@ pub mod document;
 pub mod hierarchy;
 pub mod kinds;
 pub mod model;
+pub mod nested;
 pub mod screen_layouts;
 pub mod templates;
 

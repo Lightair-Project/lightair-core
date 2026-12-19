@@ -286,6 +286,133 @@ fn effects_of(source: &Value, report: &mut ImportReport) -> Vec<Effect> {
     out
 }
 
+/// What converting a scene's items needs from the import around it.
+struct Items<'a> {
+    inputs: &'a HashMap<String, (Id, String, Value)>,
+    left_out: &'a HashSet<String>,
+    by_name: &'a HashMap<String, String>,
+    source_by_uuid: &'a HashMap<String, &'a Value>,
+    scene_ids: &'a HashMap<String, Id>,
+    primary: &'a Canvas,
+    canvas: (u32, u32),
+    tracked: &'a mut HashSet<Id>,
+    tracks: &'a mut Vec<Command>,
+    report: &'a mut ImportReport,
+    /// The source that shows each scene (made once, the first time one is shown).
+    nested_src: &'a mut HashMap<Id, Id>,
+    /// The scene sources made for this scene.
+    new_sources: Vec<Source>,
+}
+
+impl Items<'_> {
+    /// Adds a scene's (or a group's) items to `scene` under `parent`: inputs as objects, a group
+    /// as an empty holding its items, and another scene as a scene source.
+    fn add(
+        &mut self,
+        items: &[Value],
+        parent: Option<Id>,
+        scene: &mut Scene,
+        scene_name: &str,
+        estimated: &mut Vec<String>,
+        depth: usize,
+    ) {
+        let primary = self.primary;
+        for item in items {
+            let uuid = item["source_uuid"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| item["name"].as_str().and_then(|n| self.by_name.get(n).cloned()))
+                .unwrap_or_default();
+            let Some((input_id, kind, settings)) = self.inputs.get(&uuid) else {
+                if self.left_out.contains(&uuid) {
+                    continue;
+                }
+                let found = self.source_by_uuid.get(&uuid).copied();
+                match found.map(kind_of).as_deref() {
+                    Some("group") if depth < 4 => {
+                        let found = found.expect("found");
+                        let (px, py) = xy(item, "pos");
+                        let (sx, sy) = xy(item, "scale");
+                        let mut layout = Layout::boxed(px, py, 0.0, 0.0);
+                        layout.scale_x = sx;
+                        layout.scale_y = sy;
+                        layout.rotation = item["rot"].as_f64().unwrap_or(0.0) as f32;
+                        let mut group = Object::empty(name_of(item), [(primary.id, (px, py))]);
+                        group.layouts.insert(primary.id, layout);
+                        group.parent = parent;
+                        let id = group.id;
+                        scene.objects.push(group);
+                        let inner = found["settings"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                        self.add(inner, Some(id), scene, scene_name, estimated, depth + 1);
+                        self.report.converted.push(format!("group {}", name_of(found)));
+                    }
+                    Some("scene") => {
+                        let found = found.expect("found");
+                        let Some(target) = self.scene_ids.get(&name_of(found)).copied() else { continue };
+                        let source = match self.nested_src.get(&target) {
+                            Some(s) => *s,
+                            None => {
+                                let src = Source::new(
+                                    name_of(found),
+                                    lightair_model::nested::KIND,
+                                    lightair_model::nested::settings(target),
+                                );
+                                let id = src.id;
+                                self.new_sources.push(src);
+                                self.nested_src.insert(target, id);
+                                id
+                            }
+                        };
+                        let layout = layout_of(item, (self.canvas.0 as f32, self.canvas.1 as f32));
+                        let mut object = Object::new(name_of(item), source, [(primary.id, layout)]);
+                        object.parent = parent;
+                        object.locked = item["locked"].as_bool().unwrap_or(false);
+                        scene.objects.push(object);
+                        self.report.converted.push(format!("{scene_name} › {}: scene shown inside", name_of(item)));
+                    }
+                    _ => self.report.attention.push(format!("{scene_name} › {}: not found; skipped", name_of(item))),
+                }
+                continue;
+            };
+            if is_audio_only(kind) {
+                if self.tracked.insert(*input_id) {
+                    let src = self.source_by_uuid[&uuid];
+                    let mut track = Track::new(name_of(src), *input_id);
+                    track.volume_db = volume_db(src["volume"].as_f64().unwrap_or(1.0));
+                    track.muted = src["muted"].as_bool().unwrap_or(false);
+                    track.cue = src["monitoring_type"].as_i64().unwrap_or(0) != 0;
+                    self.report.attention.push(format!(
+                        "{}: was audio in scene {scene_name}; it's now a mixer track that plays in every scene",
+                        track.name
+                    ));
+                    self.tracks.push(Command::AddTrack { track, index: None });
+                }
+                continue;
+            }
+            let (size, exact) = source_size(kind, settings, self.canvas);
+            let layout = layout_of(item, size);
+            let guessed = item["bounds_type"].as_i64().unwrap_or(0) == 0 && !exact;
+            if guessed || layout.rotation != 0.0 {
+                estimated.push(name_of(item));
+            }
+            let mut object = Object::new(name_of(item), *input_id, [(primary.id, layout)]);
+            if guessed {
+                self.report.estimated.push(EstimatedObject {
+                    scene: scene.id,
+                    object: object.id,
+                    source: *input_id,
+                    canvas: primary.id,
+                    layout,
+                    item: item.clone(),
+                });
+            }
+            object.locked = item["locked"].as_bool().unwrap_or(false);
+            object.parent = parent;
+            scene.objects.push(object);
+        }
+    }
+}
+
 /// Converts an OBS scene collection into commands that add its scenes, inputs and audio tracks
 /// to `workspace` as one undo step. The workspace's primary canvas is used for geometry.
 pub fn import_obs_collection(json: &str, workspace: &Workspace) -> Result<(Command, ImportReport), ImportError> {
@@ -312,9 +439,6 @@ pub fn import_obs_collection(json: &str, workspace: &Workspace) -> Result<(Comma
             continue;
         }
         if kind == "group" {
-            report
-                .attention
-                .push(format!("group {}: groups arrive in a later version; its objects were skipped", name_of(s)));
             continue;
         }
         let mut input = portable(Source::new(name_of(s), kind.clone(), s["settings"].clone()));
@@ -336,7 +460,9 @@ pub fn import_obs_collection(json: &str, workspace: &Workspace) -> Result<(Comma
         .as_array()
         .map(|a| a.iter().map(name_of).collect())
         .unwrap_or_else(|| sources.iter().filter(|s| kind_of(s) == "scene").map(name_of).collect());
-    let mut scene_ids: HashMap<String, Id> = HashMap::new();
+    // (every scene's id first: a scene can show a scene that comes after it)
+    let scene_ids: HashMap<String, Id> = order.iter().map(|n| (n.clone(), Id::new())).collect();
+    let mut nested_src: HashMap<Id, Id> = HashMap::new();
     let mut tracks = Vec::new();
     let mut taken: HashSet<String> = workspace.scenes.iter().map(|s| s.name.clone()).collect();
     for scene_name in &order {
@@ -350,65 +476,38 @@ pub fn import_obs_collection(json: &str, workspace: &Workspace) -> Result<(Comma
         }
         taken.insert(name.clone());
         let mut scene = Scene::new(name);
+        scene.id = scene_ids[scene_name];
         let mut estimated = Vec::new();
-        for item in src["settings"]["items"].as_array().into_iter().flatten() {
-            let uuid = item["source_uuid"]
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| item["name"].as_str().and_then(|n| by_name.get(n).cloned()))
-                .unwrap_or_default();
-            let Some((input_id, kind, settings)) = inputs.get(&uuid) else {
-                if left_out.contains(&uuid) {
-                    continue;
-                }
-                report.attention.push(format!(
-                    "{scene_name} › {}: nested scenes and groups arrive in a later version; skipped",
-                    name_of(item)
-                ));
-                continue;
-            };
-            if is_audio_only(kind) {
-                if tracked.insert(*input_id) {
-                    let src = source_by_uuid[&uuid];
-                    let mut track = Track::new(name_of(src), *input_id);
-                    track.volume_db = volume_db(src["volume"].as_f64().unwrap_or(1.0));
-                    track.muted = src["muted"].as_bool().unwrap_or(false);
-                    track.cue = src["monitoring_type"].as_i64().unwrap_or(0) != 0;
-                    report.attention.push(format!(
-                        "{}: was audio in scene {scene_name}; it's now a mixer track that plays in every scene",
-                        track.name
-                    ));
-                    tracks.push(Command::AddTrack { track, index: None });
-                }
-                continue;
-            }
-            let (size, exact) = source_size(kind, settings, canvas);
-            let layout = layout_of(item, size);
-            let guessed = item["bounds_type"].as_i64().unwrap_or(0) == 0 && !exact;
-            if guessed || layout.rotation != 0.0 {
-                estimated.push(name_of(item));
-            }
-            let mut object = Object::new(name_of(item), *input_id, [(primary.id, layout)]);
-            if guessed {
-                report.estimated.push(EstimatedObject {
-                    scene: scene.id,
-                    object: object.id,
-                    source: *input_id,
-                    canvas: primary.id,
-                    layout,
-                    item: item.clone(),
-                });
-            }
-            object.locked = item["locked"].as_bool().unwrap_or(false);
-            scene.objects.push(object);
-        }
+        let mut items = Items {
+            inputs: &inputs,
+            left_out: &left_out,
+            by_name: &by_name,
+            source_by_uuid: &source_by_uuid,
+            scene_ids: &scene_ids,
+            primary: &primary,
+            canvas,
+            tracked: &mut tracked,
+            tracks: &mut tracks,
+            report: &mut report,
+            nested_src: &mut nested_src,
+            new_sources: Vec::new(),
+        };
+        items.add(
+            src["settings"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+            None,
+            &mut scene,
+            scene_name,
+            &mut estimated,
+            0,
+        );
+        let new_sources = items.new_sources;
+        commands.extend(new_sources.into_iter().map(|source| Command::AddSource { source }));
         if !estimated.is_empty() {
             report.attention.push(format!(
                 "{scene_name}: sizes estimated for {} (OBS doesn't save source sizes); corrected once the sources start",
                 estimated.join(", ")
             ));
         }
-        scene_ids.insert(scene_name.clone(), scene.id);
         report.converted.push(format!("scene {scene_name}"));
         commands.push(Command::AddScene { scene, index: None });
     }
