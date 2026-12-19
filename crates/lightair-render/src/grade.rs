@@ -1,6 +1,7 @@
 //! Colour grading as colourists do it: three wheels (lift for the shadows, gamma for the
 //! midtones, gain for the highlights), each a colour push and a master, then curves (a master
 //! curve and one per channel) through points, smooth and never folding back (monotone cubic).
+//! An offset wheel shifts the whole picture; temperature, tint and contrast sit beside them.
 //! The curves are baked into a 256-step table the compositor reads.
 
 use serde::{Deserialize, Serialize};
@@ -49,8 +50,9 @@ impl Curves {
     }
 }
 
-/// A clip's grade: the wheels, then the curves. Wheels keyable as `grade.lift.r|g|b|master`,
-/// `grade.gamma.…`, `grade.gain.…`.
+/// A clip's grade: the wheels, temperature, tint and contrast, then the curves. Keyable as
+/// `grade.lift.r|g|b|master`, `grade.gamma.…`, `grade.gain.…`, `grade.offset.…`, and
+/// `grade.temperature|tint|contrast` (each about −1..1).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Grade {
     #[serde(default, skip_serializing_if = "Wheel::is_zero")]
@@ -59,21 +61,57 @@ pub struct Grade {
     pub gamma: Wheel,
     #[serde(default, skip_serializing_if = "Wheel::is_zero")]
     pub gain: Wheel,
+    /// Shifts the whole picture's colour (and with its master, brightness) at once.
+    #[serde(default, skip_serializing_if = "Wheel::is_zero")]
+    pub offset: Wheel,
+    /// Cooler (negative) to warmer (positive).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub temperature: f32,
+    /// Towards green (negative) or magenta (positive).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tint: f32,
+    /// Darks darker and lights lighter (positive) around middle grey.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub contrast: f32,
     #[serde(default, skip_serializing_if = "Curves::is_none")]
     pub curves: Curves,
 }
 
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Middle grey in the space the wheels work in.
+pub const PIVOT: f32 = 0.435;
+
 impl Grade {
     pub fn is_none(&self) -> bool {
-        self.lift.is_zero() && self.gamma.is_zero() && self.gain.is_zero() && self.curves.is_none()
+        self.lift.is_zero()
+            && self.gamma.is_zero()
+            && self.gain.is_zero()
+            && self.offset.is_zero()
+            && self.temperature == 0.0
+            && self.tint == 0.0
+            && self.contrast == 0.0
+            && self.curves.is_none()
     }
 
-    /// A channel value (0..1) through the wheels: lifted (the blacks raised or lowered, white
-    /// held), gained (white scaled, black held), then gamma'd (the middle bent, both ends held).
+    /// Each channel's gain from temperature (red against blue) and tint (green against magenta).
+    pub fn balance(&self) -> [f32; 3] {
+        let (t, m) = (self.temperature * 0.2, self.tint * 0.2);
+        [(1.0 + t) * (1.0 + m * 0.5), 1.0 - m, (1.0 - t) * (1.0 + m * 0.5)]
+    }
+
+    /// A channel value (0..1) through the grade: offset, temperature and tint, then lifted (the
+    /// blacks raised or lowered, white held), gained (white scaled, black held), gamma'd (the
+    /// middle bent, both ends held), and last contrast around middle grey. The compositor's
+    /// shader does the same.
     pub fn wheels(&self, c: usize, v: f32) -> f32 {
         let (l, g, gm) = (self.lift.channels()[c], self.gain.channels()[c], self.gamma.channels()[c]);
+        let v = (v + self.offset.channels()[c]) * self.balance()[c];
         let v = v * (1.0 + g) + l * (1.0 - v);
-        v.max(0.0).powf(1.0 / (1.0 + gm).max(0.1))
+        let v = v.max(0.0).powf(1.0 / (1.0 + gm).max(0.1));
+        (v - PIVOT) * (1.0 + self.contrast) + PIVOT
     }
 }
 

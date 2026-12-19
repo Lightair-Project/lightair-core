@@ -22,7 +22,7 @@ pub const BACKDROPS: &[([u32; 3], f32)] = &[
 ];
 
 /// Floats in the shader's uniform block (`U`).
-const U_LEN: usize = 96;
+const U_LEN: usize = 100;
 
 /// One draw: its uniforms, the texture it samples, its mask (by [`crate::mask::MaskImage::id`])
 /// and its curves (by [`crate::grade::CurveTable::id`]).
@@ -59,7 +59,10 @@ struct U {
     g_lift: vec4<f32>,
     g_gamma: vec4<f32>,
     g_gain: vec4<f32>,
+    // x: graded, y: through curves; z: temperature, w: tint
     g_info: vec4<f32>,
+    // the offset wheel (each channel's amount) and w: contrast
+    g_offset: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -319,9 +322,13 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         rgb *= 1.0 - u.c1.x * smoothstep(0.3, 1.0, edge);
         // the grade: lift, gain, gamma, then the curves
         if (u.g_info.x > 0.5) {
-            let g = clamp(rgb, vec3(0.0), vec3(1.0));
+            let t = u.g_info.z * 0.2;
+            let m = u.g_info.w * 0.2;
+            let balance = vec3((1.0 + t) * (1.0 + m * 0.5), 1.0 - m, (1.0 - t) * (1.0 + m * 0.5));
+            let g = (clamp(rgb, vec3(0.0), vec3(1.0)) + u.g_offset.xyz) * balance;
             let lifted = g * (vec3(1.0) + u.g_gain.xyz) + u.g_lift.xyz * (vec3(1.0) - g);
             rgb = pow(max(lifted, vec3(0.0)), vec3(1.0) / max(vec3(1.0) + u.g_gamma.xyz, vec3(0.1)));
+            rgb = (rgb - vec3(0.435)) * (1.0 + u.g_offset.w) + vec3(0.435);
         }
         if (u.g_info.y > 0.5) {
             let at = (clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5)) / 256.0;
@@ -1411,6 +1418,10 @@ impl Compositor {
                     u[84..87].copy_from_slice(&g.gamma.channels());
                     u[88..91].copy_from_slice(&g.gain.channels());
                     u[92] = 1.0;
+                    u[94] = g.temperature;
+                    u[95] = g.tint;
+                    u[96..99].copy_from_slice(&g.offset.channels());
+                    u[99] = g.contrast;
                 }
                 if l.curves.is_some() && !l.premultiplied {
                     u[93] = 1.0;
