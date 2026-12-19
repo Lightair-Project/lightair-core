@@ -97,6 +97,29 @@ impl Sequence {
     /// Takes away what track `t` has between `a` and `b` (clips across an edge cut there; the
     /// gap stays). Whether anything went. A locked track is left as it is.
     pub fn clear_range(&mut self, t: usize, a: u64, b: u64) -> bool {
+        let mut rights = Vec::new();
+        let any = self.clear_into(t, a, b, &mut rights);
+        self.link_anew(&rights);
+        any
+    }
+
+    /// The clips cut off on the right of a cut, linked anew: those that were linked together
+    /// (a picture and its sound) stay linked with each other, apart from their left halves.
+    fn link_anew(&mut self, rights: &[Id]) {
+        // (a new id for each old link: `Id::default()` is a new one)
+        let mut fresh: std::collections::HashMap<Id, Id> = std::collections::HashMap::new();
+        for id in rights {
+            if let Some(c) = self.clip_mut(*id)
+                && let Some(old) = c.link
+            {
+                c.link = Some(*fresh.entry(old).or_default());
+            }
+        }
+    }
+
+    /// As [`Sequence::clear_range`], the right halves of the cuts added to `rights` (to be
+    /// linked anew together).
+    fn clear_into(&mut self, t: usize, a: u64, b: u64, rights: &mut Vec<Id>) -> bool {
         if b <= a || self.tracks.get(t).is_none_or(|tr| tr.locked) {
             return false;
         }
@@ -108,8 +131,10 @@ impl Sequence {
             // the part from `a` on, then the part up to `b`: that's what goes
             let inner = if a > start { self.split(*id, a) } else { Some(*id) };
             let Some(inner) = inner else { continue };
-            if b < end {
-                self.split(inner, b);
+            if b < end
+                && let Some(right) = self.split(inner, b)
+            {
+                rights.push(right);
             }
             self.remove(inner);
         }
@@ -129,6 +154,7 @@ impl Sequence {
         if len == 0 {
             return;
         }
+        let mut rights = Vec::new();
         for t in 0..self.tracks.len() {
             if self.tracks[t].locked {
                 continue;
@@ -136,12 +162,13 @@ impl Sequence {
             let across: Vec<Id> =
                 self.tracks[t].clips.iter().filter(|c| c.start_ms < at && c.end_ms() > at).map(|c| c.id).collect();
             for id in across {
-                self.split(id, at);
+                rights.extend(self.split(id, at));
             }
             self.shift_track(t, at, len as i64);
             self.tracks[t].sort();
         }
         self.shift_markers(at, len as i64);
+        self.link_anew(&rights);
     }
 
     /// Closes `a..b` on every unlocked track that has nothing there (what's after it moves up),
@@ -163,10 +190,11 @@ impl Sequence {
     /// Lift: takes away `a..b` on the `targets` (track indices), leaving a gap. Whether
     /// anything went.
     pub fn lift(&mut self, a: u64, b: u64, targets: &[usize]) -> bool {
-        let mut any = false;
+        let (mut any, mut rights) = (false, Vec::new());
         for &t in targets {
-            any |= self.clear_range(t, a, b);
+            any |= self.clear_into(t, a, b, &mut rights);
         }
+        self.link_anew(&rights);
         any
     }
 
@@ -288,9 +316,11 @@ impl SeqMut<'_> {
         if len == 0 {
             return Vec::new();
         }
+        let mut rights = Vec::new();
         for t in [patch.video, patch.audio].into_iter().flatten() {
-            self.clear_range(t, at, at + len);
+            self.clear_into(t, at, at + len, &mut rights);
         }
+        self.link_anew(&rights);
         self.put_source(at, src, patch)
     }
 }
