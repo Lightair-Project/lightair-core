@@ -2,6 +2,9 @@
 
 use crate::dsp::Params;
 
+/// The longest sync offset (ms) a track can be delayed by.
+pub const MAX_SYNC_MS: f32 = 1000.0;
+
 /// Identifies tracks, buses, mixes, inputs and effects (the document's ids).
 pub type NodeId = u128;
 
@@ -58,6 +61,9 @@ pub struct Strip {
     pub trim_db: f32,
     /// Polarity.
     pub invert: bool,
+    /// A track's sound held back this many ms (0–[`MAX_SYNC_MS`], clamped) before its
+    /// trim and inserts, to line it up with a late picture.
+    pub delay_ms: f32,
     /// Sum to mono (before the pan).
     pub mono: bool,
     pub inserts: Vec<EffectSpec>,
@@ -66,6 +72,9 @@ pub struct Strip {
     /// −1 (left) .. 1 (right); unity in both sides at the centre.
     pub pan: f32,
     pub mute: bool,
+    /// Solo (listen): while any strip is soloed the cue mix carries only the soloed strips,
+    /// heard after their fader and pan (a soloed strip needs no cue send). Program and the
+    /// other mixes are untouched: solo is for monitoring, never changes what goes on air.
     pub solo: bool,
     pub dest: Dest,
     pub sends: Vec<Send>,
@@ -87,6 +96,7 @@ impl Strip {
             role,
             trim_db: 0.0,
             invert: false,
+            delay_ms: 0.0,
             mono: false,
             inserts: Vec::new(),
             gain_db: 0.0,

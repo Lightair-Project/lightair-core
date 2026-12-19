@@ -656,9 +656,14 @@ pub struct Track {
     /// Sum to mono.
     #[serde(default)]
     pub mono: bool,
-    /// Shift against the video (ms, ±2000).
+    /// The track's sound held back (ms, 0–1,000; a negative value counts as 0) to line up with
+    /// a late picture.
     #[serde(default)]
     pub sync_ms: i32,
+    /// Solo (listen): while any track is soloed the cue (monitor) mix carries only the soloed
+    /// tracks. What goes on air is untouched.
+    #[serde(default)]
+    pub solo: bool,
     /// Where the fader's output goes.
     #[serde(default)]
     pub route: Route,
@@ -692,6 +697,7 @@ impl Track {
             invert: false,
             mono: false,
             sync_ms: 0,
+            solo: false,
             route: Route::Master,
             sends: Vec::new(),
             record: false,

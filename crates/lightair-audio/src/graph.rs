@@ -6,8 +6,11 @@ use std::sync::Arc;
 use crate::dsp::{Ctx, Params, Processor};
 use crate::meter::{LoudnessMeter, Meter};
 use crate::smooth::Smoothed;
-use crate::spec::{Channels, Dest, EffectSpec, GraphSpec, NodeId, Role, Warning};
+use crate::spec::{Channels, Dest, EffectSpec, GraphSpec, MAX_SYNC_MS, NodeId, Role, Warning};
+
+mod sync_delay;
 use crate::{MAX_BLOCK, db_to_gain};
+use sync_delay::SyncDelay;
 
 /// One input's audio for a block: planar channels, each at least `frames` long.
 pub struct InputBlock<'a> {
@@ -106,6 +109,8 @@ enum Source {
 struct StripRt {
     id: NodeId,
     source: Source,
+    /// A track's sync offset (none on buses).
+    delay: Option<SyncDelay>,
     trim: Smoothed,
     mono: bool,
     inserts: Vec<Slot>,
@@ -114,6 +119,8 @@ struct StripRt {
     pan_r: Smoothed,
     out: Out,
     sends: Vec<SendRt>,
+    /// Solo: this strip's post-fader signal into the cue (1 while soloed without a cue send).
+    solo_feed: Smoothed,
     input: Stereo,
     pre: Stereo,
     post: Stereo,
@@ -151,9 +158,11 @@ pub struct Graph {
     cue: Option<usize>,
     /// Program is heard in the cue.
     program_to_cue: bool,
+    /// Gain of everything but soloed strips into the cue: 1, or 0 while any strip is soloed.
+    others_to_cue: Smoothed,
     /// Sidechain keys (mono post-fader signals of strips something listens to).
     keys: Vec<Box<[f32]>>,
-    scratch: [Box<[f32]>; 4],
+    scratch: [Box<[f32]>; 5],
     frames: usize,
     pub(crate) warnings: Vec<Warning>,
 }
@@ -227,6 +236,8 @@ impl Graph {
         bus_order.sort_by_key(|&i| std::cmp::Reverse(depth(spec.strips[i].id)));
         order.extend(bus_order);
 
+        let cue = spec.cue.and_then(|c| spec.mixes.iter().position(|m| m.id == c));
+        let solo_any = cue.is_some() && spec.strips.iter().any(|s| s.solo);
         let strips = order
             .into_iter()
             .map(|i| {
@@ -243,7 +254,12 @@ impl Graph {
                         Some(&mix) => Some(SendRt {
                             mix,
                             mix_id: send.mix,
-                            level: Smoothed::new(db_to_gain(send.level_db), ramp),
+                            // while another strip is soloed, the cue hears none of this one
+                            level: Smoothed::new(
+                                db_to_gain(send.level_db)
+                                    * if solo_any && !s.solo && Some(mix) == cue { 0.0 } else { 1.0 },
+                                ramp,
+                            ),
                             pre: send.pre_fader,
                         }),
                         None => {
@@ -252,7 +268,15 @@ impl Graph {
                         }
                     })
                     .collect();
+                let delay = matches!(s.role, Role::Track { .. }).then(|| {
+                    let max = (sr * MAX_SYNC_MS / 1000.0) as usize;
+                    let want = (s.delay_ms.clamp(0.0, MAX_SYNC_MS) * sr / 1000.0).round() as usize;
+                    SyncDelay::new(max, (sr * 0.02) as usize, want)
+                });
+                let has_cue_send = cue.is_some_and(|c| s.sends.iter().any(|x| x.mix == spec.mixes[c].id));
                 StripRt {
+                    delay,
+                    solo_feed: Smoothed::new(if solo_any && s.solo && !has_cue_send { 1.0 } else { 0.0 }, ramp),
                     id: s.id,
                     source: match &s.role {
                         Role::Track { input, channels } => Source::Track { input: *input, channels: *channels },
@@ -316,10 +340,10 @@ impl Graph {
                 meter(crate::PROGRAM),
             )
         };
-        let cue = spec.cue.and_then(|c| spec.mixes.iter().position(|m| m.id == c));
         Self {
             cue,
             program_to_cue: spec.program.to_cue,
+            others_to_cue: Smoothed::new(if solo_any { 0.0 } else { 1.0 }, ramp),
             sample_rate: sr,
             strips,
             bus_sums: (0..buses.len()).map(|_| Stereo::new()).collect(),
@@ -348,6 +372,10 @@ impl Graph {
         }
         for s in &mut self.strips {
             let Some(o) = old.strips.iter_mut().find(|o| o.id == s.id) else { continue };
+            if let (Some(d), Some(od)) = (&mut s.delay, &mut o.delay) {
+                d.continue_from(od);
+            }
+            s.solo_feed.continue_from(&o.solo_feed);
             s.trim.continue_from(&o.trim);
             s.fader.continue_from(&o.fader);
             s.pan_l.continue_from(&o.pan_l);
@@ -367,6 +395,7 @@ impl Graph {
             slots(&mut new.inserts, &mut old.inserts);
             std::mem::swap(&mut new.loudness, &mut old.loudness);
         };
+        self.others_to_cue.continue_from(&old.others_to_cue);
         mix(&mut self.program, &mut old.program);
         for m in &mut self.mixes {
             if let Some(o) = old.mixes.iter_mut().find(|o| o.id == m.id) {
@@ -380,7 +409,7 @@ impl Graph {
         let n = frames.min(MAX_BLOCK);
         self.frames = n;
         let sr = self.sample_rate;
-        let Self { strips, bus_sums, mixes, program, keys, scratch, cue, program_to_cue, .. } = self;
+        let Self { strips, bus_sums, mixes, program, keys, scratch, cue, program_to_cue, others_to_cue, .. } = self;
         program.sum.clear(n);
         for m in mixes.iter_mut() {
             m.sum.clear(n);
@@ -388,7 +417,7 @@ impl Graph {
         for b in bus_sums.iter_mut() {
             b.clear(n);
         }
-        let [g0, g1, g2, g3] = scratch;
+        let [g0, g1, g2, g3, g4] = scratch;
         for s in strips.iter_mut() {
             // source
             match &s.source {
@@ -411,6 +440,10 @@ impl Graph {
                     s.pre.l[..n].copy_from_slice(&bus_sums[*b].l[..n]);
                     s.pre.r[..n].copy_from_slice(&bus_sums[*b].r[..n]);
                 }
+            }
+            // sync offset
+            if let Some(d) = &mut s.delay {
+                d.process(&mut s.pre.l[..n], &mut s.pre.r[..n]);
             }
             // trim (and polarity), mono
             s.trim.fill(&mut g0[..n]);
@@ -460,6 +493,13 @@ impl Graph {
                 let src = if send.pre { &s.pre } else { &s.post };
                 add_scaled(&mut mixes[send.mix].sum, &src.l[..n], &src.r[..n], &g1[..n]);
             }
+            // solo: a soloed strip is heard in the cue (after fader and pan)
+            if let Some(c) = *cue
+                && !s.solo_feed.silent()
+            {
+                s.solo_feed.fill(&mut g1[..n]);
+                add_scaled(&mut mixes[c].sum, &s.post.l[..n], &s.post.r[..n], &g1[..n]);
+            }
         }
         let master = |m: &mut MixRt, g: &mut [f32], gl: &mut [f32], gr: &mut [f32]| {
             m.trim.fill(&mut g[..n]);
@@ -485,6 +525,7 @@ impl Graph {
         // which can hear any of them
         let cue = *cue;
         g3[..n].fill(1.0);
+        others_to_cue.fill(&mut g4[..n]);
         for k in 0..mixes.len() {
             if Some(k) == cue {
                 continue;
@@ -501,13 +542,13 @@ impl Graph {
                     let (a, b) = mixes.split_at_mut(k);
                     (&b[0], &mut a[c])
                 };
-                add_scaled(&mut to.sum, &from.sum.l[..n], &from.sum.r[..n], &g3[..n]);
+                add_scaled(&mut to.sum, &from.sum.l[..n], &from.sum.r[..n], &g4[..n]);
             }
         }
         master(program, g0, g1, g2);
         if let Some(c) = cue {
             if *program_to_cue {
-                add_scaled(&mut mixes[c].sum, &program.sum.l[..n], &program.sum.r[..n], &g3[..n]);
+                add_scaled(&mut mixes[c].sum, &program.sum.l[..n], &program.sum.r[..n], &g4[..n]);
             }
             master(&mut mixes[c], g0, g1, g2);
         }

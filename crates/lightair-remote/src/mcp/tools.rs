@@ -321,9 +321,9 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "audio",
         title: "The mixer",
-        description: "levels: each track's level now (peak and RMS in dB, per channel, and whether it clipped); update: a track's pan (-1 left to 1 right), trim_db, mono, invert, sync_ms (delay) and cue (heard in the monitor mix); add_input: adds a microphone (`device` from list_capture_targets), desktop sound or an app's sound (`app`) as a new track. Volume and mute are set_audio; EQ, compressor and limiter are effects on the track.",
+        description: "levels: each track's level now (peak and RMS in dB, per channel, and whether it clipped); update: a track's pan (-1 left to 1 right), trim_db, mono, invert, sync_ms (delay, 0–1000), solo (only soloed tracks are heard in the monitor mix) and cue (heard in the monitor mix); add_input: adds a microphone (`device` from list_capture_targets), desktop sound or an app's sound (`app`) as a new track. Volume and mute are set_audio; EQ, compressor and limiter are effects on the track.",
         actions: &[("levels", "audio.levels", ""), ("update", "audio.update", ""), ("add_input", "audio.add", "")],
-        properties: r#"{"track": {"type": "string", "description": "update: track id or name, or its source's"}, "pan": {"type": "number"}, "trim_db": {"type": "number"}, "mono": {"type": "boolean"}, "invert": {"type": "boolean"}, "sync_ms": {"type": "integer"}, "cue": {"type": "boolean"}, "kind": {"type": "string", "enum": ["microphone", "desktop", "app"], "description": "add_input"}, "device": {"type": "string"}, "app": {"type": "string"}, "name": {"type": "string"}}"#,
+        properties: r#"{"track": {"type": "string", "description": "update: track id or name, or its source's"}, "pan": {"type": "number"}, "trim_db": {"type": "number"}, "mono": {"type": "boolean"}, "invert": {"type": "boolean"}, "sync_ms": {"type": "integer"}, "solo": {"type": "boolean"}, "cue": {"type": "boolean"}, "kind": {"type": "string", "enum": ["microphone", "desktop", "app"], "description": "add_input"}, "device": {"type": "string"}, "app": {"type": "string"}, "name": {"type": "string"}}"#,
         ..BASE
     },
     Tool {

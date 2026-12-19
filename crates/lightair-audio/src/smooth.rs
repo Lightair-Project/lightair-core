@@ -27,6 +27,11 @@ impl Smoothed {
         self.step = (self.target - self.current) / self.ramp as f32;
     }
 
+    /// Settled at zero (nothing to add).
+    pub fn silent(&self) -> bool {
+        self.settled() && self.current == 0.0
+    }
+
     pub fn settled(&self) -> bool {
         self.current == self.target
     }
