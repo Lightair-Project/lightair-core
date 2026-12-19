@@ -8,9 +8,15 @@ use crate::meter::{LoudnessMeter, Meter};
 use crate::smooth::Smoothed;
 use crate::spec::{Channels, Dest, EffectSpec, GraphSpec, MAX_SYNC_MS, NodeId, Role, Warning};
 
+mod pdc;
 mod sync_delay;
 use crate::{MAX_BLOCK, db_to_gain};
+use pdc::Line;
 use sync_delay::SyncDelay;
+
+/// The smallest delay-compensation ring (frames): 170 ms at 48 kHz, room for voice isolation's
+/// and most plugins' latency without a new ring (and its gap) on every change.
+const PDC_LINE: usize = 8_192;
 
 /// One input's audio for a block: planar channels, each at least `frames` long.
 pub struct InputBlock<'a> {
@@ -63,6 +69,18 @@ impl Stereo {
     }
 }
 
+/// `line`'s latest block as `tap` delays it, into `dl`, through the fader and pan gains when
+/// given (a path after the fader).
+fn delayed(line: &Line, tap: &mut pdc::Tap, n: usize, dl: &mut Stereo, post: Option<(&[f32], &[f32], &[f32])>) {
+    line.read(tap, n, &mut dl.l, &mut dl.r);
+    if let Some((g, gl, gr)) = post {
+        for i in 0..n {
+            dl.l[i] *= g[i] * gl[i];
+            dl.r[i] *= g[i] * gr[i];
+        }
+    }
+}
+
 fn add_scaled(dst: &mut Stereo, src_l: &[f32], src_r: &[f32], gain: &[f32]) {
     let n = src_l.len();
     for i in 0..n {
@@ -99,6 +117,8 @@ struct SendRt {
     mix_id: NodeId,
     level: Smoothed,
     pre: bool,
+    /// Delay compensation on this path.
+    tap: pdc::Tap,
 }
 
 enum Source {
@@ -127,6 +147,14 @@ struct StripRt {
     meter: Arc<Meter>,
     /// Others duck from this strip: its signal is published here each block.
     key_out: Option<usize>,
+    /// Delay compensation: its signal after the inserts, kept for the paths that must wait for
+    /// slower ones (to its output, and to the cue when soloed).
+    line: Line,
+    out_tap: pdc::Tap,
+    solo_tap: pdc::Tap,
+    /// Latency (frames) of the sound arriving at it, and leaving its inserts.
+    lat_in: usize,
+    lat_out: usize,
 }
 
 struct MixRt {
@@ -145,6 +173,13 @@ struct MixRt {
     sum: Stereo,
     meter: Arc<Meter>,
     loudness: LoudnessMeter,
+    /// Delay compensation on its way into Program and the cue.
+    line: Line,
+    prog_tap: pdc::Tap,
+    cue_tap: pdc::Tap,
+    /// Latency (frames) of the sound arriving at it (the slowest path), and leaving it.
+    lat_in: usize,
+    lat_out: usize,
 }
 
 /// The mixer, ready to process. Made by [`crate::Engine`].
@@ -163,6 +198,12 @@ pub struct Graph {
     /// Sidechain keys (mono post-fader signals of strips something listens to).
     keys: Vec<Box<[f32]>>,
     scratch: [Box<[f32]>; 5],
+    /// A delayed path's block.
+    dl: Stereo,
+    /// Each bus's arrival latency, worked out each block.
+    bus_in: Vec<usize>,
+    /// The latency of what the outputs take: the slowest of Program and the mixes (frames).
+    latency: usize,
     frames: usize,
     pub(crate) warnings: Vec<Warning>,
 }
@@ -261,6 +302,7 @@ impl Graph {
                                 ramp,
                             ),
                             pre: send.pre_fader,
+                            tap: pdc::Tap::default(),
                         }),
                         None => {
                             warnings.push(Warning::BadSend { strip: s.id, mix: send.mix });
@@ -299,6 +341,11 @@ impl Graph {
                     post: Stereo::new(),
                     meter: meter(s.id),
                     key_out: keys.get(&s.id).copied(),
+                    line: Line::default(),
+                    out_tap: pdc::Tap::default(),
+                    solo_tap: pdc::Tap::default(),
+                    lat_in: 0,
+                    lat_out: 0,
                 }
             })
             .collect();
@@ -314,6 +361,11 @@ impl Graph {
             sum: Stereo::new(),
             meter,
             loudness: LoudnessMeter::new(sample_rate),
+            line: Line::default(),
+            prog_tap: pdc::Tap::default(),
+            cue_tap: pdc::Tap::default(),
+            lat_in: 0,
+            lat_out: 0,
         };
         let mixes = spec
             .mixes
@@ -340,7 +392,8 @@ impl Graph {
                 meter(crate::PROGRAM),
             )
         };
-        Self {
+        let bus_count = buses.len();
+        let mut graph = Self {
             cue,
             program_to_cue: spec.program.to_cue,
             others_to_cue: Smoothed::new(if solo_any { 0.0 } else { 1.0 }, ramp),
@@ -351,9 +404,119 @@ impl Graph {
             program,
             keys: (0..keys.len()).map(|_| vec![0.0; MAX_BLOCK].into_boxed_slice()).collect(),
             scratch: std::array::from_fn(|_| vec![0.0; MAX_BLOCK].into_boxed_slice()),
+            dl: Stereo::new(),
+            bus_in: vec![0; bus_count],
+            latency: 0,
             frames: 0,
             warnings,
+        };
+        // delay compensation: each path's delay as the effects report their latency now, and a
+        // ring for whatever must wait (settled at once: nothing to fade from in a new graph)
+        graph.plan();
+        let ring =
+            |most: usize| if most == 0 { Line::default() } else { Line::new((most + MAX_BLOCK + 1).max(PDC_LINE)) };
+        for s in &mut graph.strips {
+            let most =
+                s.sends.iter().map(|x| x.tap.delay()).chain([s.out_tap.delay(), s.solo_tap.delay()]).max().unwrap_or(0);
+            s.line = ring(most);
+            s.out_tap = pdc::Tap::at(s.out_tap.delay());
+            s.solo_tap = pdc::Tap::at(s.solo_tap.delay());
+            for x in &mut s.sends {
+                x.tap = pdc::Tap::at(x.tap.delay());
+            }
         }
+        for m in graph.mixes.iter_mut().chain(std::iter::once(&mut graph.program)) {
+            m.line = ring(m.prog_tap.delay().max(m.cue_tap.delay()));
+            m.prog_tap = pdc::Tap::at(m.prog_tap.delay());
+            m.cue_tap = pdc::Tap::at(m.cue_tap.delay());
+        }
+        graph
+    }
+
+    /// Delay compensation: works out the latency the effects add along every path (from their
+    /// own reports, so a plugin that changes its latency is followed) and sets each path's
+    /// delay so everything summed together arrives aligned: tracks into a bus, Program and the
+    /// mixes; buses, mixes (effects returns) and Program into theirs and into the cue. Cheap:
+    /// runs every block.
+    fn plan(&mut self) {
+        let Self { strips, bus_sums: _, mixes, program, cue, program_to_cue, bus_in, latency, .. } = self;
+        let inserts = |slots: &[Slot]| slots.iter().filter(|e| e.enabled).map(|e| e.proc.latency()).sum::<usize>();
+        bus_in.fill(0);
+        for s in strips.iter_mut() {
+            s.lat_in = match s.source {
+                Source::Track { .. } => 0,
+                Source::Bus(b) => bus_in[b],
+            };
+            s.lat_out = s.lat_in + inserts(&s.inserts);
+            if let Out::Bus(b) = s.out {
+                bus_in[b] = bus_in[b].max(s.lat_out);
+            }
+        }
+        // what arrives at each mix: sends (and soloed strips, into the cue)
+        for (k, m) in mixes.iter_mut().enumerate() {
+            m.lat_in = strips
+                .iter()
+                .filter(|s| s.sends.iter().any(|x| x.mix == k) || (Some(k) == *cue && s.solo_feed.target() > 0.0))
+                .map(|s| s.lat_out)
+                .max()
+                .unwrap_or(0);
+        }
+        for (k, m) in mixes.iter_mut().enumerate() {
+            if Some(k) != *cue {
+                m.lat_out = m.lat_in + inserts(&m.inserts);
+            }
+        }
+        program.lat_in = strips
+            .iter()
+            .filter(|s| matches!(s.out, Out::Program))
+            .map(|s| s.lat_out)
+            .chain(mixes.iter().enumerate().filter(|(k, m)| m.to_program && Some(*k) != *cue).map(|(_, m)| m.lat_out))
+            .max()
+            .unwrap_or(0);
+        program.lat_out = program.lat_in + inserts(&program.inserts);
+        let mut cue_in = 0;
+        if let Some(c) = *cue {
+            cue_in = mixes[c].lat_in;
+            for (k, m) in mixes.iter().enumerate() {
+                if k != c && m.to_cue {
+                    cue_in = cue_in.max(m.lat_out);
+                }
+            }
+            if *program_to_cue {
+                cue_in = cue_in.max(program.lat_out);
+            }
+            mixes[c].lat_in = cue_in;
+            mixes[c].lat_out = cue_in + inserts(&mixes[c].inserts);
+        }
+        // each path waits for the slowest into the same sum
+        for s in strips.iter_mut() {
+            let dest = match s.out {
+                Out::Program => program.lat_in,
+                Out::Bus(b) => bus_in[b],
+                Out::Nowhere => s.lat_out,
+            };
+            s.out_tap.set(dest - s.lat_out);
+            for x in &mut s.sends {
+                x.tap.set(mixes[x.mix].lat_in.saturating_sub(s.lat_out));
+            }
+            s.solo_tap.set(if cue.is_some() { cue_in.saturating_sub(s.lat_out) } else { 0 });
+        }
+        for (k, m) in mixes.iter_mut().enumerate() {
+            if Some(k) == *cue {
+                continue;
+            }
+            m.prog_tap.set(if m.to_program { program.lat_in - m.lat_out } else { 0 });
+            m.cue_tap.set(if m.to_cue && cue.is_some() { cue_in.saturating_sub(m.lat_out) } else { 0 });
+        }
+        program.cue_tap.set(if *program_to_cue && cue.is_some() { cue_in.saturating_sub(program.lat_out) } else { 0 });
+        *latency = mixes
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| Some(*k) != *cue)
+            .map(|(_, m)| m.lat_out)
+            .chain([program.lat_out])
+            .max()
+            .unwrap_or(0);
     }
 
     /// Takes over a running graph's state: effect history (same id and kind), levels mid-ramp,
@@ -376,6 +539,9 @@ impl Graph {
                 d.continue_from(od);
             }
             s.solo_feed.continue_from(&o.solo_feed);
+            s.line.continue_from(&mut o.line);
+            s.out_tap.continue_from(&o.out_tap);
+            s.solo_tap.continue_from(&o.solo_tap);
             s.trim.continue_from(&o.trim);
             s.fader.continue_from(&o.fader);
             s.pan_l.continue_from(&o.pan_l);
@@ -383,6 +549,7 @@ impl Graph {
             for send in &mut s.sends {
                 if let Some(os) = o.sends.iter().find(|os| os.mix_id == send.mix_id) {
                     send.level.continue_from(&os.level);
+                    send.tap.continue_from(&os.tap);
                 }
             }
             slots(&mut s.inserts, &mut o.inserts);
@@ -394,6 +561,9 @@ impl Graph {
             new.pan_r.continue_from(&old.pan_r);
             slots(&mut new.inserts, &mut old.inserts);
             std::mem::swap(&mut new.loudness, &mut old.loudness);
+            new.line.continue_from(&mut old.line);
+            new.prog_tap.continue_from(&old.prog_tap);
+            new.cue_tap.continue_from(&old.cue_tap);
         };
         self.others_to_cue.continue_from(&old.others_to_cue);
         mix(&mut self.program, &mut old.program);
@@ -408,8 +578,9 @@ impl Graph {
     pub fn process(&mut self, inputs: &(impl Inputs + ?Sized), frames: usize) {
         let n = frames.min(MAX_BLOCK);
         self.frames = n;
+        self.plan();
         let sr = self.sample_rate;
-        let Self { strips, bus_sums, mixes, program, keys, scratch, cue, program_to_cue, others_to_cue, .. } = self;
+        let Self { strips, bus_sums, mixes, program, keys, scratch, cue, program_to_cue, others_to_cue, dl, .. } = self;
         program.sum.clear(n);
         for m in mixes.iter_mut() {
             m.sum.clear(n);
@@ -481,24 +652,44 @@ impl Graph {
                     *key = (l + r) * 0.5;
                 }
             }
-            // route
+            // route (a path waiting for slower ones reads the signal back delayed)
+            s.line.push(&s.pre.l[..n], &s.pre.r[..n]);
+            let post_gains = Some((&g0[..n], &g1[..n], &g2[..n]));
             g3[..n].fill(1.0);
-            match s.out {
-                Out::Program => add_scaled(&mut program.sum, &s.post.l[..n], &s.post.r[..n], &g3[..n]),
-                Out::Bus(b) => add_scaled(&mut bus_sums[b], &s.post.l[..n], &s.post.r[..n], &g3[..n]),
-                Out::Nowhere => {}
+            let dest = match s.out {
+                Out::Program => Some(&mut program.sum),
+                Out::Bus(b) => Some(&mut bus_sums[b]),
+                Out::Nowhere => None,
+            };
+            if let Some(dest) = dest {
+                if s.out_tap.idle() {
+                    add_scaled(dest, &s.post.l[..n], &s.post.r[..n], &g3[..n]);
+                } else {
+                    delayed(&s.line, &mut s.out_tap, n, dl, post_gains);
+                    add_scaled(dest, &dl.l[..n], &dl.r[..n], &g3[..n]);
+                }
             }
             for send in &mut s.sends {
-                send.level.fill(&mut g1[..n]);
-                let src = if send.pre { &s.pre } else { &s.post };
-                add_scaled(&mut mixes[send.mix].sum, &src.l[..n], &src.r[..n], &g1[..n]);
+                send.level.fill(&mut g4[..n]);
+                if send.tap.idle() {
+                    let src = if send.pre { &s.pre } else { &s.post };
+                    add_scaled(&mut mixes[send.mix].sum, &src.l[..n], &src.r[..n], &g4[..n]);
+                } else {
+                    delayed(&s.line, &mut send.tap, n, dl, if send.pre { None } else { post_gains });
+                    add_scaled(&mut mixes[send.mix].sum, &dl.l[..n], &dl.r[..n], &g4[..n]);
+                }
             }
             // solo: a soloed strip is heard in the cue (after fader and pan)
             if let Some(c) = *cue
                 && !s.solo_feed.silent()
             {
-                s.solo_feed.fill(&mut g1[..n]);
-                add_scaled(&mut mixes[c].sum, &s.post.l[..n], &s.post.r[..n], &g1[..n]);
+                s.solo_feed.fill(&mut g4[..n]);
+                if s.solo_tap.idle() {
+                    add_scaled(&mut mixes[c].sum, &s.post.l[..n], &s.post.r[..n], &g4[..n]);
+                } else {
+                    delayed(&s.line, &mut s.solo_tap, n, dl, post_gains);
+                    add_scaled(&mut mixes[c].sum, &dl.l[..n], &dl.r[..n], &g4[..n]);
+                }
             }
         }
         let master = |m: &mut MixRt, g: &mut [f32], gl: &mut [f32], gr: &mut [f32]| {
@@ -531,24 +722,42 @@ impl Graph {
                 continue;
             }
             master(&mut mixes[k], g0, g1, g2);
-            if mixes[k].to_program {
-                add_scaled(&mut program.sum, &mixes[k].sum.l[..n], &mixes[k].sum.r[..n], &g3[..n]);
+            let m = &mut mixes[k];
+            m.line.push(&m.sum.l[..n], &m.sum.r[..n]);
+            if m.to_program {
+                if m.prog_tap.idle() {
+                    add_scaled(&mut program.sum, &m.sum.l[..n], &m.sum.r[..n], &g3[..n]);
+                } else {
+                    delayed(&m.line, &mut m.prog_tap, n, dl, None);
+                    add_scaled(&mut program.sum, &dl.l[..n], &dl.r[..n], &g3[..n]);
+                }
             }
             if let Some(c) = cue.filter(|_| mixes[k].to_cue) {
                 let (from, to) = if k < c {
                     let (a, b) = mixes.split_at_mut(c);
-                    (&a[k], &mut b[0])
+                    (&mut a[k], &mut b[0])
                 } else {
                     let (a, b) = mixes.split_at_mut(k);
-                    (&b[0], &mut a[c])
+                    (&mut b[0], &mut a[c])
                 };
-                add_scaled(&mut to.sum, &from.sum.l[..n], &from.sum.r[..n], &g4[..n]);
+                if from.cue_tap.idle() {
+                    add_scaled(&mut to.sum, &from.sum.l[..n], &from.sum.r[..n], &g4[..n]);
+                } else {
+                    delayed(&from.line, &mut from.cue_tap, n, dl, None);
+                    add_scaled(&mut to.sum, &dl.l[..n], &dl.r[..n], &g4[..n]);
+                }
             }
         }
         master(program, g0, g1, g2);
+        program.line.push(&program.sum.l[..n], &program.sum.r[..n]);
         if let Some(c) = cue {
             if *program_to_cue {
-                add_scaled(&mut mixes[c].sum, &program.sum.l[..n], &program.sum.r[..n], &g4[..n]);
+                if program.cue_tap.idle() {
+                    add_scaled(&mut mixes[c].sum, &program.sum.l[..n], &program.sum.r[..n], &g4[..n]);
+                } else {
+                    delayed(&program.line, &mut program.cue_tap, n, dl, None);
+                    add_scaled(&mut mixes[c].sum, &dl.l[..n], &dl.r[..n], &g4[..n]);
+                }
             }
             master(&mut mixes[c], g0, g1, g2);
         }
@@ -574,6 +783,30 @@ impl Graph {
             Tap::PostFader => &s.post,
         };
         Some((&b.l[..self.frames], &b.r[..self.frames]))
+    }
+
+    /// Latency (frames) the effects add to what the outputs take: the slowest of Program and the
+    /// mixes (each is compensated to it by whoever takes them: [`Self::output_latency`]). What the
+    /// picture must wait to line up with the sound.
+    pub fn latency(&self) -> usize {
+        self.latency
+    }
+
+    /// Latency (frames) of a strip's signal at `tap`, of a mix's output, or of Program's
+    /// ([`crate::PROGRAM`]); `None` for neither. Delaying it by [`Self::latency`] minus this lines
+    /// it up with every other output (multitrack files, the mixes).
+    pub fn output_latency(&self, id: NodeId, tap: Tap) -> Option<usize> {
+        if id == crate::PROGRAM {
+            return Some(self.program.lat_out);
+        }
+        if let Some(m) = self.mixes.iter().find(|m| m.id == id) {
+            return Some(m.lat_out);
+        }
+        let s = self.strips.iter().find(|s| s.id == id)?;
+        Some(match tap {
+            Tap::Input => s.lat_in,
+            Tap::PreFader | Tap::PostFader => s.lat_out,
+        })
     }
 
     pub fn warnings(&self) -> &[Warning] {

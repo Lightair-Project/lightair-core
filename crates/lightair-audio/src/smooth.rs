@@ -32,6 +32,11 @@ impl Smoothed {
         self.settled() && self.current == 0.0
     }
 
+    /// The value it's at or moving to.
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
     pub fn settled(&self) -> bool {
         self.current == self.target
     }
