@@ -15,6 +15,11 @@
 //! where a render starts, and it can't be written out as volume keys. The curve sounds the same
 //! in the player and the export, for any stretch rendered alone or in a run.
 //!
+//! A web composition's own sounds (its `<audio>` and `<video>` elements, the page muted) are
+//! placed as clips of their own in the composition clip's time: each from where it starts in the
+//! composition, trimmed, at its rate (its pitch kept), its volume and fades, looped when it loops,
+//! under the composition clip's volume, fades and track as the clip's own sound would be.
+//!
 //! Sources are read through the media backend ([`crate::media::backend`]), ten seconds at a
 //! time as they're played (an hour's recording isn't decoded whole to play a minute of it), the
 //! next ten read ahead on a thread. What's been read is shared by every mix reading the same file
@@ -28,7 +33,7 @@ use lightair_model::Id;
 
 use crate::loudness::{Loudness, Meter, Normalize};
 use crate::media::MediaError;
-use crate::sequence::{Clip, SeqRef};
+use crate::sequence::{Clip, InnerAudio, Media, MediaKind, SeqRef, VolumeKey};
 use crate::sound;
 
 /// Stereo.
@@ -219,6 +224,9 @@ struct PartSpec {
     track: Id,
     gain: f32,
     pan: (f32, f32),
+    /// A sound inside a composition: the composition's clip, whose volume and fades it plays
+    /// under (`clip` is the sound placed in that clip's time).
+    outer: Option<Clip>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,11 +263,19 @@ impl Recipe {
                 track: t.id,
                 gain: t.gain(),
                 pan: t.balance(),
+                outer: None,
             };
             // a compound clip: its compound's own mix, read as a source
             if let Some(id) = c.compound {
                 if let Some(r) = seq.nested(id).filter(|_| depth < 8).and_then(|n| Self::of_at(n, rate, depth + 1)) {
                     parts.push(spec(FeedSpec::Nested(Box::new(r))));
+                }
+                continue;
+            }
+            // a composition clip: the sounds inside it
+            if let Some(m) = seq.media(c.media).filter(|m| m.kind == MediaKind::Composition) {
+                for (inner, file) in inner_clips(m, c) {
+                    parts.push(PartSpec { clip: inner, outer: Some(c.clone()), ..spec(FeedSpec::File((file, None))) });
                 }
                 continue;
             }
@@ -522,8 +538,10 @@ impl Mix {
             }
             if t_ms != at_ms {
                 at_ms = t_ms;
-                g_now = c.gain_at(t_ms);
-                g_next = c.gain_at((t_ms + 1).min(end));
+                // (a composition's sound: under its clip's level too)
+                let gain_at = |t: u64| c.gain_at(t) * p.spec.outer.as_ref().map_or(1.0, |o| o.gain_at(t));
+                g_now = gain_at(t_ms);
+                g_next = gain_at((t_ms + 1).min(end));
             }
             let gain = (g_now + (g_next - g_now) * (t - t_ms as f64) as f32) * p.spec.gain;
             if gain == 0.0 {
@@ -667,6 +685,111 @@ impl Mix {
             m[1] *= g;
         }
     }
+}
+
+/// A sound file's length (seconds), read once per file (its size and time: changed, read again).
+fn sound_length_s(path: &std::path::Path) -> Option<f64> {
+    type Key = (std::path::PathBuf, Option<(u64, Option<std::time::SystemTime>)>);
+    static KNOWN: Mutex<Option<HashMap<Key, Option<f64>>>> = Mutex::new(None);
+    let stamp = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    let key = (path.to_path_buf(), stamp);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_with(HashMap::new);
+    if let Some(l) = known.get(&key) {
+        return *l;
+    }
+    let l = crate::media::contents(path).ok().map(|c| c.duration_ms as f64 / 1000.0).filter(|l| *l > 0.0);
+    if known.len() > 512 {
+        known.clear();
+    }
+    known.insert(key, l);
+    l
+}
+
+/// The sounds inside composition `m` played by its clip `c`, each as a clip of its own on the
+/// timeline (its piece of its file, at the composition clip's speed times its rate, its volume and
+/// its fades as volume keys) with its file: those the clip's stretch of the composition reaches,
+/// a looped one once per time round.
+fn inner_clips(m: &Media, c: &Clip) -> Vec<(Clip, std::path::PathBuf)> {
+    let Some(info) = &m.composition else { return Vec::new() };
+    let speed = c.speed.max(0.05) as f64;
+    // the composition's time the clip plays (seconds)
+    let (shown_from, shown_to) = (c.in_ms as f64 / 1000.0, c.out_ms as f64 / 1000.0);
+    let mut out = Vec::new();
+    for a in &info.audio {
+        let file = m.path.join(&a.path);
+        let rate = if a.rate > 0.0 { a.rate } else { 1.0 };
+        let from = a.media_start_s.max(0.0);
+        // its whole span in the composition, and how long one time through lasts
+        let length = if a.looped || a.duration_s.is_none() { sound_length_s(&file) } else { None };
+        let once = length.map(|l| (l - from).max(0.0) / rate).filter(|l| *l > 0.001);
+        let span_end = match a.duration_s {
+            Some(d) => a.start_s + d.max(0.0),
+            None if a.looped => shown_to,
+            None => once.map_or(shown_to, |o| a.start_s + o),
+        };
+        let round = if a.looped { once.unwrap_or(span_end - a.start_s) } else { span_end - a.start_s };
+        if round <= 0.001 {
+            continue;
+        }
+        let mut k = ((shown_from - a.start_s) / round).floor().max(0.0);
+        loop {
+            let begin = a.start_s + k * round;
+            if begin >= span_end.min(shown_to) {
+                break;
+            }
+            let (u0, u1) = (begin.max(shown_from), (begin + round).min(span_end).min(shown_to));
+            if u1 > u0 + 0.0005 {
+                out.push((inner_clip(c, a, (u0, u1), begin, span_end, speed, rate, from), file.clone()));
+            }
+            if !a.looped {
+                break;
+            }
+            k += 1.0;
+        }
+    }
+    out
+}
+
+/// One stretch `u0..u1` of the composition's time of sound `a` (this time round begun at `begin`,
+/// its whole span ending at `end`) as a clip on the timeline, inside composition clip `c`.
+#[allow(clippy::too_many_arguments)]
+fn inner_clip(
+    c: &Clip,
+    a: &InnerAudio,
+    (u0, u1): (f64, f64),
+    begin: f64,
+    end: f64,
+    speed: f64,
+    rate: f64,
+    from: f64,
+) -> Clip {
+    let shown_from = c.in_ms as f64 / 1000.0;
+    let mut clip = Clip::new(c.media, 0, 0);
+    clip.id = c.id;
+    clip.start_ms = c.start_ms + ((u0 - shown_from) * 1000.0 / speed).round() as u64;
+    clip.in_ms = ((from + (u0 - begin) * rate) * 1000.0).round() as u64;
+    clip.out_ms = clip.in_ms + ((u1 - u0) * rate * 1000.0).round().max(1.0) as u64;
+    clip.speed = (speed * rate) as f32;
+    clip.volume = a.volume.max(0.0) as f32;
+    clip.duck = c.duck;
+    // its fades (over its whole span, in the composition's time) as volume keys: straight lines
+    if a.fade_in_s > 0.0 || a.fade_out_s > 0.0 {
+        let level = |u: f64| {
+            let fin = if a.fade_in_s > 0.0 { ((u - a.start_s) / a.fade_in_s).clamp(0.0, 1.0) } else { 1.0 };
+            let fout = if a.fade_out_s > 0.0 { ((end - u) / a.fade_out_s).clamp(0.0, 1.0) } else { 1.0 };
+            (a.volume.max(0.0) * fin * fout) as f32
+        };
+        let mut at: Vec<f64> = vec![u0, a.start_s + a.fade_in_s, end - a.fade_out_s, u1];
+        at.retain(|u| (u0..=u1).contains(u));
+        at.sort_by(f64::total_cmp);
+        at.dedup_by(|x, y| (*x - *y).abs() < 0.0005);
+        clip.volume_keys = at
+            .into_iter()
+            .map(|u| VolumeKey { at_ms: ((u - u0) * 1000.0 / speed).round() as u64, volume: level(u) })
+            .collect();
+    }
+    clip
 }
 
 /// A source's frame at fractional position `at` (frames), between its neighbours.

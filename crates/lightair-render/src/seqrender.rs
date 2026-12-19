@@ -1,9 +1,12 @@
 //! A sequence rendered (docs/plans/video-editor.md, phase 1): the frame at any moment (every
 //! visible track's clip, back to front, placed by its transform), playback, and export with every
-//! clip's sound cut, sped, set to its volume, placed in time and mixed.
+//! clip's sound cut, sped, set to its volume, placed in time and mixed. It draws the sequence
+//! filled in from its project's variables ([`crate::variables`]); web compositions come from a
+//! [`FrameSource`] (docs/plans/editor-compositions.md).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lightair_model::Id;
 
@@ -11,7 +14,44 @@ use crate::compose::{Compositor, Layer, Pixels, fit};
 use crate::edit::{Edit, Look};
 use crate::export::{Renderer, Source};
 use crate::media::{self, MediaError, Picture, Stream};
-use crate::sequence::{Canvas, Clip, Media, MediaKind, SeqRef, Sequence, TrackKind, TransitionKind, media_of};
+use crate::sequence::{
+    Canvas, Clip, Content, Media, MediaKind, SeqRef, Sequence, ShapeKind, ShapeStyle, TextStyle, TrackKind,
+    TransitionKind, Variable, media_of,
+};
+
+/// Pictures of web compositions, from a browser (the desktop). Without one, the renderer draws a
+/// composition clip from its bake, else a placeholder card with its name.
+pub trait FrameSource: Send + Sync {
+    /// The composition's picture at `req.time_s` (its own time, from its start), `req.size`
+    /// pixels: premultiplied RGBA8, `size.0 * size.1 * 4` bytes. `None`: not available (the
+    /// fallback is drawn).
+    fn frame(&self, req: &FrameRequest<'_>) -> Option<Arc<[u8]>>;
+}
+
+/// What a [`FrameSource`] is asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameRequest<'a> {
+    /// The composition (kind [`MediaKind::Composition`]): its folder (`path`) and its facts
+    /// (`composition`).
+    pub media: &'a Media,
+    /// Its variables' values: the clip's, over the project's, over the composition's defaults.
+    pub values: &'a BTreeMap<String, serde_json::Value>,
+    /// The composition's own time (seconds from its start): exact from the frame index during an
+    /// export, from the player's milliseconds otherwise.
+    pub time_s: f64,
+    /// The composition's own size (the clip's transform scales it).
+    pub size: (u32, u32),
+    /// The Editor's player (may be lower quality, or cached) rather than an export.
+    pub preview: bool,
+}
+
+/// A composition's placeholder card drawn: the name on it, RGBA (premultiplied), its size.
+type Placeholder = (String, Vec<u8>, (u32, u32));
+
+/// A composition's own size (1920×1080 when it doesn't say).
+fn composition_size(m: &Media) -> (u32, u32) {
+    if m.width > 0 && m.height > 0 { (m.width, m.height) } else { (1920, 1080) }
+}
 
 /// A layer, before it's handed to the compositor.
 struct Pic {
@@ -161,7 +201,19 @@ impl TakePointer {
 }
 
 pub struct SequenceRenderer {
+    /// The sequence, filled in from the project's variables.
     seq: Sequence,
+    /// The project's variables, and every one's value now.
+    variables: Vec<Variable>,
+    values: BTreeMap<String, serde_json::Value>,
+    /// Where web compositions' pictures come from (`None`: their bakes, else placeholders).
+    frame_source: Option<Arc<dyn FrameSource>>,
+    /// The frame being drawn's exact time (seconds), during an export.
+    exact_s: Option<f64>,
+    /// Drawing an export's frames (not the player's).
+    exporting: bool,
+    /// Composition placeholder cards drawn, by medium.
+    placeholders: HashMap<Id, Placeholder>,
     /// The media its clips draw from (the project's).
     media: Vec<Media>,
     /// A preview reads proxies where there are (a project's `proxies`).
@@ -243,12 +295,19 @@ impl SequenceRenderer {
     pub fn new_with(seq: SeqRef<'_>, preview: Option<(u32, u32)>) -> Result<SequenceRenderer, MediaError> {
         let out = out_size(seq.size, preview);
         let compositor = Compositor::new_with(out, Look::default(), preview.is_some()).map_err(MediaError::Failed)?;
+        let r = crate::variables::Resolved::of(seq);
         Ok(SequenceRenderer {
-            seq: seq.seq.clone(),
-            media: seq.media.to_vec(),
+            seq: r.seq,
+            variables: r.variables,
+            values: r.values,
+            frame_source: None,
+            exact_s: None,
+            exporting: false,
+            placeholders: HashMap::new(),
+            media: r.media,
             use_proxies: true,
-            compounds: seq.compounds.to_vec(),
-            multicams: seq.multicams.to_vec(),
+            compounds: r.compounds,
+            multicams: r.multicams,
             nested: HashMap::new(),
             depth: 0,
             compositor,
@@ -466,10 +525,13 @@ impl SequenceRenderer {
                 }
             }
         }
-        self.seq = seq.seq.clone();
-        self.media = seq.media.to_vec();
-        self.compounds = seq.compounds.to_vec();
-        self.multicams = seq.multicams.to_vec();
+        let r = crate::variables::Resolved::of(seq);
+        self.seq = r.seq;
+        self.media = r.media;
+        self.compounds = r.compounds;
+        self.multicams = r.multicams;
+        self.variables = r.variables;
+        self.values = r.values;
         self.proxies.clear();
         let alive: Vec<Id> = seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
         self.streams.retain(|id, _| alive.contains(id));
@@ -486,9 +548,118 @@ impl SequenceRenderer {
         &self.seq
     }
 
-    /// The sequence it draws, with its media.
+    /// The sequence it draws (filled in from the project's variables), with its media.
     pub fn seq(&self) -> SeqRef<'_> {
-        SeqRef::new(&self.media, &self.seq).with_compounds(&self.compounds).with_multicams(&self.multicams)
+        SeqRef::new(&self.media, &self.seq)
+            .with_compounds(&self.compounds)
+            .with_multicams(&self.multicams)
+            .with_values(&self.variables, &self.values)
+    }
+
+    /// Where web compositions' pictures come from from now on (`None`: their bakes, else
+    /// placeholder cards). Compound clips' renderers take it too.
+    pub fn set_frame_source(&mut self, source: Option<Arc<dyn FrameSource>>) {
+        for n in self.nested.values_mut() {
+            n.set_frame_source(source.clone());
+        }
+        self.frame_source = source;
+    }
+
+    /// A clip's medium's own time (seconds) at timeline time `t`, held at its first or last
+    /// frame outside it: from the export's exact time when there is one, else from `t`.
+    fn source_time_s(&self, clip: &Clip, t: u64) -> f64 {
+        let now = self.exact_s.map_or(t as f64, |s| s * 1000.0);
+        let (start, len) = (clip.start_ms as f64, clip.len_ms() as f64);
+        let rel = now - start;
+        let rel = if (0.0..len).contains(&rel) { rel } else { rel.clamp(0.0, (len - 1.0).max(0.0)) };
+        ((clip.in_ms as f64 + clip.advance(rel)) / 1000.0).min(clip.out_ms as f64 / 1000.0)
+    }
+
+    /// A composition clip's picture at `t`: from the frame source; else its bake when it was made
+    /// from what the composition and its values are now (`None`, with `media` turned into that
+    /// video, to be read as one); else a placeholder card.
+    fn composition_picture(&mut self, clip: &Clip, media: &mut Media, t: u64) -> Option<(Picture, (u32, u32), bool)> {
+        let values = crate::variables::composition_values(media, clip, &self.values);
+        let size = composition_size(media);
+        if let Some(source) = self.frame_source.clone() {
+            let req = FrameRequest {
+                media,
+                values: &values,
+                time_s: self.source_time_s(clip, t),
+                size,
+                preview: !self.exporting,
+            };
+            if let Some(px) = source.frame(&req).filter(|px| px.len() == size.0 as usize * size.1 as usize * 4) {
+                return Some((Picture::Rgba(px.to_vec()), size, true));
+            }
+        }
+        let bake = media.composition.as_ref().and_then(|c| c.bake_for(&media.path, &values)).filter(|p| p.is_file());
+        match bake {
+            Some(path) => {
+                media.path = path;
+                media.kind = MediaKind::Video;
+                media.composition = None;
+                media.audio.clear();
+                None
+            }
+            None => Some(self.placeholder(media)),
+        }
+    }
+
+    /// A composition's placeholder card: its name on a neutral card its shape (at most 960
+    /// pixels across), drawn once.
+    fn placeholder(&mut self, media: &Media) -> (Picture, (u32, u32), bool) {
+        let name = Some(media.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Composition").to_string();
+        if let Some((n, px, size)) = self.placeholders.get(&media.id)
+            && *n == name
+        {
+            return (Picture::Rgba(px.clone()), *size, true);
+        }
+        let (w, h) = composition_size(media);
+        let k = (960.0 / w.max(h) as f32).min(1.0);
+        let (cw, ch) = (even(w as f32 * k), even(h as f32 * k));
+        let card = self.made.get(&Content::Shape(ShapeStyle {
+            shape: ShapeKind::Rectangle,
+            width: cw as f32,
+            height: ch as f32,
+            fill: Some((0x2B2E35, 0.92)),
+            stroke: None,
+            radius: cw.min(ch) as f32 * 0.04,
+        }));
+        let words = self.made.get(&Content::Text(TextStyle {
+            text: name.clone(),
+            size: (ch as f32 * 0.09).clamp(12.0, 96.0),
+            color: 0xD8DAE0,
+            bold: true,
+            align: 1,
+            background: None,
+            outline: None,
+            width: cw as f32 * 0.8,
+            font: None,
+        }));
+        let mut px = card.rgba;
+        let (pw, ph) = card.size;
+        let (ox, oy) = ((pw as i64 - words.size.0 as i64) / 2, (ph as i64 - words.size.1 as i64) / 2);
+        // the words over the card (both premultiplied)
+        for y in 0..words.size.1 as i64 {
+            for x in 0..words.size.0 as i64 {
+                let (dx, dy) = (x + ox, y + oy);
+                if dx < 0 || dy < 0 || dx >= pw as i64 || dy >= ph as i64 {
+                    continue;
+                }
+                let s = ((y * words.size.0 as i64 + x) * 4) as usize;
+                let d = ((dy * pw as i64 + dx) * 4) as usize;
+                let a = words.rgba[s + 3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                for c in 0..4 {
+                    px[d + c] = (words.rgba[s + c] as u32 + px[d + c] as u32 * (255 - a) / 255).min(255) as u8;
+                }
+            }
+        }
+        self.placeholders.insert(media.id, (name, px.clone(), card.size));
+        (Picture::Rgba(px), card.size, true)
     }
 
     /// Where a clip's picture sits (its centre and drawn size, result pixels) at `t`: by its
@@ -523,7 +694,14 @@ impl SequenceRenderer {
         if let Some(id) = clip.compound {
             return self.compound_picture(clip, id, t);
         }
-        let media = media_of(&self.media, clip.media)?.clone();
+        let mut media = media_of(&self.media, clip.media)?.clone();
+        // a web composition: from the frame source, else its bake (read below as a video), else
+        // a placeholder
+        if media.kind == MediaKind::Composition
+            && let Some(p) = self.composition_picture(clip, &mut media, t)
+        {
+            return Some(p);
+        }
         // a multicam cut: its angle's medium at the multicam's time (nothing where it hasn't
         // started or has ended)
         let s = match clip.angle {
@@ -1077,8 +1255,17 @@ impl SequenceRenderer {
             let (w, h) = comp.sequence.size;
             (((w as f32 * k).ceil() as u32).max(2), ((h as f32 * k).ceil() as u32).max(2))
         });
-        let seq =
-            SeqRef { media: &self.media, seq: &comp.sequence, compounds: &self.compounds, multicams: &self.multicams };
+        let seq = SeqRef {
+            media: &self.media,
+            seq: &comp.sequence,
+            compounds: &self.compounds,
+            multicams: &self.multicams,
+            variables: &self.variables,
+            values: &self.values,
+        };
+        // its compositions at the exact time too, during an export
+        let exact = self.exact_s.map(|_| self.source_time_s(clip, t));
+        let (source, exporting) = (self.frame_source.clone(), self.exporting);
         let child = match self.nested.entry(clip.id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -1089,6 +1276,8 @@ impl SequenceRenderer {
                 v.insert(r)
             }
         };
+        child.frame_source = source;
+        (child.exact_s, child.exporting) = (exact, exporting);
         if child.seq != comp.sequence || child.media != self.media || child.compounds != self.compounds {
             child.set(seq).ok()?;
         }
@@ -1099,6 +1288,7 @@ impl SequenceRenderer {
             child.compositor.set_transparent(true);
         }
         child.draw_frame(clip.source_held(t));
+        child.exact_s = None;
         Some((Picture::Texture(child.compositor.target().clone()), child.out, false))
     }
 
@@ -1358,6 +1548,7 @@ impl SequenceRenderer {
     /// frame rate it had, for [`SequenceRenderer::export_end`].
     pub fn export_begin(&mut self, fps: f64, transparent: bool) -> Result<f64, MediaError> {
         self.zero_copy = false;
+        self.exporting = true;
         self.set_preview(None);
         let mut c = Compositor::new_float(self.out, Look::default()).map_err(MediaError::Failed)?;
         c.set_transparent(transparent);
@@ -1372,8 +1563,24 @@ impl SequenceRenderer {
         self.compositor.target().clone()
     }
 
+    /// The export's frame `i` from `start_ms` at `fps` (numerator, denominator), as
+    /// [`SequenceRenderer::export_frame`] draws it: web compositions at its exact time,
+    /// `start_ms / 1000 + i * den / num` seconds (worked out in f64 from the integers, never
+    /// rounded to milliseconds), other clips at the millisecond an export has always drawn them
+    /// at (the first at or after it).
+    pub fn export_frame_index(&mut self, start_ms: u64, i: u64, fps: (u32, u32)) -> wgpu::Texture {
+        let (num, den) = (fps.0.max(1) as f64, fps.1.max(1) as f64);
+        let step = 1000.0 / (num / den);
+        let t = start_ms + (i as f64 * step - 1e-6).ceil().max(0.0) as u64;
+        self.exact_s = Some(start_ms as f64 / 1000.0 + i as f64 * den / num);
+        self.draw_frame(t);
+        self.exact_s = None;
+        self.compositor.target().clone()
+    }
+
     /// The export is over: frames are read back again, at `fps`.
     pub fn export_end(&mut self, fps: f64) {
+        self.exporting = false;
         self.fps = fps;
         if let Ok(c) = Compositor::new_with(self.out, Look::default(), self.preview.is_some()) {
             self.compositor = c;

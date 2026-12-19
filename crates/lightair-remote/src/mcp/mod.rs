@@ -1,6 +1,7 @@
 //! The Model Context Protocol (Streamable HTTP) at `/mcp`: Lightair as tools an agent can call,
 //! resources it can read and watch, and prompts. Each tool is one of Lightair's methods (or one
-//! per `action`) with the same arguments; the screenshot comes back as an image.
+//! per `action`) with the same arguments; the screenshot and the Editor's snapshot come back as
+//! images.
 //!
 //! - `POST /mcp` answers as JSON, or as a stream of events when Lightair must ask the person
 //!   first: an on-air action from an agent (going live, ending the stream, switching the program
@@ -54,7 +55,9 @@ sources and tracks are named by id or by name. Positions and sizes are in canvas
 the stream, switching the program while live and removing a scene ask the person first unless \
 they allowed agents to in Settings › Remote API; a refusal means they said no. Before going live, \
 the preflight prompt checks what's ready. The resources lightair://state, lightair://outputs, \
-lightair://chat, lightair://issues and lightair://stats can be read and subscribed to.";
+lightair://chat, lightair://issues and lightair://stats can be read and subscribed to. The Editor \
+(tools named editor_*) edits video projects on timelines; editor_snapshot shows a frame of its \
+canvas, and editor_compositions adds web compositions (HTML you write) as clips.";
 
 /// The bearer password, if one is asked.
 pub(crate) fn authorized(req: &Request, shared: &Shared) -> bool {
@@ -372,6 +375,19 @@ fn call(params: &Value, shared: &Shared, asker: &mut dyn Ask) -> Value {
             json!({"content": [
                 {"type": "image", "data": data, "mimeType": result.get("mime").and_then(Value::as_str).unwrap_or("image/png")},
                 {"type": "text", "text": size},
+            ]})
+        }
+        Ok(result) if method == "editor.snapshot" => {
+            let data = result.get("png").or_else(|| result.get("data")).and_then(Value::as_str).unwrap_or_default();
+            let what = format!(
+                "Frame at {} ms, {}×{}",
+                result.get("at_ms").and_then(Value::as_f64).unwrap_or(0.0),
+                result.get("width").and_then(Value::as_u64).unwrap_or(0),
+                result.get("height").and_then(Value::as_u64).unwrap_or(0)
+            );
+            json!({"content": [
+                {"type": "image", "data": data, "mimeType": "image/png"},
+                {"type": "text", "text": what},
             ]})
         }
         Ok(result) => {

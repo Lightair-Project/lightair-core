@@ -1424,7 +1424,7 @@ pub fn export(
                 break;
             }
             let t0 = std::time::Instant::now();
-            let frame = r.export_frame(t);
+            let frame = r.export_frame_index(start, i, fps);
             draw += secs(t0);
             // a keyframe where a cut falls since the last picture (not twice in half a second)
             let prev = if i == 0 { start } else { start + at_ms(i - 1, step) + 1 };

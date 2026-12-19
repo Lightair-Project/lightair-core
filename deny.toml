@@ -38,6 +38,7 @@ exceptions = [
   { name = "lightair-vpx",         allow = ["GPL-3.0-or-later"] },
   { name = "lightair-svtav1",      allow = ["GPL-3.0-or-later"] },
   { name = "lightair-script",      allow = ["GPL-3.0-or-later"] },
+  { name = "lightair-composition", allow = ["GPL-3.0-or-later"] },
   { name = "lightair-media-bench",  allow = ["GPL-3.0-or-later"] },
   { name = "xtask",                allow = ["GPL-3.0-or-later"] },
 ]

@@ -5,6 +5,7 @@
 //! place media take. Times are milliseconds on the timeline unless a name says `in`/`out` (the
 //! medium's own time).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use lightair_model::Id;
@@ -16,6 +17,145 @@ pub enum MediaKind {
     Video,
     Audio,
     Image,
+    /// A web composition: a folder with an HTML page whose time is set from outside
+    /// ([`Media::composition`] holds its facts). Its picture comes from a [`crate::FrameSource`],
+    /// else from its bake, else a placeholder card.
+    Composition,
+}
+
+/// A web composition's facts, read by the desktop from its HTML and kept in the project, so a
+/// reader without a browser (the phone) knows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CompositionInfo {
+    /// The file to open, inside `Media::path` (a folder): usually "index.html".
+    #[serde(default = "index_html")]
+    pub index: String,
+    /// Frames a second, exact: (numerator, denominator), (30000, 1001) for 29.97.
+    #[serde(default = "thirty")]
+    pub fps: (u32, u32),
+    /// The variables it declares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<Variable>,
+    /// Its own sound: `<audio>` and `<video>` elements with sound, mixed by Lightair (the page is
+    /// muted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<InnerAudio>,
+    /// A hash of the folder's files: which bake matches.
+    #[serde(default)]
+    pub hash: String,
+    /// Its bakes: videos with alpha (for the phone, and when no browser is here), one for each
+    /// set of values its clips draw it with, each with the key of what it was baked from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bakes: Vec<Baked>,
+}
+
+fn index_html() -> String {
+    "index.html".into()
+}
+
+fn thirty() -> (u32, u32) {
+    (30, 1)
+}
+
+impl CompositionInfo {
+    /// The key a bake made from these `values` carries: the composition's hash and a hash of the
+    /// values (FNV-1a over their JSON, keys in order), so the same on every device.
+    pub fn bake_key(&self, values: &BTreeMap<String, serde_json::Value>) -> String {
+        let json = serde_json::to_string(values).unwrap_or_default();
+        format!("{}-{:016x}", self.hash, fnv(json.as_bytes(), FNV))
+    }
+
+    /// Its bake's file when it was made from what it is now (its hash and `values`); a path
+    /// that isn't absolute is inside `folder`. `None`: no bake, or a stale one.
+    pub fn bake_for(&self, folder: &Path, values: &BTreeMap<String, serde_json::Value>) -> Option<PathBuf> {
+        let key = self.bake_key(values);
+        self.bakes.iter().find(|b| b.key == key).map(|b| folder.join(&b.path))
+    }
+
+    /// Keeps `bake`, in place of one with the same key; bakes of an older hash (the composition
+    /// changed since) are dropped.
+    pub fn keep_bake(&mut self, bake: Baked) {
+        let prefix = format!("{}-", self.hash);
+        self.bakes.retain(|b| b.key != bake.key && b.key.starts_with(&prefix));
+        self.bakes.push(bake);
+    }
+}
+
+/// A composition baked into a video with alpha.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Baked {
+    /// The video (a path that isn't absolute is inside the composition's folder).
+    pub path: PathBuf,
+    /// [`CompositionInfo::bake_key`] of what it was baked from.
+    pub key: String,
+}
+
+/// A sound inside a composition, placed in the composition's own time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InnerAudio {
+    /// The file (a path that isn't absolute is inside the composition's folder).
+    pub path: PathBuf,
+    /// Where it starts in the composition (seconds).
+    #[serde(default)]
+    pub start_s: f64,
+    /// How long it plays in the composition (seconds); `None`: to its end (or the
+    /// composition's, looped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// Where in the file it starts playing (seconds).
+    #[serde(default)]
+    pub media_start_s: f64,
+    /// Its playback rate (its pitch kept).
+    #[serde(default = "one_f64")]
+    pub rate: f64,
+    /// Its level (1: as recorded).
+    #[serde(default = "one_f64")]
+    pub volume: f64,
+    /// Faded in from its start and out to its end (seconds).
+    #[serde(default)]
+    pub fade_in_s: f64,
+    #[serde(default)]
+    pub fade_out_s: f64,
+    /// Played again from `media_start_s` each time it ends.
+    #[serde(default)]
+    pub looped: bool,
+}
+
+fn one_f64() -> f64 {
+    1.0
+}
+
+/// A named value a project or a composition can be filled with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Variable {
+    pub name: String,
+    /// What the panels call it (empty: its name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    pub kind: VariableKind,
+    /// Its value where none is given.
+    #[serde(default)]
+    pub default: serde_json::Value,
+    /// The values a choice offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+}
+
+/// What a [`Variable`] holds. A colour is "#RRGGBB" (or "#RRGGBBAA", or a number 0xRRGGBB); a
+/// medium is a media id or a file's path; a toggle is true or false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VariableKind {
+    Text,
+    Number,
+    #[serde(alias = "color")]
+    Colour,
+    #[serde(alias = "image", alias = "video")]
+    Media,
+    #[serde(alias = "boolean", alias = "bool")]
+    Toggle,
+    #[serde(alias = "select")]
+    Choice,
 }
 
 /// A file the sequence uses.
@@ -59,6 +199,9 @@ pub struct Media {
     /// Its tags, for search.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// A web composition's facts (kind [`MediaKind::Composition`]; `path` is its folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<CompositionInfo>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -96,6 +239,7 @@ impl Media {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            composition: None,
             extra: Default::default(),
         })
     }
@@ -267,6 +411,7 @@ impl Media {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            composition: None,
             extra: Default::default(),
         })
     }
@@ -609,6 +754,16 @@ pub struct Clip {
     /// clip ([`crate::frames`]). Its `radius` and `border` are then not drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<Frame>,
+    /// A composition clip's own values for its composition's variables (over the project's,
+    /// over the composition's defaults). Strings may hold `{{ name }}`, filled from the project.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, serde_json::Value>,
+    /// Its properties bound to project variables: property path → variable name. Paths: `text`
+    /// (words), `text.color`, `text.size`, `shape.fill`, `media` (a media id or a file's path),
+    /// `x`, `y`, `scale`, `rotation`, `opacity`, `fx.<effect id>.<setting>`, `values.<name>` (a
+    /// composition clip's variable). Filled by [`Project::resolved`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bind: BTreeMap<String, String>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -940,7 +1095,7 @@ impl Part {
         Some(match (&self.media, &self.content) {
             (Some(m), _) if m.studio_take.is_some() => PartKind::Screen,
             (Some(m), _) => match m.kind {
-                MediaKind::Video => PartKind::Video,
+                MediaKind::Video | MediaKind::Composition => PartKind::Video,
                 MediaKind::Audio => PartKind::Sound,
                 MediaKind::Image => PartKind::Picture,
             },
@@ -1093,6 +1248,8 @@ impl Clip {
             grade: None,
             angle: None,
             frame: None,
+            values: BTreeMap::new(),
+            bind: BTreeMap::new(),
             extra: Default::default(),
         }
     }
@@ -1677,6 +1834,7 @@ impl Media {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            composition: None,
             extra: Default::default(),
         }
     }
@@ -2568,11 +2726,23 @@ pub struct SeqRef<'a> {
     pub compounds: &'a [Canvas],
     /// The project's multicams, which its multicam cuts play.
     pub multicams: &'a [crate::multicam::Multicam],
+    /// The project's variables, and the values shown now: what the renderer fills bindings and
+    /// `{{ }}` with ([`crate::variables`]).
+    pub variables: &'a [Variable],
+    pub values: &'a BTreeMap<String, serde_json::Value>,
 }
+
+/// No values.
+pub(crate) static NO_VALUES: BTreeMap<String, serde_json::Value> = BTreeMap::new();
 
 impl<'a> SeqRef<'a> {
     pub fn new(media: &'a [Media], seq: &'a Sequence) -> SeqRef<'a> {
-        SeqRef { media, seq, compounds: &[], multicams: &[] }
+        SeqRef { media, seq, compounds: &[], multicams: &[], variables: &[], values: &NO_VALUES }
+    }
+
+    /// It, filled with the project's `variables` and the `values` shown now.
+    pub fn with_values(self, variables: &'a [Variable], values: &'a BTreeMap<String, serde_json::Value>) -> SeqRef<'a> {
+        SeqRef { variables, values, ..self }
     }
 
     /// It, its compound clips playing `compounds`.
@@ -2591,12 +2761,7 @@ impl<'a> SeqRef<'a> {
 
     /// A compound's sequence, with the same media and compounds.
     pub fn nested(&self, id: Id) -> Option<SeqRef<'a>> {
-        Some(SeqRef {
-            media: self.media,
-            seq: &self.compound(id)?.sequence,
-            compounds: self.compounds,
-            multicams: self.multicams,
-        })
+        Some(SeqRef { seq: &self.compound(id)?.sequence, ..*self })
     }
 
     pub fn media(&self, id: Id) -> Option<&'a Media> {
@@ -2628,11 +2793,14 @@ pub struct SeqMut<'a> {
     pub compounds: &'a [Canvas],
     /// The project's multicams.
     pub multicams: &'a [crate::multicam::Multicam],
+    /// The project's variables and values (as [`SeqRef`]'s).
+    pub variables: &'a [Variable],
+    pub values: &'a BTreeMap<String, serde_json::Value>,
 }
 
 impl<'a> SeqMut<'a> {
     pub fn new(media: &'a mut Vec<Media>, seq: &'a mut Sequence) -> SeqMut<'a> {
-        SeqMut { media, seq, compounds: &[], multicams: &[] }
+        SeqMut { media, seq, compounds: &[], multicams: &[], variables: &[], values: &NO_VALUES }
     }
 
     pub fn media(&self, id: Id) -> Option<&Media> {
@@ -2650,12 +2818,26 @@ impl<'a> SeqMut<'a> {
 
     /// It read-only.
     pub fn view(&self) -> SeqRef<'_> {
-        SeqRef { media: self.media, seq: self.seq, compounds: self.compounds, multicams: self.multicams }
+        SeqRef {
+            media: self.media,
+            seq: self.seq,
+            compounds: self.compounds,
+            multicams: self.multicams,
+            variables: self.variables,
+            values: self.values,
+        }
     }
 
     /// It again, for a call that takes it by value.
     pub fn reborrow(&mut self) -> SeqMut<'_> {
-        SeqMut { media: self.media, seq: self.seq, compounds: self.compounds, multicams: self.multicams }
+        SeqMut {
+            media: self.media,
+            seq: self.seq,
+            compounds: self.compounds,
+            multicams: self.multicams,
+            variables: self.variables,
+            values: self.values,
+        }
     }
 }
 
@@ -2846,8 +3028,8 @@ impl Sequence {
 }
 
 /// The project format's version: 2 has canvases (a project's media shared by its canvases,
-/// each with its own sequence).
-pub const PROJECT_VERSION: u32 = 2;
+/// each with its own sequence); 3 has web compositions, variables and bindings.
+pub const PROJECT_VERSION: u32 = 3;
 
 /// An Editor project (docs/plans/video-editor.md): its media and its canvases (each a named
 /// frame with its own timeline), one file in the workspace's `edits` folder.
@@ -2873,6 +3055,13 @@ pub struct Project {
     /// Cameras of one moment lined up, played by multicam cuts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multicams: Vec<crate::multicam::Multicam>,
+    /// Its variables: named values its clips' properties are bound to and its text fills
+    /// `{{ name }}` with (one design, many videos).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<Variable>,
+    /// The values shown now in the Editor (a variable's default where missing).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, serde_json::Value>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -2912,6 +3101,8 @@ impl Project {
             canvases: vec![Canvas::new(Canvas::shape_name(size), size, fps as f64)],
             compounds: Vec::new(),
             multicams: Vec::new(),
+            variables: Vec::new(),
+            values: BTreeMap::new(),
             extra: Default::default(),
         }
     }
@@ -2934,7 +3125,14 @@ impl Project {
     /// A canvas's sequence (or a compound's, by its id) with the project's media and compounds.
     pub fn seq(&self, canvas: Id) -> Option<SeqRef<'_>> {
         let c = self.canvases.iter().chain(&self.compounds).find(|c| c.id == canvas)?;
-        Some(SeqRef { media: &self.media, seq: &c.sequence, compounds: &self.compounds, multicams: &self.multicams })
+        Some(SeqRef {
+            media: &self.media,
+            seq: &c.sequence,
+            compounds: &self.compounds,
+            multicams: &self.multicams,
+            variables: &self.variables,
+            values: &self.values,
+        })
     }
 
     /// A canvas's sequence (or a compound's) with the project's media, to change. A compound
@@ -2946,10 +3144,19 @@ impl Project {
                 seq: &mut c.sequence,
                 compounds: &self.compounds,
                 multicams: &self.multicams,
+                variables: &self.variables,
+                values: &self.values,
             });
         }
         let c = self.compounds.iter_mut().find(|c| c.id == canvas)?;
-        Some(SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &[], multicams: &self.multicams })
+        Some(SeqMut {
+            media: &mut self.media,
+            seq: &mut c.sequence,
+            compounds: &[],
+            multicams: &self.multicams,
+            variables: &self.variables,
+            values: &self.values,
+        })
     }
 
     /// The first canvas's sequence (a project always has one).
@@ -2959,12 +3166,35 @@ impl Project {
             seq: &self.canvases.first().expect("a project has a canvas").sequence,
             compounds: &self.compounds,
             multicams: &self.multicams,
+            variables: &self.variables,
+            values: &self.values,
         }
     }
 
     pub fn first_mut(&mut self) -> SeqMut<'_> {
         let c = self.canvases.first_mut().expect("a project has a canvas");
-        SeqMut { media: &mut self.media, seq: &mut c.sequence, compounds: &self.compounds, multicams: &self.multicams }
+        SeqMut {
+            media: &mut self.media,
+            seq: &mut c.sequence,
+            compounds: &self.compounds,
+            multicams: &self.multicams,
+            variables: &self.variables,
+            values: &self.values,
+        }
+    }
+
+    /// A copy with every binding and `{{ }}` filled in ([`crate::variables`]): `values` over its
+    /// own [`Project::values`] over the variables' defaults. Its `values` are then every
+    /// variable's. What a render draws; a batch render makes one per row.
+    pub fn resolved(&self, values: &BTreeMap<String, serde_json::Value>) -> Project {
+        let mut p = self.clone();
+        let mut given = self.values.clone();
+        given.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        p.values = crate::variables::values_of(&self.variables, &given);
+        for c in p.canvases.iter_mut().chain(p.compounds.iter_mut()) {
+            crate::variables::resolve_sequence(&mut c.sequence, &mut p.media, &p.values);
+        }
+        p
     }
 
     pub fn compound(&self, id: Id) -> Option<&Canvas> {
@@ -3344,6 +3574,7 @@ mod tests {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            composition: None,
             extra: Default::default(),
         }
     }
@@ -3426,6 +3657,7 @@ mod tests {
             zooms: None,
             bin: None,
             tags: Vec::new(),
+            composition: None,
             extra: Default::default(),
         })
     }

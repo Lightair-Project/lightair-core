@@ -14,8 +14,10 @@ pub(super) const ISSUES: &str = "lightair://issues";
 pub(super) const STATS: &str = "lightair://stats";
 pub(super) const EDITOR_TIMELINE: &str = "lightair://editor/timeline";
 pub(super) const EDITOR_EXPORT: &str = "lightair://editor/export";
+pub(super) const EDITOR_COMPOSITIONS: &str = "lightair://editor/compositions";
 
-pub(super) const ALL: [&str; 7] = [STATE, OUTPUTS, CHAT, ISSUES, STATS, EDITOR_TIMELINE, EDITOR_EXPORT];
+pub(super) const ALL: [&str; 8] =
+    [STATE, OUTPUTS, CHAT, ISSUES, STATS, EDITOR_TIMELINE, EDITOR_EXPORT, EDITOR_COMPOSITIONS];
 
 /// Performance changes all the time: a subscriber is told every few seconds.
 pub(super) const STATS_EVERY: Duration = Duration::from_secs(5);
@@ -29,7 +31,7 @@ struct Resource {
     params: fn() -> Value,
 }
 
-const RESOURCES: [Resource; 7] = [
+const RESOURCES: [Resource; 8] = [
     Resource {
         uri: STATE,
         name: "state",
@@ -86,6 +88,14 @@ const RESOURCES: [Resource; 7] = [
         method: "editor.export.status",
         params: || json!({}),
     },
+    Resource {
+        uri: EDITOR_COMPOSITIONS,
+        name: "editor_compositions",
+        title: "The Editor's compositions",
+        description: "The open project's web compositions: each one's media id, folder, size, fps, length, variables, lint problem count and whether its phones' copy is baked (as editor_compositions list). Changes when one is added, saved, reloaded or baked.",
+        method: "editor.compositions.list",
+        params: || json!({}),
+    },
 ];
 
 pub(super) fn list() -> Vec<Value> {
@@ -121,7 +131,8 @@ pub(super) fn touched_by(event: &str) -> &'static [&'static str] {
         | "workspace.changed" | "clip.saved" | "staging.state" | "panic.state" | "source.tally" => &[STATE],
         "chat.message" | "chat.removed" | "activity.item" => &[CHAT],
         "issue.raised" | "issue.cleared" => &[ISSUES],
-        "editor.changed" => &[EDITOR_TIMELINE],
+        "editor.changed" => &[EDITOR_TIMELINE, EDITOR_COMPOSITIONS],
+        "editor.compositions" => &[EDITOR_COMPOSITIONS],
         "editor.export" => &[EDITOR_EXPORT],
         _ => &[],
     }

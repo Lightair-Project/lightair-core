@@ -890,13 +890,76 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_export",
         title: "Export from the Editor",
-        description: "Exports the canvas shown (or `canvas`, or every canvas with `all`, each a file named after it) into the Library, in the background. start: with `preset` (an export preset's name, e.g. Standard, YouTube, Podcast), `loudness` (off, streaming at -14 LUFS, podcast at -16, or a number of LUFS), `subtitles` (none, embed, srt, vtt or embed+srt: the captions as a subtitle track and/or a file beside it) and `folder`; status: how far it's got and the files it made; cancel: stops it.",
+        description: "Exports the canvas shown (or `canvas`, or every canvas with `all`, each a file named after it) into the Library, in the background. start: with `preset` (an export preset's name, e.g. Standard, YouTube, Podcast), `loudness` (off, streaming at -14 LUFS, podcast at -16, or a number of LUFS), `subtitles` (none, embed, srt, vtt or embed+srt: the captions as a subtitle track and/or a file beside it) and `folder`; with `batch`, one file per row of values for the project's variables (editor_variables): `rows` ([{name: value}, …]) or `file` (a .csv with a header row naming the variables, or a .json array of objects), and `name`, the file-name pattern filled from each row (\"{{title}}.mp4\"); a row that fails says why in status and the rest go on; status: how far it's got and the files it made (`files`); cancel: stops it; still: one frame at `at_ms` as a picture file (`format` png or jpeg; `path`, default the exports folder), answering its path.",
         actions: &[
             ("start", "editor.export.start", ""),
             ("status", "editor.export.status", ""),
             ("cancel", "editor.export.cancel", ""),
+            ("still", "editor.export.still", ""),
         ],
-        properties: r#"{"preset": {"type": "string"}, "all": {"type": "boolean"}, "loudness": {"description": "off, streaming, podcast, or a number of LUFS"}, "subtitles": {"type": "string", "enum": ["none", "embed", "srt", "vtt", "embed+srt"]}, "folder": {"type": "string", "description": "a folder on this computer (default: the Library's)"}, "canvas": {"type": "string"}}"#,
+        properties: r#"{"preset": {"type": "string"}, "all": {"type": "boolean"}, "loudness": {"description": "off, streaming, podcast, or a number of LUFS"}, "subtitles": {"type": "string", "enum": ["none", "embed", "srt", "vtt", "embed+srt"]}, "folder": {"type": "string", "description": "a folder on this computer (default: the Library's)"}, "batch": {"type": "object", "description": "start: one file per row. {rows: [{variable: value}, …], name: \"{{title}}.mp4\"} or {file: a .csv or .json path, name}", "properties": {"rows": {"type": "array", "items": {"type": "object"}}, "file": {"type": "string"}, "name": {"type": "string", "description": "The file-name pattern, {{variable}} filled from each row"}}}, "at_ms": {"type": "number", "description": "still: the frame's time on the timeline"}, "path": {"type": "string", "description": "still: the picture file to write (default: in the exports folder)"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "still (default png)"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    // ---- the Editor's web compositions, variables and templates
+    Tool {
+        name: "editor_snapshot",
+        method: "editor.snapshot",
+        title: "See a frame of the Editor's canvas",
+        description: "A PNG of the canvas shown (or `canvas`) at `at_ms` on its timeline (default: the playhead), everything composited as export would draw it; with `clip`, that clip alone at that moment, its own frame. `width` in pixels (default 960; the height keeps the canvas's shape). It moves nothing. Use it as your eyes after any edit, and at several times (the start, the middle and the end of an animation) to check a composition's motion. screenshot shows Live's program instead.",
+        properties: r#"{"at_ms": {"type": "number", "description": "A time on the canvas's timeline (default: the playhead)"}, "clip": {"type": "string", "description": "Only this clip (its id from editor_timeline), on a transparent background"}, "width": {"type": "integer", "description": "Picture width in pixels (default 960)"}, "canvas": {"type": "string"}}"#,
+        effect: Effect::Read,
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "editor_compositions",
+        title: "Web compositions in the Editor",
+        description: "A composition is a folder with an index.html (HyperFrames-compatible: timed elements with data-start, data-duration and data-track-index, animation that seeks, declared variables) shown as one clip on the timeline and drawn frame by frame. You write and edit its files with your own file tools; Lightair reads them, reloads when a file is saved and checks them. list: the project's compositions (media id, name, folder path, size, fps, duration_ms, variables, problems: the lint count, baked: whether the phones' copy is current); new: puts a composition into the project and a clip of it at `at_ms` (default the playhead) on `track`, from a block (`block`, an id from editor_blocks) copied into the project, or an empty starter; with `path` (an existing folder or index.html), adds that one instead; answers media, clip and path (the folder to write in); lint: the problems in a composition (`media`, or any `path`), each with severity (error or warning), rule, message, line and element: fix every error; check: renders `frames` frames (default 12) twice, in different orders and fresh pages, and compares them: identical false lists the times that differ, which means something isn't driven by the timeline (Date, Math.random, timers, a playing animation); reload: reads the folder again now (size, length, variables, sound); set: a composition clip's own values for its variables (`clip`, `values` {name: value}). Every change is an undo step.",
+        actions: &[
+            ("list", "editor.compositions.list", ""),
+            ("new", "editor.compositions.new", ""),
+            ("lint", "editor.compositions.lint", ""),
+            ("check", "editor.compositions.check", ""),
+            ("reload", "editor.compositions.reload", ""),
+            ("set", "editor.compositions.set", ""),
+        ],
+        properties: r#"{"media": {"type": "string", "description": "lint, check, reload: a composition's media id (from list)"}, "path": {"type": "string", "description": "new: an existing composition folder or index.html to add; lint: any composition on this computer"}, "block": {"type": "string", "description": "new: a block's id from editor_blocks (default: an empty starter)"}, "name": {"type": "string", "description": "new"}, "at_ms": {"type": "number", "description": "new: where the clip starts (default: the playhead)"}, "track": {"type": "integer", "description": "new: a track's index"}, "frames": {"type": "integer", "description": "check: how many frames to compare (default 12)"}, "clip": {"type": "string", "description": "set: a composition clip's id"}, "values": {"type": "object", "description": "set: {variable: value}"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_blocks",
+        method: "editor.blocks.list",
+        title: "Lightair's blocks",
+        description: "Ready-made compositions that come with Lightair: lower thirds, titles, callouts, charts, countdowns, progress bars, social cards, subscribe buttons, transitions. Each one's id, name, kind, tags, duration_s and size. Filter by `kind` or by words in `query`. Add one with editor_compositions new `block`; it's copied into the project, so its files are yours to change.",
+        properties: r#"{"kind": {"type": "string", "description": "e.g. lower-third, title, callout, chart, countdown, social, transition"}, "query": {"type": "string", "description": "Words to look for in names and tags"}}"#,
+        effect: Effect::Read,
+        idempotent: true,
+        ..BASE
+    },
+    Tool {
+        name: "editor_variables",
+        title: "Project variables",
+        description: "Named values that fill the open project's clips, so one project makes many videos (a template; editor_export start with `batch` makes one file per row). list: each variable (name, label, kind, default, value now, choices, used_by: the clips bound to it); declare: adds one or changes it (`name`, `kind`: text, number, colour, media, toggle or choice; `label`, `default`, `choices` for a choice); set: the values shown now (`values` {name: value}), the canvas redrawn with them; bind: ties a clip's `property` to `variable` (null unbinds): text (its words), text.color, text.size, shape.fill, media (swaps the medium: a media id or a file path), x, y, scale, rotation, opacity, fx.<effect id>.<setting>, or values.<name> (a composition clip's own variable); delete: removes one and its bindings. A text clip's words may also hold {{ name }} or {{ name | upper }}, filled without a binding. Colours are \"#RRGGBB\". Every change is an undo step.",
+        actions: &[
+            ("list", "editor.variables.list", ""),
+            ("declare", "editor.variables.declare", ""),
+            ("set", "editor.variables.set", ""),
+            ("bind", "editor.variables.bind", ""),
+            ("delete", "editor.variables.delete", ""),
+        ],
+        properties: r#"{"name": {"type": "string", "description": "declare, delete: the variable's name (letters, digits, _)"}, "kind": {"type": "string", "description": "declare: text, number, colour, media, toggle or choice"}, "label": {"type": "string", "description": "declare: what the Variables panel calls it"}, "default": {"description": "declare: its value when none is given"}, "choices": {"type": "array", "items": {"type": "string"}, "description": "declare: a choice's options"}, "values": {"type": "object", "description": "set: {name: value}"}, "clip": {"type": "string", "description": "bind: a clip's id"}, "property": {"type": "string", "description": "bind: text, text.color, text.size, shape.fill, media, x, y, scale, rotation, opacity, fx.<id>.<setting> or values.<name>"}, "variable": {"type": ["string", "null"], "description": "bind: the variable's name, or null to unbind"}}"#,
+        ..BASE
+    },
+    Tool {
+        name: "editor_templates",
+        title: "Editor templates",
+        description: "A template is a project kept in My templates to start new ones from; its variables are what changes from one video to the next. list: the templates (name, canvases, variables); save: saves the open project as a template (`name`); new: makes a project from `template` (a copy, named `name`) and opens it.",
+        actions: &[
+            ("list", "editor.templates.list", ""),
+            ("save", "editor.templates.save", ""),
+            ("new", "editor.templates.new", ""),
+        ],
+        properties: r#"{"name": {"type": "string", "description": "save: the template's name; new: the new project's"}, "template": {"type": "string", "description": "new: a template's name or id"}}"#,
         ..BASE
     },
     Tool {

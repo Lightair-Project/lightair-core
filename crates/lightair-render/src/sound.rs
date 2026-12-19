@@ -411,8 +411,11 @@ pub type Source = (PathBuf, Option<u32>);
 pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
     let Some(m) = seq.media(c.media) else { return Vec::new() };
     // a picture track's clips play their own sound (a video's, or a sound file's: a multicam's
-    // sound angle); stills, and videos without sound, have none
-    if m.kind == MediaKind::Image || (video_track && m.kind == MediaKind::Video && m.audio.is_empty()) {
+    // sound angle); stills, and videos without sound, have none; a composition's sounds are its
+    // own, placed in its time (crate::mix)
+    if matches!(m.kind, MediaKind::Image | MediaKind::Composition)
+        || (video_track && m.kind == MediaKind::Video && m.audio.is_empty())
+    {
         return Vec::new();
     }
     // a take's stems: files of their own

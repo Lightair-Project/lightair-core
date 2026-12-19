@@ -10,6 +10,8 @@
 //!   [`export`]: both, for a take's preview; [`seqrender`]: a sequence drawn and exported.
 //! - [`zoom`]: automatic zooms from the take's clicks and typing, and the camera that follows
 //!   them (springs, evaluated deterministically).
+//! - [`variables`]: a project's variables filled into its clips (bindings, `{{ name }}` in
+//!   text); [`FrameSource`]: web compositions' pictures, from the desktop's browser.
 
 #[cfg(target_os = "android")]
 pub mod android;
@@ -39,6 +41,7 @@ pub mod pointer;
 pub mod proxy;
 pub mod scene;
 pub mod seqrender;
+pub use seqrender::{FrameRequest, FrameSource};
 pub mod sequence;
 pub mod shapes;
 pub mod sound;
@@ -55,6 +58,7 @@ pub mod timeline;
 pub mod to_yuv;
 pub mod tracking;
 pub mod unreadable;
+pub mod variables;
 // Android's zero-copy import's shaders (built everywhere but iOS, where nothing imports buffers: the
 // engine's tests check them on the desktop)
 #[cfg(not(target_os = "ios"))]

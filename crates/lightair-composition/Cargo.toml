@@ -1,0 +1,15 @@
+[package]
+name = "lightair-composition"
+description = "Reading HTML compositions (HyperFrames' format and Lightair's additions): size, frame rate, timed elements, sound, variables; linting them, moving an element in the file, and hashing a composition's folder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Only html5ever's tokenizer: attribute values decoded as browsers do, raw text kept raw.
+html5ever = "0.40"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2 = "0.10"
