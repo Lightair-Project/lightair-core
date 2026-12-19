@@ -10,7 +10,7 @@
 //! as Direct3D 11 textures where the device and its decoder can hand them over, in memory
 //! otherwise. Listing a camera's formats opens the device briefly (without streaming).
 
-use crate::{Error, PixelFormat, VideoSink};
+use crate::{Error, PixelFormat, SoundSink, VideoSink};
 
 #[cfg(target_os = "macos")]
 use crate::macos::camera as imp;
@@ -110,6 +110,21 @@ pub fn access() -> Access {
 /// The cameras and capture cards connected now.
 pub fn cameras() -> Vec<Camera> {
     imp::cameras()
+}
+
+/// Whether a camera brings its own sound: a muxed device's (an iPhone's or iPad's screen by cable,
+/// some capture cards) or the audio device a capture card or webcam has beside its video (the
+/// same name). `None` where it can't be told (Windows: its sound is another device).
+pub fn has_sound(id: &str) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(imp::has_sound(id))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        None
+    }
 }
 
 /// A camera's formats, as the device lists them.
@@ -235,6 +250,40 @@ impl CameraCapture {
     /// runs: call it off the main thread.
     pub fn start(id: &str, config: &Config, sink: impl VideoSink) -> Result<CameraCapture, Error> {
         Ok(CameraCapture { inner: imp::Session::start(id, config, Box::new(sink))? })
+    }
+
+    /// [`CameraCapture::start`] with the device's own sound too ([`has_sound`]), into `sound`,
+    /// stamped on the same clock as the pictures (macOS; elsewhere the sound isn't captured).
+    pub fn start_with_sound(
+        id: &str,
+        config: &Config,
+        sink: impl VideoSink,
+        sound: impl SoundSink,
+    ) -> Result<CameraCapture, Error> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(CameraCapture {
+                inner: imp::Session::start_with_sound(id, config, Box::new(sink), Some(Box::new(sound)))?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = sound;
+            CameraCapture::start(id, config, sink)
+        }
+    }
+
+    /// Whether its sound is captured too ([`CameraCapture::start_with_sound`] on a device that
+    /// has some).
+    pub fn has_sound(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.has_sound()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     /// The format it runs in.

@@ -1,5 +1,8 @@
-//! AVFoundation: cameras and capture cards, their formats, sessions capturing them, and word
-//! of devices coming and going.
+//! AVFoundation: cameras and capture cards, their formats, sessions capturing them (with the
+//! device's own sound when asked: a muxed device's, or the audio device a card has beside its
+//! video, in the same session so both are stamped on its clock), and word of devices coming and
+//! going. Muxed devices (an iPhone's or iPad's screen by cable, once CoreMediaIO's screen capture
+//! devices are allowed, and some capture cards) are captured like any camera.
 
 use std::ptr::NonNull;
 use std::sync::OnceLock;
@@ -11,14 +14,21 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
-    AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
-    AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera,
-    AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeDeskViewCamera, AVCaptureDeviceTypeExternal,
-    AVCaptureDeviceWasConnectedNotification, AVCaptureDeviceWasDisconnectedNotification, AVCaptureOutput,
-    AVCaptureSession, AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification, AVCaptureVideoDataOutput,
-    AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeMuxed, AVMediaTypeVideo,
+    AVAuthorizationStatus, AVCaptureAudioDataOutput, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureConnection,
+    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat, AVCaptureDeviceInput,
+    AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeContinuityCamera,
+    AVCaptureDeviceTypeDeskViewCamera, AVCaptureDeviceTypeExternal, AVCaptureDeviceWasConnectedNotification,
+    AVCaptureDeviceWasDisconnectedNotification, AVCaptureOutput, AVCaptureSession, AVCaptureSessionErrorKey,
+    AVCaptureSessionRuntimeErrorNotification, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
+    AVMediaTypeAudio, AVMediaTypeMuxed, AVMediaTypeVideo,
 };
-use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetDimensions};
+use objc2_core_audio_types::{
+    kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM,
+};
+use objc2_core_media::{
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMTime, CMTimeFlags,
+    CMVideoFormatDescriptionGetDimensions,
+};
 use objc2_core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
 };
@@ -28,9 +38,9 @@ use objc2_foundation::{
 };
 use parking_lot::Mutex;
 
-use super::{Clock, error_text, frame_of};
+use super::{Clock, error_text, frame_of, host_ns, now_ns};
 use crate::camera::{Access, Camera, CameraKind, Config, DeviceEvent, Format, FpsRange, choose};
-use crate::{Error, VideoSink};
+use crate::{Error, Sound, SoundSink, VideoSink};
 
 fn video() -> &'static NSString {
     // (always there on macOS; the binding is optional for older systems)
@@ -68,22 +78,63 @@ fn ask_access() -> Result<(), Error> {
     }
 }
 
-/// Every camera and capture card connected now.
-fn devices() -> Retained<NSArray<AVCaptureDevice>> {
-    unsafe {
-        let types = NSArray::from_slice(&[
-            AVCaptureDeviceTypeBuiltInWideAngleCamera,
-            AVCaptureDeviceTypeExternal,
-            AVCaptureDeviceTypeContinuityCamera,
-            AVCaptureDeviceTypeDeskViewCamera,
-        ]);
-        AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
-            &types,
-            None,
-            AVCaptureDevicePosition::Unspecified,
-        )
-        .devices()
+/// Every camera and capture card connected now, muxed devices too (an iPhone's or iPad's screen
+/// by cable shows once the app has allowed CoreMediaIO's screen capture devices).
+fn devices() -> Vec<Retained<AVCaptureDevice>> {
+    let mut all: Vec<Retained<AVCaptureDevice>> = Vec::new();
+    let media = [None, unsafe { AVMediaTypeMuxed }];
+    for media in media {
+        let found = unsafe {
+            let types = NSArray::from_slice(&[
+                AVCaptureDeviceTypeBuiltInWideAngleCamera,
+                AVCaptureDeviceTypeExternal,
+                AVCaptureDeviceTypeContinuityCamera,
+                AVCaptureDeviceTypeDeskViewCamera,
+            ]);
+            AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
+                &types,
+                media,
+                AVCaptureDevicePosition::Unspecified,
+            )
+            .devices()
+        };
+        for d in found.iter() {
+            let id = unsafe { d.uniqueID() }.to_string();
+            // (a microphone isn't a camera)
+            let video = unsafe { d.hasMediaType(video()) }
+                || unsafe { AVMediaTypeMuxed }.is_some_and(|m| unsafe { d.hasMediaType(m) });
+            if video && !all.iter().any(|a| unsafe { a.uniqueID() }.to_string() == id) {
+                all.push(d);
+            }
+        }
     }
+    all
+}
+
+/// The audio device a capture card or webcam has beside its video: an audio device of the same
+/// name (or model). Not for a built-in camera or an iPhone's (their microphones are devices of
+/// their own the person picks).
+fn paired_audio(device: &AVCaptureDevice) -> Option<Retained<AVCaptureDevice>> {
+    let (kind, name, model) =
+        unsafe { (device.deviceType(), device.localizedName().to_string(), device.modelID().to_string()) };
+    let kind: &NSString = &kind;
+    if kind != unsafe { AVCaptureDeviceTypeExternal } {
+        return None;
+    }
+    let audio = unsafe { AVMediaTypeAudio }?;
+    // (the old list: the discovery session's audio types differ across macOS versions)
+    #[allow(deprecated)]
+    let all: Retained<NSArray<AVCaptureDevice>> =
+        unsafe { msg_send![objc2::class!(AVCaptureDevice), devicesWithMediaType: audio] };
+    all.iter().find(|a| unsafe {
+        a.localizedName().to_string() == name || (!model.is_empty() && a.modelID().to_string() == model)
+    })
+}
+
+/// Whether the camera brings its own sound: muxed, or with an audio device beside it.
+pub fn has_sound(id: &str) -> bool {
+    let Ok(device) = device(id) else { return false };
+    unsafe { AVMediaTypeMuxed }.is_some_and(|m| unsafe { device.hasMediaType(m) }) || paired_audio(&device).is_some()
 }
 
 fn camera_of(device: &AVCaptureDevice) -> Camera {
@@ -115,7 +166,7 @@ fn camera_of(device: &AVCaptureDevice) -> Camera {
 }
 
 pub fn cameras() -> Vec<Camera> {
-    devices().iter().map(|d| camera_of(&d)).collect()
+    devices().iter().map(|d| camera_of(d)).collect()
 }
 
 fn device(id: &str) -> Result<Retained<AVCaptureDevice>, Error> {
@@ -214,6 +265,105 @@ impl Output {
     }
 }
 
+// ------------------------------------------------------------------ the session's sound
+
+pub struct SoundIvars {
+    sink: Mutex<Box<dyn SoundSink>>,
+    clock: OnceLock<Clock>,
+    alive: AtomicBool,
+    /// The bytes of the last block, and it as interleaved floats (kept between blocks).
+    bytes: Mutex<(Vec<u8>, Vec<f32>)>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and SoundOutput doesn't implement Drop.
+    #[unsafe(super(NSObject))]
+    #[ivars = SoundIvars]
+    struct SoundOutput;
+
+    unsafe impl NSObjectProtocol for SoundOutput {}
+
+    unsafe impl AVCaptureAudioDataOutputSampleBufferDelegate for SoundOutput {
+        #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
+        fn did_output(&self, _output: &AVCaptureOutput, sample: &CMSampleBuffer, _connection: &AVCaptureConnection) {
+            let ivars = self.ivars();
+            if !ivars.alive.load(Ordering::Acquire) {
+                return;
+            }
+            let mut held = ivars.bytes.lock();
+            let (bytes, floats) = &mut *held;
+            let Some((channels, rate)) = sound_of(sample, bytes, floats) else { return };
+            let host_ns =
+                host_ns(unsafe { sample.presentation_time_stamp() }, ivars.clock.get()).unwrap_or_else(now_ns);
+            ivars.sink.lock().sound(&Sound { samples: floats, channels, rate, host_ns });
+        }
+    }
+);
+
+impl SoundOutput {
+    fn new(sink: Box<dyn SoundSink>) -> Retained<SoundOutput> {
+        let this = SoundOutput::alloc().set_ivars(SoundIvars {
+            sink: Mutex::new(sink),
+            clock: OnceLock::new(),
+            alive: AtomicBool::new(true),
+            bytes: Mutex::new((Vec::new(), Vec::new())),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn stopped(&self, reason: &str) {
+        let ivars = self.ivars();
+        if ivars.alive.swap(false, Ordering::AcqRel) {
+            ivars.sink.lock().stopped(reason);
+        }
+    }
+}
+
+/// A block of sound as interleaved floats in `floats` (its bytes copied through `bytes`), and its
+/// channels and rate; `None` for a format that isn't linear PCM of 16, 24-in-32 or 32 bits, or
+/// 32-bit float.
+fn sound_of(sample: &CMSampleBuffer, bytes: &mut Vec<u8>, floats: &mut Vec<f32>) -> Option<(u32, u32)> {
+    let description = unsafe { sample.format_description() }?;
+    let asbd = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&description).as_ref() }?;
+    if asbd.mFormatID != kAudioFormatLinearPCM || asbd.mFormatFlags & kAudioFormatFlagIsBigEndian != 0 {
+        return None;
+    }
+    let channels = asbd.mChannelsPerFrame as usize;
+    let frames = unsafe { sample.num_samples() }.max(0) as usize;
+    let width = (asbd.mBitsPerChannel as usize).div_ceil(8);
+    let float = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0;
+    if channels == 0 || frames == 0 || !matches!((float, width), (true, 4) | (false, 2) | (false, 4)) {
+        return None;
+    }
+    let data = unsafe { sample.data_buffer() }?;
+    let length = unsafe { data.data_length() };
+    if length < frames * channels * width {
+        return None;
+    }
+    bytes.resize(length, 0);
+    let copied = unsafe { data.copy_data_bytes(0, length, NonNull::new(bytes.as_mut_ptr())?.cast()) };
+    if copied != 0 {
+        return None;
+    }
+    let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0;
+    let read = |i: usize| -> f32 {
+        let b = &bytes[i * width..i * width + width];
+        match (float, width) {
+            (true, _) => f32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            (false, 2) => i16::from_ne_bytes([b[0], b[1]]) as f32 / 32768.0,
+            _ => i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0,
+        }
+    };
+    floats.clear();
+    floats.reserve(frames * channels);
+    for f in 0..frames {
+        for c in 0..channels {
+            floats.push(read(if planar { c * frames + f } else { f * channels + c }));
+        }
+    }
+    Some((channels as u32, asbd.mSampleRate.round() as u32))
+}
+
 /// A notification observer, removed when dropped.
 struct Observer(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 
@@ -242,6 +392,8 @@ impl Drop for Observer {
 pub struct Session {
     session: Retained<AVCaptureSession>,
     output: Retained<Output>,
+    /// The device's sound, when asked for and it has some.
+    sound: Option<(Retained<SoundOutput>, Retained<AVCaptureAudioDataOutput>, DispatchRetained<DispatchQueue>)>,
     _video: Retained<AVCaptureVideoDataOutput>,
     _queue: DispatchRetained<DispatchQueue>,
     _observers: Vec<Observer>,
@@ -270,6 +422,17 @@ fn video_settings(fourcc: u32) -> Retained<NSDictionary<NSString, AnyObject>> {
 
 impl Session {
     pub fn start(id: &str, config: &Config, sink: Box<dyn VideoSink>) -> Result<Session, Error> {
+        Session::start_with_sound(id, config, sink, None)
+    }
+
+    /// [`Session::start`], with the device's own sound into `sound` when it has some: a muxed
+    /// device's from the same input, else the audio device beside it as a second input.
+    pub fn start_with_sound(
+        id: &str,
+        config: &Config,
+        sink: Box<dyn VideoSink>,
+        sound: Option<Box<dyn SoundSink>>,
+    ) -> Result<Session, Error> {
         let device = device(id)?;
         let all = formats_of(&device);
         let chosen = choose(&all, config).ok_or_else(|| Error::Failed(format!("camera {id} lists no formats")))?;
@@ -310,6 +473,35 @@ impl Session {
             session.addOutput(&video);
         }
 
+        // the sound: from the muxed input itself, or the audio device beside the card's video
+        // (added as an input of its own); a sound that can't be added leaves the pictures be
+        let muxed = unsafe { AVMediaTypeMuxed }.is_some_and(|m| unsafe { device.hasMediaType(m) });
+        let sound = sound.and_then(|sink| {
+            if !muxed {
+                let paired = paired_audio(&device)?;
+                let input =
+                    unsafe { AVCaptureDeviceInput::initWithDevice_error(AVCaptureDeviceInput::alloc(), &paired) }
+                        .ok()?;
+                if !unsafe { session.canAddInput(&input) } {
+                    tracing::info!(camera = id, "its sound device can't join the session: no sound");
+                    return None;
+                }
+                unsafe { session.addInput(&input) };
+            }
+            let output = SoundOutput::new(sink);
+            let audio = unsafe { AVCaptureAudioDataOutput::new() };
+            let queue = DispatchQueue::new("app.lightair.capture.camera-sound", None);
+            unsafe {
+                audio.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&*output)), Some(&queue));
+                if !session.canAddOutput(&audio) {
+                    tracing::info!(camera = id, "its sound output can't be added: no sound");
+                    return None;
+                }
+                session.addOutput(&audio);
+            }
+            Some((output, audio, queue))
+        });
+
         // the format and frame rate are set with the device locked, and it's kept locked until
         // the session runs, so starting doesn't put the session's own choice back
         let locked = unsafe { device.lockForConfiguration() }.is_ok();
@@ -343,15 +535,24 @@ impl Session {
                 },
             ));
             let out = output.clone();
+            let heard = sound.as_ref().map(|(s, _, _)| s.clone());
             observers.push(Observer::add(
                 unsafe { AVCaptureDeviceWasDisconnectedNotification },
                 Some(&device),
-                move |_| out.stopped("the camera was disconnected"),
+                move |_| {
+                    out.stopped("the camera was disconnected");
+                    if let Some(heard) = &heard {
+                        heard.stopped("the camera was disconnected");
+                    }
+                },
             ));
         }
 
         unsafe {
             if let Some(clock) = session.synchronizationClock() {
+                if let Some((heard, _, _)) = &sound {
+                    let _ = heard.ivars().clock.set(Clock(clock.clone()));
+                }
                 let _ = output.ivars().clock.set(Clock(clock));
             }
             session.startRunning();
@@ -360,10 +561,13 @@ impl Session {
             }
             if !session.isRunning() {
                 output.ivars().alive.store(false, Ordering::Release);
+                if let Some((heard, _, _)) = &sound {
+                    heard.ivars().alive.store(false, Ordering::Release);
+                }
                 return Err(Error::Failed(format!("camera {id} didn't start")));
             }
         }
-        Ok(Session { session, output, _video: video, _queue: queue, _observers: observers, format, fps })
+        Ok(Session { session, output, sound, _video: video, _queue: queue, _observers: observers, format, fps })
     }
 
     pub fn format(&self) -> &Format {
@@ -373,11 +577,18 @@ impl Session {
     pub fn fps(&self) -> f64 {
         self.fps
     }
+
+    pub fn has_sound(&self) -> bool {
+        self.sound.is_some()
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.output.ivars().alive.store(false, Ordering::Release);
+        if let Some((heard, _, _)) = &self.sound {
+            heard.ivars().alive.store(false, Ordering::Release);
+        }
         // (blocks until the camera has stopped, so it can be opened again straight away)
         unsafe { self.session.stopRunning() };
     }
