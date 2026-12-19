@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AudioMix, Bus, Canvas, ClipSettings, Destination, Effect, Id, Layout, Master, MixerStrip, Object, Reconnect,
-    RecordingSettings, Route, Scene, Show, Source, Stinger, Track, TransitionSettings, VirtualCameraSettings,
-    Workspace,
+    AudioMix, Bus, Canvas, CanvasColour, ClipSettings, Destination, Effect, Id, Layout, Master, MixerStrip, Object,
+    Reconnect, RecordingSettings, Route, Scene, Show, Source, Stinger, Track, TransitionSettings,
+    VirtualCameraSettings, Workspace,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +24,11 @@ pub enum Command {
     UpdateCanvas {
         #[serde(alias = "format")]
         canvas: Canvas,
+    },
+    /// A canvas's colour space, range and matrix (its outputs follow it).
+    SetCanvasColour {
+        canvas: Id,
+        colour: CanvasColour,
     },
     #[serde(alias = "RemoveFormat")]
     RemoveCanvas {
@@ -427,6 +432,7 @@ impl Command {
             Command::AddCanvas { .. } => "Add canvas".into(),
             Command::RemoveCanvas { .. } => "Remove canvas".into(),
             Command::UpdateCanvas { .. } => "Change canvas".into(),
+            Command::SetCanvasColour { .. } => "Change canvas colour".into(),
             Command::AddSource { .. } => "Add input".into(),
             Command::RemoveSource { .. } => "Remove input".into(),
             Command::RenameSource { .. } => "Rename input".into(),
@@ -977,6 +983,14 @@ impl Command {
             Command::SetReconnect { reconnect } => {
                 workspace.outputs.reconnect =
                     Reconnect { retries: reconnect.retries.min(100), delay_s: reconnect.delay_s.clamp(1, 60) }
+            }
+            Command::SetCanvasColour { canvas, colour } => {
+                workspace.canvas(*canvas).ok_or(CommandError::NoCanvas(*canvas))?;
+                if *colour == CanvasColour::default() {
+                    workspace.outputs.canvas_colours.remove(canvas);
+                } else {
+                    workspace.outputs.canvas_colours.insert(*canvas, *colour);
+                }
             }
             Command::SetVirtualCamera { settings } => {
                 if let Some(s) = settings.scene {

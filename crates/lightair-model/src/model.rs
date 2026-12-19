@@ -259,6 +259,11 @@ impl Workspace {
         self.canvases.iter().find(|f| f.id == id)
     }
 
+    /// A canvas's colour settings (the defaults when none were set).
+    pub fn canvas_colour(&self, id: Id) -> CanvasColour {
+        self.outputs.canvas_colours.get(&id).copied().unwrap_or_default()
+    }
+
     pub fn track(&self, id: Id) -> Option<&Arc<Track>> {
         self.tracks.iter().find(|t| t.id == id)
     }
@@ -309,6 +314,102 @@ impl Canvas {
     pub fn custom(name: impl Into<String>, width: u32, height: u32) -> Self {
         let even = |v: u32| (v.clamp(16, 7680) / 2) * 2;
         Self { id: Id::new(), name: name.into(), width: even(width), height: even(height), fps_num: 60, fps_den: 1 }
+    }
+}
+
+/// The colour a canvas is mixed in and its outputs carry (lightair/docs/plans/colour-settings.md).
+/// The defaults are what every canvas was before there was a choice: sRGB-encoded colour with
+/// BT.709's primaries and matrix, limited range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanvasColour {
+    pub space: ColourSpace,
+    pub range: ColourRange,
+    /// How colour is packed into Y'CbCr; `None` follows the space ([`ColourSpace::matrix`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<ColourMatrix>,
+}
+
+impl CanvasColour {
+    /// The matrix used: the chosen one, else the space's.
+    pub fn matrix(&self) -> ColourMatrix {
+        self.matrix.unwrap_or(self.space.matrix())
+    }
+
+    /// "Rec.709 · Limited", as a canvas's summary shows it.
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.space.label(), self.range.label())
+    }
+}
+
+/// A canvas's colour space. Rec.2020 and Rec.2100 (PQ, HLG) come with HDR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColourSpace {
+    /// BT.709's primaries with the sRGB curve: how Lightair draws, and what recordings were
+    /// tagged before the choice (players show them as drawn).
+    #[default]
+    Srgb,
+    /// BT.709's primaries, tagged with BT.709's transfer: what broadcast and editing apps expect.
+    Rec709,
+    /// Display P3's primaries with the sRGB curve: recordings tagged so; streams converted to
+    /// Rec.709.
+    DisplayP3,
+}
+
+impl ColourSpace {
+    pub const ALL: [ColourSpace; 3] = [ColourSpace::Rec709, ColourSpace::Srgb, ColourSpace::DisplayP3];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColourSpace::Srgb => "sRGB",
+            ColourSpace::Rec709 => "Rec.709",
+            ColourSpace::DisplayP3 => "Display P3",
+        }
+    }
+
+    /// The matrix "Auto" means for this space.
+    pub fn matrix(self) -> ColourMatrix {
+        ColourMatrix::Bt709
+    }
+}
+
+/// Limited (16–235, video's) or full (0–255) range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColourRange {
+    #[default]
+    Limited,
+    Full,
+}
+
+impl ColourRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            ColourRange::Limited => "Limited",
+            ColourRange::Full => "Full",
+        }
+    }
+}
+
+/// The Y'CbCr matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColourMatrix {
+    Bt709,
+    Bt601,
+    Bt2020,
+}
+
+impl ColourMatrix {
+    pub const ALL: [ColourMatrix; 3] = [ColourMatrix::Bt709, ColourMatrix::Bt601, ColourMatrix::Bt2020];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColourMatrix::Bt709 => "BT.709",
+            ColourMatrix::Bt601 => "BT.601",
+            ColourMatrix::Bt2020 => "BT.2020",
+        }
     }
 }
 
@@ -998,6 +1099,9 @@ pub struct OutputSettings {
     /// What the virtual camera shows.
     #[serde(default)]
     pub virtual_camera: VirtualCameraSettings,
+    /// Each canvas's colour, by canvas, where it isn't the default ([`Workspace::canvas_colour`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub canvas_colours: BTreeMap<Id, CanvasColour>,
 }
 
 /// What the virtual camera shows: one scene or whatever is on air, from a canvas.
@@ -1262,6 +1366,7 @@ impl Default for OutputSettings {
             clips: ClipSettings::default(),
             reconnect: Reconnect::default(),
             virtual_camera: VirtualCameraSettings::default(),
+            canvas_colours: BTreeMap::new(),
         }
     }
 }
@@ -1367,6 +1472,9 @@ pub struct RecordingSettings {
     /// ProRes's flavour (a ProRes recording only).
     #[serde(default, skip_serializing_if = "ProResFlavour::is_default")]
     pub prores: ProResFlavour,
+    /// The recording's range; `None` follows its canvas's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<ColourRange>,
 }
 
 /// The sample format of multitrack audio files.
@@ -1418,6 +1526,7 @@ impl Default for RecordingSettings {
             advanced: EncoderAdvanced::default(),
             keyframe_ms: None,
             prores: ProResFlavour::Standard,
+            range: None,
         }
     }
 }

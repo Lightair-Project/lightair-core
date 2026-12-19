@@ -669,7 +669,7 @@ fn encoder_specification(_hardware: Hardware) -> Option<CFRetained<CFDictionary<
 
 /// CoreVideo's names for the colour code points the encoder tags its stream with (ISO/IEC
 /// 23091-2 values; anything CoreVideo has no name for is read as BT.709).
-fn color_keys(c: &Color) -> (&'static CFString, &'static CFString, &'static CFString) {
+pub fn color_keys(c: &Color) -> (&'static CFString, &'static CFString, &'static CFString) {
     unsafe {
         let primaries = match c.primaries {
             5 => kCVImageBufferColorPrimaries_EBU_3213,
