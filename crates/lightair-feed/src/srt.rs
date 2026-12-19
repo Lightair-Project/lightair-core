@@ -126,6 +126,8 @@ struct Counters {
     connections: AtomicU64,
     /// When the next attempt is, while away.
     retry_at: Mutex<Option<Instant>>,
+    /// The first wait between tries, in milliseconds (0: the default steps).
+    retry_wait_ms: AtomicU64,
     error: Mutex<Option<String>>,
     stop: AtomicBool,
     /// How long each picture's last datagram waited before the socket took it.
@@ -298,6 +300,12 @@ impl SrtSender {
     pub fn take_keyframe_request(&self) -> bool {
         self.counters.keyframe.swap(false, Ordering::Relaxed)
     }
+
+    /// The wait before the first try again after the connection drops, growing by half each
+    /// try after (`crate::backoff`); zero: the default steps from half a second.
+    pub fn set_retry_wait(&self, wait: Duration) {
+        self.counters.retry_wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 impl Drop for SrtSender {
@@ -310,7 +318,8 @@ async fn run(target: SrtTarget, mut rx: mpsc::Receiver<(Bytes, Option<Instant>)>
     let stream_id = target.stream_id();
     let mut backoff = crate::backoff::Backoff::default();
     let wait = |backoff: &mut crate::backoff::Backoff| {
-        let d = backoff.next(Instant::now());
+        let first = Duration::from_millis(c.retry_wait_ms.load(Ordering::Relaxed));
+        let d = backoff.next_from(Instant::now(), Some(first));
         *c.retry_at.lock() = Some(Instant::now() + d);
         d
     };

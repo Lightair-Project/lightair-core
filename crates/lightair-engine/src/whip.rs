@@ -46,6 +46,8 @@ struct Counters {
     queued_bytes: AtomicU64,
     error: Mutex<Option<String>>,
     retry_at: Mutex<Option<Instant>>,
+    /// The first wait between tries, in milliseconds (0: the default steps).
+    retry_wait_ms: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -169,6 +171,12 @@ impl WhipSender {
     pub fn take_keyframe_request(&self) -> bool {
         self.counters.keyframe.swap(false, Ordering::Relaxed)
     }
+
+    /// The wait before the first try again after the connection drops, growing by half each
+    /// try after (`lightair_feed::backoff`); zero: the default steps from half a second.
+    pub fn set_retry_wait(&self, wait: Duration) {
+        self.counters.retry_wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 impl Drop for WhipSender {
@@ -187,7 +195,8 @@ async fn run(url: String, token: Option<String>, mut rx: tokio::sync::mpsc::Rece
             Err(e) => {
                 tracing::debug!("whip: {e}");
                 *c.error.lock() = Some(e);
-                let wait = backoff.next(Instant::now());
+                let first = Duration::from_millis(c.retry_wait_ms.load(Ordering::Relaxed));
+                let wait = backoff.next_from(Instant::now(), Some(first));
                 *c.retry_at.lock() = Some(Instant::now() + wait);
                 // what waits meanwhile is stale
                 let until = tokio::time::Instant::now() + wait;

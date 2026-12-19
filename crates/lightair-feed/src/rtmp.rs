@@ -548,6 +548,8 @@ struct Counters {
     queued: AtomicU64,
     /// When the next attempt is, while away.
     retry_at: Mutex<Option<std::time::Instant>>,
+    /// The first wait between tries, in milliseconds (0: the default steps).
+    retry_wait_ms: AtomicU64,
     /// When the current connection came up (for the backoff).
     connected_at: Mutex<Option<std::time::Instant>>,
     /// Each picture track's decoder configuration record (`avcC` or `hvcC`) and each sound
@@ -853,6 +855,12 @@ impl RtmpSender {
     /// Whether the encoder should make a keyframe now (a reconnect, or data dropped).
     pub fn take_keyframe_request(&self) -> bool {
         self.counters.keyframe.swap(false, Ordering::Relaxed)
+    }
+
+    /// The wait before the first try again after the connection drops, growing by half each
+    /// try after (`crate::backoff`); zero: the default steps from half a second.
+    pub fn set_retry_wait(&self, wait: Duration) {
+        self.counters.retry_wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
     }
 }
 
@@ -1256,9 +1264,11 @@ fn run(url: Url, key: String, bind: Option<crate::net::Bind>, layout: Layout, rx
                 *c.error.lock() = Some(e);
                 // whatever waited is stale now
                 while rx.try_recv().is_ok() {}
-                // 0.5, 1, 2, 4, 8 s, then every 8 s, in steps so a stop isn't held up
+                // 0.5, 1, 2, 4, 8 s, then every 8 s (or from the wait chosen), in steps so a stop
+                // isn't held up
                 let now = std::time::Instant::now();
-                let until = now + backoff.next(now);
+                let first = Duration::from_millis(c.retry_wait_ms.load(Ordering::Relaxed));
+                let until = now + backoff.next_from(now, Some(first));
                 *c.retry_at.lock() = Some(until);
                 while std::time::Instant::now() < until && !c.stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
