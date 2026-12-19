@@ -1,5 +1,8 @@
 //! What the mixer should be: plain data, compiled into a [`crate::Graph`].
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::dsp::Params;
 
 /// The longest sync offset (ms) a track can be delayed by.
@@ -51,6 +54,43 @@ pub struct EffectSpec {
     pub params: Params,
 }
 
+/// A key held down, set from any thread (a global shortcut) and read by the audio thread at
+/// its next block, without the mixer being compiled again. Equal only to its own clones.
+#[derive(Debug, Clone, Default)]
+pub struct Hold(Arc<AtomicBool>);
+
+impl PartialEq for Hold {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Hold {
+    pub fn set(&self, held: bool) {
+        self.0.store(held, Ordering::Relaxed);
+    }
+
+    pub fn held(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// A microphone's push to talk (heard only while its key is held) or push to mute (silent while
+/// it's held). Opens and closes on a 10 ms ramp, with the fader (no click).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Talk {
+    pub key: Hold,
+    /// Push to talk; else push to mute.
+    pub push_to_talk: bool,
+}
+
+impl Talk {
+    /// Whether the strip's sound passes now.
+    pub fn open(&self) -> bool {
+        self.key.held() == self.push_to_talk
+    }
+}
+
 /// A channel strip: a track or a bus.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Strip {
@@ -72,6 +112,8 @@ pub struct Strip {
     /// −1 (left) .. 1 (right); unity in both sides at the centre.
     pub pan: f32,
     pub mute: bool,
+    /// Push to talk or push to mute.
+    pub talk: Option<Talk>,
     /// Solo (listen): while any strip is soloed the cue mix carries only the soloed strips,
     /// heard after their fader and pan (a soloed strip needs no cue send). Program and the
     /// other mixes are untouched: solo is for monitoring, never changes what goes on air.
@@ -102,6 +144,7 @@ impl Strip {
             gain_db: 0.0,
             pan: 0.0,
             mute: false,
+            talk: None,
             solo: false,
             dest: Dest::Program,
             sends: Vec::new(),

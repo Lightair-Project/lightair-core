@@ -670,6 +670,17 @@ pub struct Track {
     /// tracks. What goes on air is untouched.
     #[serde(default)]
     pub solo: bool,
+    /// How the track's sound opens: always, only while its key is held (push to talk), or
+    /// always but while its key is held (push to mute).
+    #[serde(default)]
+    pub talk: TalkMode,
+    /// The key held for push to talk or push to mute, as global shortcuts store keys
+    /// ("cmd-shift-t"); none: not set.
+    #[serde(default)]
+    pub talk_keys: Option<String>,
+    /// A key that mutes or unmutes the track from any app.
+    #[serde(default)]
+    pub mute_keys: Option<String>,
     /// Where the fader's output goes.
     #[serde(default)]
     pub route: Route,
@@ -704,6 +715,9 @@ impl Track {
             mono: false,
             sync_ms: 0,
             solo: false,
+            talk: TalkMode::Always,
+            talk_keys: None,
+            mute_keys: None,
             route: Route::Master,
             sends: Vec::new(),
             record: false,
@@ -711,6 +725,19 @@ impl Track {
             named: false,
         }
     }
+}
+
+/// How a track's sound opens (a microphone's push to talk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TalkMode {
+    /// Always on (muted only by its mute).
+    #[default]
+    Always,
+    /// Silent except while its key is held.
+    PushToTalk,
+    /// On except while its key is held.
+    PushToMute,
 }
 
 /// Which channels of its source a track takes (0-based).

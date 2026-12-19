@@ -26,7 +26,7 @@ pub use model::{
     EncoderAdvanced, Encoding, ProResFlavour, RateControl, VideoProfile,
     EnhancedBroadcasting, Fit, Id, IpFamily, Layout, MASTER_ID, Master, MixerStrip, MultitrackFormat, MultitrackPoint,
     NetworkOptions, Object, OutputSettings, Pad, PtzCamera, Reconnect, RecordingSettings, Route, Scene,
-    ScreenZoomPointer, Segment, Send, Shape, ShapeKind, Show, Source, Stinger, StreamDelay, StreamOptions, Track,
+    ScreenZoomPointer, Segment, Send, Shape, ShapeKind, Show, Source, Stinger, StreamDelay, StreamOptions, TalkMode, Track,
     TrackChannels, TransitionKind, TransitionSettings, VideoEncoder, VirtualCameraSettings, Workspace,
 };
 

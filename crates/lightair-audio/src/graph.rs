@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::dsp::{Ctx, Params, Processor};
 use crate::meter::{LoudnessMeter, Meter};
 use crate::smooth::Smoothed;
-use crate::spec::{Channels, Dest, EffectSpec, GraphSpec, MAX_SYNC_MS, NodeId, Role, Warning};
+use crate::spec::{Channels, Dest, EffectSpec, GraphSpec, MAX_SYNC_MS, NodeId, Role, Talk, Warning};
 
 mod pdc;
 mod sync_delay;
@@ -135,6 +135,8 @@ struct StripRt {
     mono: bool,
     inserts: Vec<Slot>,
     fader: Smoothed,
+    /// Push to talk or push to mute, and its gain.
+    talk: Option<(Talk, Smoothed)>,
     pan_l: Smoothed,
     pan_r: Smoothed,
     out: Out,
@@ -328,6 +330,10 @@ impl Graph {
                     mono: s.mono,
                     inserts: s.inserts.iter().map(|e| Slot::new(e, sr, &keys)).collect(),
                     fader: Smoothed::new(if s.mute { 0.0 } else { db_to_gain(s.gain_db) }, ramp),
+                    talk: s.talk.clone().map(|t| {
+                        let open = if t.open() { 1.0 } else { 0.0 };
+                        (t, Smoothed::new(open, ramp))
+                    }),
                     pan_l: Smoothed::new(gl, ramp),
                     pan_r: Smoothed::new(gr, ramp),
                     out: match dest {
@@ -544,6 +550,9 @@ impl Graph {
             s.solo_tap.continue_from(&o.solo_tap);
             s.trim.continue_from(&o.trim);
             s.fader.continue_from(&o.fader);
+            if let (Some((_, g)), Some((_, og))) = (&mut s.talk, &o.talk) {
+                g.continue_from(og);
+            }
             s.pan_l.continue_from(&o.pan_l);
             s.pan_r.continue_from(&o.pan_r);
             for send in &mut s.sends {
@@ -637,8 +646,18 @@ impl Graph {
                 slot.proc.process(&mut s.pre.l[..n], &mut s.pre.r[..n], &ctx);
                 reduction += slot.proc.reduction_db();
             }
-            // fader and pan
+            // fader (and push to talk) and pan
             s.fader.fill(&mut g0[..n]);
+            if let Some((t, g)) = &mut s.talk {
+                let want = if t.open() { 1.0 } else { 0.0 };
+                if g.target() != want {
+                    g.set(want);
+                }
+                g.fill(&mut g3[..n]);
+                for (a, b) in g0[..n].iter_mut().zip(&g3[..n]) {
+                    *a *= b;
+                }
+            }
             s.pan_l.fill(&mut g1[..n]);
             s.pan_r.fill(&mut g2[..n]);
             for i in 0..n {
