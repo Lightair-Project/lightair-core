@@ -94,11 +94,22 @@ pub struct Look {
     /// result's height: the backdrop shows through it.
     #[serde(default)]
     pub inset: f32,
+    /// Motion blur on the zoom camera, pans and the pointer (docs/plans/screen-studio.md, 4.3).
+    #[serde(default = "yes")]
+    pub motion_blur: bool,
+    /// How long the blur's shutter is open, in degrees of a frame: 180 is the film standard,
+    /// 360 the whole frame time (a longer streak), 0 none.
+    #[serde(default = "shutter_degrees")]
+    pub shutter: f32,
+}
+
+fn shutter_degrees() -> f32 {
+    180.0
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { backdrop: -1, padding: 0.0, radius: 0.015, shadow: 0.5, inset: 0.0 }
+        Look { backdrop: -1, padding: 0.0, radius: 0.015, shadow: 0.5, inset: 0.0, motion_blur: true, shutter: 180.0 }
     }
 }
 

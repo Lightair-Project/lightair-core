@@ -75,6 +75,8 @@ pub struct Renderer {
     pub subtitles: Option<PathBuf>,
     /// The screen read in time order (as a clip in a sequence).
     stream: Option<crate::media::Stream>,
+    /// The frame rate being drawn at (the motion blur shutter is a share of a frame's time).
+    fps: f64,
 }
 
 fn even(v: f32) -> u32 {
@@ -105,6 +107,7 @@ impl Renderer {
             decode_size,
             subtitles: None,
             stream: None,
+            fps: 30.0,
         })
     }
 
@@ -171,6 +174,19 @@ impl Renderer {
             _ => (None, Vec::new()),
         };
         let view = self.camera.at(source_ms);
+        // motion blur: the camera and pointer through the shutter, only while they move
+        let look = self.edit.look;
+        let blur = crate::motion_blur::plan(
+            crate::motion_blur::Shutter { on: look.motion_blur && !self.edit.zoom_feel.instant, degrees: look.shutter },
+            self.fps,
+            source_ms as f64,
+            bx,
+            &|t| self.camera.at_f(t),
+            &|t| match (&self.pointer, p.hidden) {
+                (Some(tr), false) => tr.at_f(t, bx.2),
+                _ => None,
+            },
+        );
         let masks = self
             .edit
             .masks
@@ -191,7 +207,7 @@ impl Renderer {
             click_style: p.clicks,
             clicks,
         };
-        let mut out = self.compositor.render(&frame);
+        let mut out = self.compositor.render_with_blur(&frame, blur.as_ref());
         // the keys pressed, over the result (not zoomed with the screen)
         if let Some(k) = self.keys.as_ref().filter(|k| k.active_at(source_ms)) {
             crate::keycaps::blend_over(&mut out, self.edit.size, &k.shown(source_ms, self.edit.size));
@@ -209,6 +225,7 @@ impl Renderer {
     /// The frame at source time `s` (no cuts: a studio_take as a clip in a sequence), reading the
     /// screen in time order.
     pub fn source_frame(&mut self, s: u64, fps: f64) -> Option<Vec<u8>> {
+        self.fps = fps;
         if self.stream.is_none() {
             self.stream = Some(crate::media::Stream::new(&self.source.video, self.decode_size, fps));
         }
@@ -229,6 +246,7 @@ impl Renderer {
         fps: f64,
         mut each: impl FnMut(u64, Vec<u8>) -> bool,
     ) -> Result<(), MediaError> {
+        self.fps = fps;
         let total = self.duration_ms();
         let first = (from_ms as f64 * fps / 1000.0).floor() as u64;
         let frames = (total as f64 * fps / 1000.0).ceil() as u64;

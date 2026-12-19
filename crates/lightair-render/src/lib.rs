@@ -39,6 +39,7 @@ mod mip;
 pub mod mix;
 pub mod moments;
 pub mod motion;
+pub mod motion_blur;
 pub mod multicam;
 pub mod native;
 pub mod pointer;

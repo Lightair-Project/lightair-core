@@ -131,6 +131,23 @@ impl Track {
         Some(PointerDraw { x, y, shape, opacity: self.opacity_at(t_ms), tilt })
     }
 
+    /// Where the pointer is at source time `t_ms`, to a fraction of a millisecond, between the
+    /// 240 Hz samples (motion blur's samples): as [`Track::at`], its position only.
+    pub fn at_f(&self, t_ms: f64, screen_w_px: f32) -> Option<PointerDraw> {
+        let f = t_ms.max(0.0) / 1000.0 * HZ;
+        let last = self.samples.len().checked_sub(1)?;
+        let (i, k) = ((f as usize).min(last), (f - f.floor()) as f32);
+        let a = self.samples[i];
+        let b = self.samples[(i + 1).min(last)];
+        if a.0.is_nan() || b.0.is_nan() {
+            return self.at(t_ms as u64, screen_w_px);
+        }
+        let mut p = self.at(t_ms as u64, screen_w_px)?;
+        p.x = a.0 + (b.0 - a.0) * k;
+        p.y = a.1 + (b.1 - a.1) * k;
+        Some(p)
+    }
+
     /// 1 shown .. 0 hidden: faded out once it has been still a while (clicks count as activity),
     /// or while keys are pressed (unless it has moved since).
     fn opacity_at(&self, t_ms: u64) -> f32 {

@@ -195,7 +195,12 @@ impl Camera {
 
     /// The view at source time `t_ms`.
     pub fn at(&self, t_ms: u64) -> View {
-        let f = t_ms as f64 / 1000.0 * HZ;
+        self.at_f(t_ms as f64)
+    }
+
+    /// The view at source time `t_ms`, to a fraction of a millisecond (motion blur's samples).
+    pub fn at_f(&self, t_ms: f64) -> View {
+        let f = t_ms.max(0.0) / 1000.0 * HZ;
         let i = f.floor() as usize;
         let Some(a) = self.samples.get(i) else { return self.samples.last().copied().unwrap_or(View::WHOLE) };
         let Some(b) = self.samples.get(i + 1) else { return *a };

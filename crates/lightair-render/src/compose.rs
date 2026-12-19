@@ -1128,6 +1128,13 @@ impl Compositor {
 
     /// Composites one frame; RGBA, top row first.
     pub fn render(&mut self, f: &Frame) -> Vec<u8> {
+        self.render_with_blur(f, None)
+    }
+
+    /// As [`Compositor::render`], with motion blur: the screen drawn once for each of `blur`'s
+    /// samples, blended in as a running average, and the pointer as a streak of copies
+    /// ([`crate::motion_blur`]). `None`: the frame as it always was.
+    pub fn render_with_blur(&mut self, f: &Frame, blur: Option<&crate::motion_blur::Blur>) -> Vec<u8> {
         // the screen's texture, made again only when its size changes
         if self.screen.as_ref().is_none_or(|(_, s)| *s != f.screen_size) {
     /// A picture drawn behind the screen in place of the backdrop's gradient (`None`: the gradient
@@ -1202,7 +1209,20 @@ impl Compositor {
         for (k, m) in masks.iter().enumerate() {
             screen[44 + k * 4..48 + k * 4].copy_from_slice(&[m.0, m.1, m.2, m.3]);
         }
-        draws.push((screen, Tex::Screen, None, None));
+        match blur.filter(|b| b.screen_moving) {
+            Some(b) => {
+                for (k, sub) in b.subs.iter().enumerate() {
+                    let mut u = screen;
+                    let (sx, sy, sw, sh) = sub.view.rect();
+                    u[8..12].copy_from_slice(&[sx, sy, sw, sh]);
+                    // the running average: each sample over the ones before, 1/1, 1/2, 1/3 …
+                    u[14] = 1.0 / (k + 1) as f32;
+                    u[42] = ((sub.view.scale - 1.0) * 0.6).clamp(0.0, 0.6);
+                    draws.push((u, Tex::Screen, None, None));
+                }
+            }
+            None => draws.push((screen, Tex::Screen, None, None)),
+        }
         // screen fractions → result pixels, through the view
         let place = |x: f32, y: f32| (bx.0 + (x - vx) / vw * bx.2, bx.1 + (y - vy) / vh * bx.3);
         let inside = |p: (f32, f32)| p.0 >= bx.0 && p.0 <= bx.0 + bx.2 && p.1 >= bx.1 && p.1 <= bx.1 + bx.3;
@@ -1236,7 +1256,35 @@ impl Compositor {
                     _ => (Sprite::Arrow, p.tilt),
                 };
                 let hot = self.sprites[&s].1;
-                draws.push(sprite(s, at, size, hot, tilt, p.opacity));
+                match blur.filter(|b| b.subs.iter().any(|s| s.pointer.is_some())) {
+                    // moving: a streak of copies along its path through the shutter
+                    Some(b) => {
+                        let copies: Vec<_> = b
+                            .subs
+                            .iter()
+                            .filter_map(|s| {
+                                let q = s.pointer?;
+                                let (sx, sy, sw, sh) = s.view.rect();
+                                let at = (bx.0 + (q.x - sx) / sw * bx.2, bx.1 + (q.y - sy) / sh * bx.3);
+                                Some((at, f.pointer_px * s.view.scale, q.tilt))
+                            })
+                            .collect();
+                        let path: f32 =
+                            copies.windows(2).map(|w| (w[1].0.0 - w[0].0.0).hypot(w[1].0.1 - w[0].0.1)).sum();
+                        let alpha = crate::motion_blur::pointer_alpha(size, path, copies.len());
+                        // the shutter's middle counts most and is drawn last (on top): the streak
+                        // fades out towards both its ends
+                        let n = copies.len();
+                        let mut order: Vec<_> = copies.into_iter().enumerate().filter(|(_, c)| inside(c.0)).collect();
+                        let weight = |i: usize| crate::motion_blur::tent(i, n);
+                        order.sort_by(|a, b| weight(a.0).total_cmp(&weight(b.0)));
+                        for (i, (at, px, tilt_q)) in order {
+                            let tilt = if s == Sprite::Arrow { tilt_q } else { tilt };
+                            draws.push(sprite(s, at, px, hot, tilt, p.opacity * (alpha * weight(i)).min(1.0)));
+                        }
+                    }
+                    None => draws.push(sprite(s, at, size, hot, tilt, p.opacity)),
+                }
             }
         }
 
