@@ -2072,6 +2072,70 @@ impl Sequence {
         }
     }
 
+    /// Whether the main track's clips are end to end from the start (nothing for the magnet to
+    /// close). A main track with no clips counts as packed.
+    pub fn main_is_packed(&self) -> bool {
+        let Some(t) = self.main_track() else { return true };
+        let mut at = 0;
+        let mut clips: Vec<&Clip> = self.tracks[t].clips.iter().collect();
+        clips.sort_by_key(|c| c.start_ms);
+        clips.iter().all(|c| {
+            let ok = c.start_ms == at;
+            at = c.end_ms();
+            ok
+        })
+    }
+
+    /// The magnet: closes the gaps on the main track (its clips end to end from the start, in
+    /// their order). What goes with a clip as it moves up: the clips linked with it and the
+    /// clips on other tracks that start inside it (connected to it), each by as much. Locked
+    /// tracks stay put (a locked main track isn't closed). Whether anything moved.
+    pub fn close_main_gaps(&mut self) -> bool {
+        let Some(main) = self.main_track().filter(|t| !self.tracks[*t].locked) else { return false };
+        self.tracks[main].sort();
+        // (clip, old start, old end, how far it moves up), for the clips that move
+        let mut at = 0;
+        let mut shifts: Vec<(Id, u64, u64, u64)> = Vec::new();
+        for c in &self.tracks[main].clips {
+            let by = c.start_ms.saturating_sub(at);
+            if by > 0 {
+                shifts.push((c.id, c.start_ms, c.end_ms(), by));
+            }
+            at += c.end_ms().saturating_sub(c.start_ms);
+        }
+        if shifts.is_empty() {
+            return false;
+        }
+        let mut moves: std::collections::HashMap<Id, u64> = std::collections::HashMap::new();
+        let mains: Vec<Id> = self.tracks[main].clips.iter().map(|c| c.id).collect();
+        for (id, start, end, by) in &shifts {
+            moves.insert(*id, *by);
+            for (ti, t) in self.tracks.iter().enumerate() {
+                if ti == main || t.locked {
+                    continue;
+                }
+                for c in &t.clips {
+                    let linked = self.clip(*id).and_then(|m| m.link).is_some_and(|l| c.link == Some(l));
+                    let inside = c.start_ms >= *start && c.start_ms < *end;
+                    if (linked || inside) && !mains.contains(&c.id) {
+                        moves.entry(c.id).or_insert(*by);
+                    }
+                }
+            }
+        }
+        for t in &mut self.tracks {
+            let mut floor = 0;
+            for c in &mut t.clips {
+                if let Some(by) = moves.get(&c.id) {
+                    c.start_ms = c.start_ms.saturating_sub(*by).max(floor);
+                }
+                floor = floor.max(c.end_ms());
+            }
+            t.sort();
+        }
+        true
+    }
+
     /// Cuts away what's before `at` of the clips under it (`only`: those clips; else every
     /// unlocked one). Their ids.
     pub fn delete_left(&mut self, at: u64, only: &[Id]) -> Vec<Id> {
