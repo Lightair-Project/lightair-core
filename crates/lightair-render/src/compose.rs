@@ -1230,6 +1230,7 @@ impl Compositor {
         self.scopes.is_some()
     }
 
+    #[cfg(target_os = "macos")]
     fn scope_collect(&mut self) {
         if let Some(tap) = self.scopes.as_mut() {
             tap.collect(&self.device);

@@ -108,7 +108,7 @@ pub struct ScopeStats {
     /// Lowest and highest code of R, G, B and luma.
     pub min: [u8; 4],
     pub max: [u8; 4],
-    /// The share (0 to 1) of samples with a channel at 254 or 255 (clipped highlights).
+    /// The share (0 to 1) of samples with luma at code 253 or above (clipped highlights).
     pub clipping: f32,
 }
 
@@ -579,7 +579,8 @@ fn stats_of(hist: &[u32]) -> ScopeStats {
         s.max[ch] = bins.iter().rposition(|&n| n > 0).unwrap_or(0) as u8;
     }
     if total > 0 {
-        let clipped = (0..3).map(|ch| hist[ch * 256 + 254] as u64 + hist[ch * 256 + 255] as u64).max().unwrap_or(0);
+        // highlights: the luma at 253 or above (saturated colours aren't clipping)
+        let clipped: u64 = (253..256).map(|b| hist[768 + b] as u64).sum();
         s.clipping = clipped as f32 / total as f32;
     }
     s

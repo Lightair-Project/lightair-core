@@ -139,7 +139,7 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>) {
         c = mix(BACK, tint, a);
     } else if kind == 2u {
         let n = atomicLoad(&vect[id.y * 256u + id.x]);
-        let a = glow(n, gain * 1.6);
+        let a = glow(n, gain * 3.0);
         c = mix(BACK, vec3<f32>(0.78, 0.96, 0.82), a);
     } else {
         // histogram: bars from the bottom, the ends clipped to the top
