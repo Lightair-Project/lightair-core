@@ -1,0 +1,61 @@
+# lightair-core's whole test suite and clippy, on the two platforms Lightair ships on: what
+# `cargo xtask check` runs on a developer's machine (clippy with warnings denied, then
+# `cargo test --workspace`), on every pull request and every push to main. lightair-core is
+# public, so this runs on GitHub's free minutes. (media-oracle.yml is the separate FFmpeg
+# comparison job; licences.yml the licence, ban and author checks.)
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# a newer push to the same pull request replaces the run still going
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # a codec library that isn't found fails the build instead of skipping its tests
+  LIGHTAIR_REQUIRE_CODECS: "1"
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # libvpx from Homebrew, SVT-AV1 built from its 3.1 release source (Homebrew's is 4.x,
+      # which lightair-svtav1 refuses at run time), as media-oracle.yml does
+      - name: The codec libraries Lightair links (libvpx, SVT-AV1)
+        run: |
+          brew install libvpx pkgconf cmake nasm
+          echo "LIGHTAIR_VPX_LIB_DIR=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          echo "LIGHTAIR_SVTAV1_SOURCE=build" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # the codec libraries from vcpkg (static, dynamic CRT), as the crates' build scripts expect;
+      # NASM for rav1d's assembly
+      - name: The codec libraries Lightair links (libvpx, SVT-AV1) and NASM
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y
+          echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install libvpx:x64-windows-static-md svt-av1:x64-windows-static-md
+          lib="$VCPKG_INSTALLATION_ROOT/installed/x64-windows-static-md/lib"
+          echo "LIGHTAIR_VPX_LIB_DIR=$lib" >> "$GITHUB_ENV"
+          echo "LIGHTAIR_SVTAV1_LIB_DIR=$lib" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
