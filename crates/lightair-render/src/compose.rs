@@ -240,6 +240,10 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         let lo = mix(u.c0.rgb, u.c1.rgb, clamp(t * 2.0, 0.0, 1.0));
         let hi = mix(u.c1.rgb, u.c2.rgb, clamp(t * 2.0 - 1.0, 0.0, 1.0));
         var c = mix(lo, hi, step(0.5, t));
+        // a wallpaper or picture instead of the gradient (its covering part in `uv`)
+        if (u.mode.z > 1.5) {
+            c = textureSampleLevel(tex, samp, u.uv.xy + uv * u.uv.zw, 0.0).rgb;
+        }
         let blur = u.dir_shadow.z;
         let centre = u.shadow_rect.xy + u.shadow_rect.zw * 0.5 + vec2(0.0, blur * 0.35);
         let d = rounded_box(v.px - centre, u.shadow_rect.zw * 0.5, u.mode.y);
@@ -536,6 +540,7 @@ enum Tex {
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    Wallpaper,
     pipeline: wgpu::RenderPipeline,
     /// The same shader writing its colour as it is (layers with a blend mode, which work out the
     /// whole result themselves; the finished frame copied on to the target).
@@ -566,6 +571,8 @@ pub struct Compositor {
     imported: std::collections::HashSet<usize>,
     /// macOS, iOS: decoders' Y'CbCr pictures converted for drawing ([`crate::convert`]), by slot:
     /// each slot's texture used again for the next picture of the same size.
+    /// A picture drawn as the backdrop instead of its gradient (a wallpaper or the person's own).
+    wallpaper: Option<(wgpu::Texture, (u32, u32))>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     converted: HashMap<usize, wgpu::Texture>,
     /// Frames stay in [`Compositor::target`], neither read back nor presented.
@@ -1026,6 +1033,7 @@ impl Compositor {
             fx: None,
             fx_out: Vec::new(),
             adjust: Vec::new(),
+            wallpaper: None,
             #[cfg(target_os = "macos")]
             surface: None,
             #[cfg(target_os = "macos")]
@@ -1106,6 +1114,12 @@ impl Compositor {
     pub fn render(&mut self, f: &Frame) -> Vec<u8> {
         // the screen's texture, made again only when its size changes
         if self.screen.as_ref().is_none_or(|(_, s)| *s != f.screen_size) {
+    /// A picture drawn behind the screen in place of the backdrop's gradient (`None`: the gradient
+    /// again). RGBA, `size` pixels; it covers the result, cropped to fit.
+    pub fn set_wallpaper(&mut self, picture: Option<(&[u8], (u32, u32))>) {
+        self.wallpaper = picture.map(|(rgba, size)| (Self::texture_of(&self.device, &self.queue, rgba, size), size));
+    }
+
             let t = Self::texture_of(&self.device, &self.queue, f.screen, f.screen_size);
             self.screen = Some((t, f.screen_size));
         } else if let Some((t, s)) = &self.screen {
@@ -1147,11 +1161,18 @@ impl Compositor {
         back[32..36].copy_from_slice(&[a.cos(), a.sin(), oh * 0.035, self.look.shadow]);
         back[36..40].copy_from_slice(&[card.0, card.1, card.2, card.3]);
         // no backdrop: nothing behind the screen (the frame as cleared)
-        if self.look.backdrop >= 0 {
-            draws.push((back, Tex::Blank, None, None));
+        if self.look.backdrop >= 0 || self.wallpaper.is_some() {
+            draws.push((back, if self.wallpaper.is_some() { Tex::Wallpaper } else { Tex::Blank }, None, None));
         }
         let (vx, vy, vw, vh) = f.view.rect();
         let mut screen = base([bx.0, bx.1, bx.2, bx.3]);
+        // a wallpaper: covering the result, the part of the picture that fits
+        if let Some((_, (pw, ph))) = &self.wallpaper {
+            let (pa, oa) = (*pw as f32 / (*ph).max(1) as f32, ow / oh);
+            let (cw, ch) = if pa > oa { (oa / pa, 1.0) } else { (1.0, pa / oa) };
+            back[8..12].copy_from_slice(&[(1.0 - cw) / 2.0, (1.0 - ch) / 2.0, cw, ch]);
+            back[14] = 2.0;
+        }
         screen[8..12].copy_from_slice(&[vx, vy, vw, vh]);
         screen[12..16].copy_from_slice(&[1.0, radius, 1.0, 0.0]);
         let masks: Vec<_> = f.masks.iter().take(4).collect();
@@ -1776,6 +1797,7 @@ impl Compositor {
                 Some((self.bind(u, tex, if blended { &back } else { &self.blank }, mask, curves), blended))
             })
             .collect();
+                    Tex::Wallpaper => self.wallpaper.as_ref().map_or(&self.blank, |(t, _)| t),
         let clear = if self.transparent { wgpu::Color::TRANSPARENT } else { wgpu::Color::BLACK };
         let pass =
             |encoder: &'_ mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>| {

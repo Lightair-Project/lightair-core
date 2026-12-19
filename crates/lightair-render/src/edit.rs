@@ -135,6 +135,10 @@ pub struct Edit {
     pub look: Look,
     #[serde(default)]
     pub zoom_feel: ZoomFeel,
+    /// A picture (a wallpaper, or the person's own) behind the screen in place of the backdrop's
+    /// gradient: its file's path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
     /// The result's size (width, height).
     pub size: (u32, u32),
 }
@@ -150,6 +154,7 @@ impl Edit {
             pointer: Pointer::default(),
             look: Look::default(),
             zoom_feel: ZoomFeel::default(),
+            picture: None,
             size: (1920, 1080),
         }
     }

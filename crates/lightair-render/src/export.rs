@@ -84,8 +84,8 @@ impl Renderer {
         let probe = media::probe(&source.video)?;
         let log = source.log.as_ref().and_then(|p| Log::read(p).ok());
         let pointer = log.as_ref().map(|l| Track::build_with(l, probe.duration_ms, &edit.pointer));
-        let keys = Self::keys_of(log.as_ref(), edit);
-        let compositor = Compositor::new(edit.size, edit.look).map_err(MediaError::Failed)?;
+        let mut compositor = Compositor::new(edit.size, edit.look).map_err(MediaError::Failed)?;
+        Self::set_picture(&mut compositor, edit);
         let aspect = probe.width as f32 / probe.height.max(1) as f32;
         let bx = compositor.screen_box(aspect);
         let k = ((bx.2 * 2.0) / probe.width as f32).min(1.0);
@@ -107,6 +107,18 @@ impl Renderer {
     fn camera_of(edit: &Edit, probe: &Probe, pointer: Option<&Track>) -> Camera {
         Camera::build_with(&edit.zooms, probe.duration_ms, &edit.zoom_feel, |t| pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y)))
     }
+    /// The backdrop's picture (if the edit has one and it opens): read to cover the result, at
+    /// most as wide as 2560.
+    fn set_picture(compositor: &mut Compositor, edit: &Edit) {
+        let Some(path) = edit.picture.as_deref().map(std::path::Path::new) else { return };
+        let Ok(c) = media::contents(path) else { return };
+        let k = (2560.0 / c.width.max(1) as f32).min(1.0);
+        let size = (((c.width as f32 * k) as u32).max(2) & !1, ((c.height as f32 * k) as u32).max(2) & !1);
+        if let Ok(rgba) = media::frame_at(path, 0, size) {
+            compositor.set_wallpaper(Some((&rgba, size)));
+        }
+    }
+
 
     /// Takes changed zooms (only the camera is made again).
     pub fn set_zooms(&mut self, zooms: &[crate::edit::Zoom]) {
