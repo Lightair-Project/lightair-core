@@ -564,6 +564,8 @@ pub struct Compositor {
     curve_tex: HashMap<u64, wgpu::Texture>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// Mip chains of pictures drawn much smaller than they are.
+    mips: crate::mip::Mips,
     target: wgpu::Texture,
     readback: wgpu::Buffer,
     size: (u32, u32),
@@ -997,6 +999,7 @@ impl Compositor {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -1017,6 +1020,7 @@ impl Compositor {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let mips = crate::mip::Mips::new(&device);
         let mut c = Compositor {
             blank: Self::texture_of(&device, &queue, &[0, 0, 0, 0], (1, 1)),
             device,
@@ -1028,6 +1032,7 @@ impl Compositor {
             curve_tex: HashMap::new(),
             layout,
             sampler,
+            mips,
             target,
             readback,
             size,
@@ -1768,6 +1773,32 @@ impl Compositor {
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", windows)))]
         let view = self.target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        // pictures drawn at under half their size are sampled from a mip chain made now, so a big
+        // picture in a small box doesn't shimmer
+        let mut chained: Vec<Option<wgpu::Texture>> = vec![None; draws.len()];
+        if crate::mip::enabled() {
+            for (n, (u, t, _, _)) in draws.iter().enumerate() {
+                let (src, key) = match t {
+                    Tex::Slot(i) => (self.slots.get(*i).map(|s| &s.0), *i),
+                    Tex::Fx(i) => (self.fx_out.get(*i).and_then(Option::as_ref), (1 << 20) + *i),
+                    _ => continue,
+                };
+                let Some(src) = src else { continue };
+                // picture layers without hidden areas (those measure their cells in the picture)
+                if !(u[12] > 1.5 && u[12] < 3.5) || u[40] > 0.5 || src.width() < 4 || src.height() < 4 {
+                    continue;
+                }
+                let (sw, sh) = (u[10].abs() * src.width() as f32, u[11].abs() * src.height() as f32);
+                if sw < 1.0 || sh < 1.0 {
+                    continue;
+                }
+                let ratio = (u[6] / sw).min(u[7] / sh);
+                if let Some(levels) = crate::mip::levels_for(ratio) {
+                    chained[n] = self.mips.chain(&self.device, &mut encoder, key, src, levels);
+                }
+            }
+        }
+        self.mips.end_frame();
         // a layer with a blend mode reads what's under it: the frame is drawn apart (`work`),
         // copied before each such layer (`back`), then put on the target
         let blends = draws.iter().any(|(u, t, _, _)| u[64] > 0.5 || matches!(t, Tex::Backdrop));
@@ -1793,7 +1824,8 @@ impl Compositor {
         // (an adjustment layer's group is made as it's drawn: its picture is what's under it)
         let groups: Vec<Option<(wgpu::BindGroup, bool)>> = draws
             .iter()
-            .map(|(u, t, m, cv)| {
+            .enumerate()
+            .map(|(n, (u, t, m, cv))| {
                 let tex = match t {
                     Tex::Sprite(s) => &self.sprites[s].0,
                     Tex::Screen => self.screen.as_ref().map_or(&self.blank, |(t, _)| t),
@@ -1802,6 +1834,7 @@ impl Compositor {
                     Tex::Blank => &self.blank,
                     Tex::Backdrop => return None,
                 };
+                let tex = chained[n].as_ref().unwrap_or(tex);
                 let mask = m.and_then(|id| self.mask_tex.get(&id)).unwrap_or(&self.blank);
                 let curves = cv.and_then(|id| self.curve_tex.get(&id)).unwrap_or(&self.blank);
                 let blended = u[64] > 0.5;

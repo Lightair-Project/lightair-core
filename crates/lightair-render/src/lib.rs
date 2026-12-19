@@ -35,6 +35,7 @@ pub mod keys;
 pub mod loudness;
 pub mod mask;
 pub mod media;
+mod mip;
 pub mod mix;
 pub mod motion;
 pub mod multicam;
