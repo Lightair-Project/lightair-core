@@ -180,6 +180,20 @@ pub(crate) const TOOLS: &[Tool] = &[
         ..BASE
     },
     Tool {
+        name: "projectors",
+        title: "Projectors and the multiview",
+        description: "A projector shows one picture full screen on a monitor or in a window: the program, Studio mode's preview, a canvas, a scene (on air or not), a source alone, or the multiview (many scenes or sources at once with tally and meters). list says what's open and the monitors (counted from 1); open opens one (display: a monitor's number, or none for a window); close closes one by id, or all; multiview_get and multiview_set read and change the multiview's layout (2x2, 3x3, 1+4, 1+8, 2+8), what its tiles show (scenes, sources, custom) and its tally, names, meters and clock.",
+        actions: &[
+            ("list", "projector.list", ""),
+            ("open", "projector.open", ""),
+            ("close", "projector.close", ""),
+            ("multiview_get", "multiview.get", ""),
+            ("multiview_set", "multiview.set", ""),
+        ],
+        properties: r#"{"what": {"type": "string", "enum": ["program", "preview", "canvas", "scene", "source", "multiview"], "description": "open: what it shows"}, "name": {"type": "string", "description": "open: the canvas's, scene's or source's id or name"}, "display": {"type": "integer", "description": "open: the monitor's number (from list); none: a window"}, "id": {"type": "integer", "description": "close: the projector's id"}, "all": {"type": "boolean", "description": "close: every projector"}, "layout": {"type": "string", "enum": ["2x2", "3x3", "1+4", "1+8", "2+8"]}, "shows": {"type": "string", "enum": ["scenes", "sources", "custom"]}, "tally": {"type": "boolean"}, "names": {"type": "boolean"}, "meters": {"type": "boolean"}, "clock": {"type": "boolean"}}"#,
+        ..BASE
+    },
+    Tool {
         name: "transitions",
         title: "Transitions",
         description: "How scenes change on air. get: the default transition and each scene's own; set: the default (no `scene`) or one scene's (`scene`; `clear` to use the default again). Kinds: cut, fade, move, slide, wipe, dip, stinger (a video: `stinger` {path, cut_ms}, the moment the scene changes under it), scene (a scene played as the transition: `transition_scene`).",

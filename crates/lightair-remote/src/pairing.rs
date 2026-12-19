@@ -96,6 +96,8 @@ const READ_ONLY: &[&str] = &[
     "outputs.list",
     "output.list",
     "canvas.list",
+    "projector.list",
+    "multiview.get",
     "canvas.get",
     "issues.list",
     "deck.get",

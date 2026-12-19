@@ -997,6 +997,44 @@ impl Session {
                 Value::Null
             }
             "GetHotkeyList" => json!({"hotkeys": []}),
+            "GetMonitorList" => {
+                let l = self.call("projector.list", json!({}))?;
+                let monitors: Vec<Value> = l["displays"]
+                    .as_array()
+                    .map(|d| {
+                        d.iter()
+                            .enumerate()
+                            .map(|(i, m)| json!({"monitorIndex": i, "monitorName": m["name"]}))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({"monitors": monitors})
+            }
+            "OpenVideoMixProjector" | "OpenSourceProjector" => {
+                let what = if kind == "OpenSourceProjector" {
+                    let name = d
+                        .get("sourceUuid")
+                        .or_else(|| d.get("sourceName"))
+                        .and_then(Value::as_str)
+                        .ok_or((MISSING_FIELD, "Your request is missing the `sourceName` field.".to_string()))?;
+                    json!({"what": "named", "name": name})
+                } else {
+                    let what = match d.get("videoMixType").and_then(Value::as_str) {
+                        Some("OBS_WEBSOCKET_VIDEO_MIX_TYPE_PREVIEW") => "preview",
+                        Some("OBS_WEBSOCKET_VIDEO_MIX_TYPE_PROGRAM") => "program",
+                        Some("OBS_WEBSOCKET_VIDEO_MIX_TYPE_MULTIVIEW") => "multiview",
+                        _ => return Err((INVALID_FIELD, "Your `videoMixType` field is not a video mix type.".into())),
+                    };
+                    json!({"what": what})
+                };
+                let mut params = what;
+                // OBS counts monitors from 0, Lightair from 1; -1 (or none): a window
+                if let Some(i) = d.get("monitorIndex").and_then(Value::as_i64).filter(|i| *i >= 0) {
+                    params["display"] = json!(i + 1);
+                }
+                self.call("projector.open", params)?;
+                Value::Null
+            }
             "GetSourceActive" => json!({"videoActive": true, "videoShowing": true}),
             "GetVideoSettings" => {
                 let s = self.state()?;
@@ -1129,6 +1167,9 @@ const REQUESTS: &[&str] = &[
     "GetCurrentSceneTransition",
     "GetSceneTransitionList",
     "GetHotkeyList",
+    "GetMonitorList",
+    "OpenVideoMixProjector",
+    "OpenSourceProjector",
     "GetSourceActive",
     "GetVideoSettings",
     "GetRecordDirectory",
