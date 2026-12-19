@@ -9,6 +9,7 @@
 //! a new [`Graph`] off the audio thread and swapped in through [`Engine`]; effect state and
 //! levels carry across the swap ([`Graph::adopt`]), so edits never click or reset an effect.
 
+pub mod clock;
 pub mod dsp;
 mod engine;
 /// The neural voice isolator behind Noise suppression's Voice isolation model: its model files
