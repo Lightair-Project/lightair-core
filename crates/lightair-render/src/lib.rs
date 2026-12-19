@@ -37,6 +37,7 @@ pub mod mask;
 pub mod media;
 mod mip;
 pub mod mix;
+pub mod moments;
 pub mod motion;
 pub mod multicam;
 pub mod native;
