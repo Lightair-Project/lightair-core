@@ -18,6 +18,7 @@
   let meterStop = null;
   let joined = false;
   let reconnecting = null;
+  let unreachable = 0;
 
   const hostName = () => (info && info.host) || "The host";
   const hostLower = () => (info && info.host) || "the host";
@@ -189,7 +190,11 @@
       let r;
       try {
         r = await api("state");
+        unreachable = 0;
       } catch (e) {
+        // Lightair gone (the last link stopped, or it quit): after a while, the invite has ended
+        unreachable += 1;
+        if (unreachable >= 15) return endedInvite();
         polling = setTimeout(once, every);
         return;
       }

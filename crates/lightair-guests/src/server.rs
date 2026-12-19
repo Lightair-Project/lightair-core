@@ -297,6 +297,10 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
     let key = inv.key.clone();
     let ours = |g: &Guest| session.is_some_and(|s| same(&g.session, &s));
     match (req.method.as_str(), action) {
+        // the page at `/join/<link>/`, so its files are found beside it
+        ("GET", "") if !path.ends_with('/') => {
+            Answer { status: 302, kind: "", body: Vec::new(), extra: format!("Location: {path}/\r\n") }
+        }
         ("GET", "") => Answer {
             status: 200,
             kind: "text/html; charset=utf-8",

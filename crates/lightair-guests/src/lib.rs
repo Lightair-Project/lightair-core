@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 
 /// The TCP port the guest server tries first; the WebRTC connections use the UDP ports after it
 /// (one per guest), so a router forwards `DEFAULT_PORT` (TCP) and the next [`MOST_GUESTS`] (UDP).
-pub const DEFAULT_PORT: u16 = 4460;
+pub const DEFAULT_PORT: u16 = 4470;
 /// The most guests at once.
 pub const MOST_GUESTS: usize = 8;
 /// How long a link works unless it's revoked first.
@@ -449,6 +449,11 @@ impl Guests {
         if let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) {
             inv.settings = InviteSettings { label: clean_name(&settings.label), ..settings };
         }
+    }
+
+    /// The keys that have a working link.
+    pub fn keys(&self) -> Vec<String> {
+        self.inner.state.lock().invites.iter().map(|i| i.key.clone()).collect()
     }
 
     /// Whether `key` has a working link.

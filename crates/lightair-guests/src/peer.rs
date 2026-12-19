@@ -267,7 +267,11 @@ async fn run(
                     .map(|p| p.current_round_trip_time)
                     .fold(0.0f64, f64::max);
                 let us = (rtt * 1e6) as u32;
-                if us != state.rtt_us.swap(us, Ordering::Relaxed) {
+                let was = state.rtt_us.load(Ordering::Relaxed);
+                // only a change worth showing (5 ms or a fifth), so a steady connection redraws nothing
+                let diff = us.abs_diff(was);
+                if us != was && (was == 0 || diff >= 5_000.max(was / 5)) {
+                    state.rtt_us.store(us, Ordering::Relaxed);
                     (ctx.changed)();
                 }
             }
