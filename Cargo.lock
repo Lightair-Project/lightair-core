@@ -2079,6 +2079,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightair-guests"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "getrandom 0.3.4",
+ "httparse",
+ "parking_lot",
+ "rcgen",
+ "rtc",
+ "rustls",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "unsafe-libopus",
+ "webrtc",
+]
+
+[[package]]
 name = "lightair-isolate"
 version = "1.0.0"
 dependencies = [

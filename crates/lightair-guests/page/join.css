@@ -1,0 +1,66 @@
+:root {
+  color-scheme: dark;
+  --bg: #0B0B0C;
+  --panel: #1E1E22;
+  --field: #26262B;
+  --line: #2B2B30;
+  --edge: #34343B;
+  --text: #F0F0F2;
+  --muted: #A9A9B1;
+  --faint: #76767F;
+  --green: #34D399;
+  --red: #EF4444;
+  --off: #41414A;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
+body {
+  font: 14px/1.45 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+main { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+[hidden] { display: none !important; }
+h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+p { margin: 0; }
+.muted { color: var(--muted); font-size: 13px; }
+.center { text-align: center; }
+.card { width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 16px; }
+.card.narrow { max-width: 420px; text-align: left; }
+.preview, .stage { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; background: #000; }
+video { width: 100%; height: 100%; object-fit: cover; display: block; transform: scaleX(-1); }
+.slate { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; background: #111114; }
+.tag { position: absolute; left: 10px; bottom: 10px; height: 22px; padding: 0 8px; border-radius: 5px; background: rgba(0, 0, 0, .6); display: flex; align-items: center; font-size: 12px; font-weight: 600; }
+.tag:empty { display: none; }
+.row { display: flex; align-items: center; gap: 10px; min-height: 28px; }
+.row > label { width: 100px; flex: none; font-size: 12.5px; color: var(--muted); }
+input, select {
+  flex: 1; min-width: 0; height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--field); color: var(--text); font: inherit; font-size: 13px; outline: none;
+}
+input:focus-visible, select:focus-visible, button:focus-visible, .info:focus-visible { outline: 2px solid #8AB4F8; outline-offset: 1px; }
+.meter-row, .actions { padding-left: 110px; }
+.mic-icon { color: var(--muted); display: flex; }
+.meter { flex: 1; display: flex; gap: 2px; }
+.meter span { flex: 1; height: 6px; border-radius: 1px; background: var(--off); transition: background-color 120ms; }
+.meter span.on { background: var(--green); }
+button { font: inherit; cursor: pointer; border: 0; }
+button:disabled { cursor: default; opacity: .5; }
+.primary { height: 40px; padding: 0 28px; border-radius: 8px; background: #fff; color: #0E0E0F; font-size: 14px; font-weight: 600; }
+.quiet { align-self: flex-start; height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--off); background: transparent; color: var(--text); font-size: 13px; font-weight: 600; }
+.danger { height: 40px; padding: 0 22px; border-radius: 20px; background: var(--red); color: #fff; font-size: 14px; font-weight: 600; }
+.info { color: var(--faint); display: flex; cursor: help; border-radius: 50%; }
+.error { color: #FCA5A5; font-size: 13px; }
+#room { width: 100%; max-width: 960px; display: flex; flex-direction: column; gap: 14px; }
+#program { position: absolute; right: 12px; bottom: 12px; width: 26%; min-width: 120px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; border: 1px solid var(--edge); background: #000; }
+.controls { display: flex; align-items: center; justify-content: center; gap: 12px; }
+.round { width: 44px; height: 44px; border-radius: 22px; background: var(--field); border: 1px solid var(--line); color: var(--text); display: flex; align-items: center; justify-content: center; transition: background-color 120ms, color 120ms; }
+.round[aria-pressed="false"] { background: #3A1D1D; color: #FCA5A5; border-color: #5B2A2A; }
+@media (max-width: 560px) {
+  .row { flex-wrap: wrap; }
+  .row > label { width: 100%; }
+  .meter-row, .actions { padding-left: 0; }
+  #program { width: 38%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .meter span, .round { transition: none; }
+}

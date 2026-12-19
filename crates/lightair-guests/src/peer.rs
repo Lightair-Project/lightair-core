@@ -1,0 +1,516 @@
+//! One guest's WebRTC connection: their camera (H.264) and microphone (Opus) in, the sound sent
+//! back to them (Opus) out. Media is always DTLS-SRTP (WebRTC has no other way); ICE finds the
+//! way with this computer's addresses and a public STUN server's answer. The answer is made
+//! once every candidate is gathered, so signalling is one offer and one answer.
+//!
+//! Pictures are put together from RTP here (out-of-order packets reordered, lost ones asked for
+//! again by NACK, a new keyframe asked for when a picture can't be finished) and handed on as
+//! H.264 access units in Annex B; the sound is decoded to 48 kHz stereo, a lost packet concealed.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rtc::interceptor::Registry;
+use rtc::media::Sample;
+use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::peer_connection::transport::RTCIceServer;
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtp::packetizer::Depacketizer;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
+use rtc::statistics::StatsSelector;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState, RTCPeerConnectionState,
+};
+use webrtc::runtime::default_runtime;
+
+use crate::Sink;
+use crate::opus;
+
+/// What the server knows of a connection, updated as it goes.
+#[derive(Default)]
+pub(crate) struct State {
+    pub connected: AtomicBool,
+    /// Failed or closed: the guest has to offer again.
+    pub ended: AtomicBool,
+    /// The round trip, in microseconds (0: not measured yet).
+    pub rtt_us: AtomicU32,
+}
+
+/// The server's hold on a connection: the sound for the guest goes in here; dropping it hangs up.
+pub(crate) struct Handle {
+    pub state: Arc<State>,
+    audio: tokio::sync::mpsc::Sender<Vec<f32>>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Handle {
+    /// Interleaved stereo at 48 kHz for the guest to hear (dropped if the connection is behind).
+    pub fn send_audio(&self, samples: Vec<f32>) {
+        let _ = self.audio.try_send(samples);
+    }
+}
+
+pub(crate) struct Context {
+    pub key: String,
+    pub sink: Arc<dyn Sink>,
+    pub ice: Vec<String>,
+    /// The UDP port this connection uses (0: any).
+    pub udp_port: u16,
+    /// Called whenever the connection's state changes.
+    pub changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// How long ICE may gather candidates before the answer goes without the rest.
+const GATHER_FOR: Duration = Duration::from_secs(3);
+
+fn codecs() -> (Vec<RTCRtpCodecParameters>, RTCRtpCodecParameters) {
+    let h264 = |profile: &str, payload_type: u8| RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile}"),
+            rtcp_feedback: vec![],
+        },
+        payload_type,
+    };
+    // every browser sends constrained baseline; main and high where it has them
+    let video = vec![h264("42e01f", 102), h264("42001f", 127), h264("4d001f", 125), h264("640c1f", 112)];
+    let audio = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: vec![],
+        },
+        payload_type: 111,
+    };
+    (video, audio)
+}
+
+#[derive(Clone)]
+struct Events {
+    ctx: Arc<Context>,
+    state: Arc<State>,
+    gathered: tokio::sync::mpsc::Sender<()>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Events {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            let _ = self.gathered.try_send(());
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        match state {
+            RTCPeerConnectionState::Connected => self.state.connected.store(true, Ordering::Relaxed),
+            RTCPeerConnectionState::Disconnected => self.state.connected.store(false, Ordering::Relaxed),
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                self.state.connected.store(false, Ordering::Relaxed);
+                self.state.ended.store(true, Ordering::Relaxed);
+            }
+            _ => return,
+        }
+        (self.ctx.changed)();
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let kind = track.kind().await;
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            match kind {
+                RtpCodecKind::Video => receive_video(track, ctx).await,
+                RtpCodecKind::Audio => receive_audio(track, ctx).await,
+                _ => {}
+            }
+        });
+    }
+}
+
+/// Answers a guest's offer: the answer's SDP, and the connection's handle.
+pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handle), String> {
+    let e = |e: rtc::shared::error::Error| e.to_string();
+    let ctx = Arc::new(ctx);
+    let (video_codecs, audio_codec) = codecs();
+    let mut media = MediaEngine::default();
+    for c in video_codecs {
+        media.register_codec(c, RtpCodecKind::Video).map_err(e)?;
+    }
+    media.register_codec(audio_codec.clone(), RtpCodecKind::Audio).map_err(e)?;
+    let registry = register_default_interceptors(Registry::new(), &mut media).map_err(e)?;
+    let config = RTCConfigurationBuilder::new()
+        .with_ice_servers(vec![RTCIceServer { urls: ctx.ice.clone(), ..Default::default() }])
+        .build();
+    let (gathered_tx, mut gathered) = tokio::sync::mpsc::channel(1);
+    let state = Arc::new(State::default());
+    let events = Events { ctx: ctx.clone(), state: state.clone(), gathered: gathered_tx };
+    let runtime = default_runtime().ok_or("no runtime")?;
+    // the port this guest's slot forwards; any port if it's taken
+    let port = if ctx.udp_port != 0 && std::net::UdpSocket::bind(("0.0.0.0", ctx.udp_port)).is_ok() {
+        ctx.udp_port
+    } else {
+        0
+    };
+    let pc = PeerConnectionBuilder::new()
+        .with_configuration(config)
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_handler(Arc::new(events))
+        .with_runtime(runtime)
+        .with_udp_addrs(vec![format!("0.0.0.0:{port}")])
+        .build()
+        .await
+        .map_err(e)?;
+    // the sound sent back to the guest
+    let ssrc = random_u32() | 1;
+    let back = Arc::new(
+        TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                "lightair".into(),
+                "lightair-return".into(),
+                "lightair-return".into(),
+                RtpCodecKind::Audio,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() },
+                    codec: audio_codec.rtp_codec.clone(),
+                    ..Default::default()
+                }],
+            ),
+        )
+        .map_err(e)?,
+    );
+    let sender = pc.add_track(Arc::clone(&back) as Arc<dyn TrackLocal>).await.map_err(e)?;
+    let offer = RTCSessionDescription::offer(offer).map_err(e)?;
+    if let Err(err) = pc.set_remote_description(offer).await {
+        let _ = pc.close().await;
+        return Err(err.to_string());
+    }
+    let answer = match pc.create_answer(None).await {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = pc.close().await;
+            return Err(err.to_string());
+        }
+    };
+    pc.set_local_description(answer).await.map_err(e)?;
+    let _ = tokio::time::timeout(GATHER_FOR, gathered.recv()).await;
+    let Some(sdp) = pc.local_description().await.map(|d| d.sdp) else {
+        let _ = pc.close().await;
+        return Err("no answer was made".into());
+    };
+    let payload_type = sender
+        .get_parameters()
+        .await
+        .ok()
+        .and_then(|p| p.rtp_parameters.codecs.first().map(|c| c.payload_type))
+        .unwrap_or(111);
+    let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let s = state.clone();
+    tokio::spawn(async move { run(pc, back, ssrc, payload_type, audio_rx, stop_rx, s, ctx).await });
+    Ok((sdp, Handle { state, audio: audio_tx, _stop: stop_tx }))
+}
+
+/// The connection while it lasts: the return sound encoded and sent, the round trip measured.
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    pc: impl PeerConnection,
+    back: Arc<TrackLocalStaticSample>,
+    ssrc: u32,
+    payload_type: u8,
+    mut audio: tokio::sync::mpsc::Receiver<Vec<f32>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+    state: Arc<State>,
+    ctx: Arc<Context>,
+) {
+    let mut encoder = opus::Encoder::new(96);
+    let mut stats = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            block = audio.recv() => {
+                let Some(block) = block else { break };
+                if !state.connected.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let Some(enc) = encoder.as_mut() else { continue };
+                let mut packets: Vec<Bytes> = Vec::new();
+                enc.push(&block, &mut |p| packets.push(Bytes::copy_from_slice(p)));
+                for data in packets {
+                    let sample = Sample { data, duration: Duration::from_millis(20), ..Sample::new(Instant::now()) };
+                    if back.sample_writer(ssrc, payload_type).write_sample(&sample).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = stats.tick() => {
+                let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
+                let rtt = report
+                    .candidate_pairs()
+                    .filter(|p| p.nominated && p.current_round_trip_time > 0.0)
+                    .map(|p| p.current_round_trip_time)
+                    .fold(0.0f64, f64::max);
+                let us = (rtt * 1e6) as u32;
+                if us != state.rtt_us.swap(us, Ordering::Relaxed) {
+                    (ctx.changed)();
+                }
+            }
+        }
+        if state.ended.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    let _ = pc.close().await;
+    state.connected.store(false, Ordering::Relaxed);
+    state.ended.store(true, Ordering::Relaxed);
+    (ctx.changed)();
+}
+
+async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
+    let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
+    let mut pictures = Assembler::default();
+    let mut keyframe_seen = false;
+    let ask = |track: &Arc<dyn TrackRemote>| {
+        let track = track.clone();
+        async move {
+            let _ = track.write_rtcp(vec![Box::new(PictureLossIndication { sender_ssrc: 0, media_ssrc: ssrc })]).await;
+        }
+    };
+    ask(&track).await;
+    let mut asked = Some(Instant::now());
+    while let Some(event) = track.poll().await {
+        let TrackRemoteEvent::OnRtpPacket(packet) = event else {
+            if matches!(event, TrackRemoteEvent::OnEnded) {
+                break;
+            }
+            continue;
+        };
+        let now = Instant::now();
+        let mut lost = false;
+        pictures.push(
+            packet,
+            now,
+            &mut |unit, pts, key| {
+                keyframe_seen |= key;
+                ctx.sink.video(&ctx.key, unit, pts);
+            },
+            &mut lost,
+        );
+        // a picture lost (or none whole yet): a keyframe, asked for at most twice a second
+        let want = lost || !keyframe_seen;
+        if want
+            && asked
+                .is_none_or(|t| now.duration_since(t) > Duration::from_millis(if keyframe_seen { 500 } else { 1000 }))
+        {
+            asked = Some(now);
+            ask(&track).await;
+        }
+    }
+}
+
+async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
+    let Some(mut decoder) = opus::Decoder::new() else {
+        tracing::warn!("guests: no Opus decoder");
+        return;
+    };
+    let mut last: Option<u16> = None;
+    while let Some(event) = track.poll().await {
+        let TrackRemoteEvent::OnRtpPacket(packet) = event else {
+            if matches!(event, TrackRemoteEvent::OnEnded) {
+                break;
+            }
+            continue;
+        };
+        let seq = packet.header.sequence_number;
+        if let Some(l) = last {
+            let ahead = seq.wrapping_sub(l);
+            if ahead == 0 || ahead > 0x8000 {
+                // late or repeated: already concealed
+                continue;
+            }
+            // a few packets lost: concealed, 20 ms each
+            for _ in 1..ahead.min(6) {
+                let pcm = decoder.decode(None, opus::FRAME);
+                if !pcm.is_empty() {
+                    ctx.sink.audio(&ctx.key, pcm, 2, opus::RATE);
+                }
+            }
+        }
+        last = Some(seq);
+        let pcm = decoder.decode(Some(&packet.payload), opus::FRAME);
+        if !pcm.is_empty() {
+            ctx.sink.audio(&ctx.key, pcm, 2, opus::RATE);
+        }
+    }
+}
+
+/// Puts H.264 pictures together from RTP packets: reordered by sequence number, a picture ending
+/// at the packet with the marker bit. A picture that can't be finished in time is dropped (and
+/// said so, for a keyframe to be asked for).
+#[derive(Default)]
+struct Assembler {
+    pending: BTreeMap<u64, rtc::rtp::Packet>,
+    /// The first packet of the next picture.
+    next: Option<u64>,
+    last_seq: Option<u64>,
+    last_ts: Option<u64>,
+    /// When the oldest packet waiting arrived.
+    waiting_since: Option<Instant>,
+}
+
+/// How long a picture may wait for a missing packet (a NACK's resend comes in one round trip).
+const LATE: Duration = Duration::from_millis(250);
+/// The most packets kept waiting.
+const MOST_PENDING: usize = 2000;
+
+fn unwrap(last: Option<u64>, value: u64, bits: u32) -> u64 {
+    let Some(last) = last else { return value + (1 << bits) };
+    let span = 1u64 << bits;
+    let base = last & !(span - 1);
+    [base.wrapping_sub(span), base, base + span]
+        .into_iter()
+        .map(|b| b.wrapping_add(value))
+        .min_by_key(|c| c.abs_diff(last))
+        .unwrap_or(value)
+}
+
+impl Assembler {
+    fn push(&mut self, packet: rtc::rtp::Packet, now: Instant, out: &mut dyn FnMut(&[u8], u64, bool), lost: &mut bool) {
+        let seq = unwrap(self.last_seq, packet.header.sequence_number as u64, 16);
+        self.last_seq = Some(self.last_seq.map_or(seq, |l| l.max(seq)));
+        if self.next.is_some_and(|n| seq < n) {
+            return; // a resend that came too late
+        }
+        if self.pending.is_empty() {
+            self.waiting_since = Some(now);
+        }
+        self.pending.insert(seq, packet);
+        if self.next.is_none() {
+            self.next = self.pending.keys().next().copied();
+        }
+        while let Some((unit, ts)) = self.take_picture() {
+            if !unit.is_empty() {
+                let key = has_idr(&unit);
+                out(&unit, ts, key);
+            }
+            self.waiting_since = (!self.pending.is_empty()).then_some(now);
+        }
+        // a hole that won't be filled: skip to the next picture's start
+        let stale = self.waiting_since.is_some_and(|t| now.duration_since(t) > LATE);
+        if !self.pending.is_empty() && (stale || self.pending.len() > MOST_PENDING) {
+            *lost = true;
+            self.skip();
+            self.waiting_since = (!self.pending.is_empty()).then_some(now);
+            while let Some((unit, ts)) = self.take_picture() {
+                if !unit.is_empty() {
+                    let key = has_idr(&unit);
+                    out(&unit, ts, key);
+                }
+            }
+        }
+    }
+
+    /// The next picture, if all its packets are here.
+    fn take_picture(&mut self) -> Option<(Vec<u8>, u64)> {
+        let start = self.next?;
+        let mut seq = start;
+        let ts = self.pending.get(&start)?.header.timestamp;
+        loop {
+            let p = self.pending.get(&seq)?;
+            if p.header.timestamp != ts {
+                // the picture ended without a marker: it's whole up to here
+                break;
+            }
+            if p.header.marker {
+                seq += 1;
+                break;
+            }
+            seq += 1;
+        }
+        let mut depacketizer = rtc::rtp::codec::h264::H264Packet::default();
+        let mut unit = Vec::new();
+        for s in start..seq {
+            if let Some(p) = self.pending.remove(&s)
+                && let Ok(b) = depacketizer.depacketize(&p.payload)
+            {
+                unit.extend_from_slice(&b);
+            }
+        }
+        self.next = Some(seq);
+        let pts = unwrap(self.last_ts, ts as u64, 32);
+        self.last_ts = Some(pts);
+        Some((unit, pts))
+    }
+
+    /// Drops what waits up to the first packet that starts a picture after the hole.
+    fn skip(&mut self) {
+        let Some(next) = self.next else { return };
+        let keys: Vec<u64> = self.pending.keys().copied().filter(|k| *k > next).collect();
+        let mut start = None;
+        for k in keys {
+            let prev = self.pending.get(&(k - 1));
+            let cur = &self.pending[&k];
+            // after a marker, or where the timestamp changes, a picture starts
+            if prev.is_some_and(|p| p.header.marker || p.header.timestamp != cur.header.timestamp) {
+                start = Some(k);
+                break;
+            }
+            if prev.is_none() {
+                // its predecessor is missing too: maybe a start (a resend may still fill the gap)
+                let before = self.pending.range(..k).next_back().map(|(_, p)| p.header.timestamp);
+                if before != Some(cur.header.timestamp) {
+                    start = Some(k);
+                    break;
+                }
+            }
+        }
+        match start {
+            Some(s) => {
+                self.pending.retain(|k, _| *k >= s);
+                self.next = Some(s);
+            }
+            None => {
+                self.pending.clear();
+                self.next = None;
+            }
+        }
+    }
+}
+
+/// Whether an Annex B access unit holds an IDR picture.
+fn has_idr(unit: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < unit.len() {
+        if unit[i] == 0 && unit[i + 1] == 0 && unit[i + 2] == 1 {
+            if unit[i + 3] & 0x1f == 5 {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn random_u32() -> u32 {
+    let mut b = [0u8; 4];
+    let _ = getrandom::fill(&mut b);
+    u32::from_le_bytes(b)
+}
