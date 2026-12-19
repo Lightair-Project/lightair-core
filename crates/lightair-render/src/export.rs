@@ -126,7 +126,14 @@ impl Renderer {
     }
 
     fn camera_of(edit: &Edit, probe: &Probe, pointer: Option<&Track>) -> Camera {
-        Camera::build_with(&edit.zooms, probe.duration_ms, &edit.zoom_feel, |t| pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y)))
+        Camera::build_with(&edit.zooms, probe.duration_ms, &edit.zoom_feel, |t| {
+            pointer.and_then(|p| p.at(t, 1.0)).map(|p| (p.x, p.y))
+        })
+    }
+
+    /// The edit it draws.
+    pub fn edit(&self) -> &Edit {
+        &self.edit
     }
 
     /// Takes changed zooms (only the camera is made again).

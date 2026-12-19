@@ -774,9 +774,21 @@ pub struct Clip {
     /// Camera shake taken out (a video clip): its settings, and the stretch studied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilise: Option<crate::stabilise::Stabilise>,
+    /// What it is in a take: its camera or its screen (the layouts track arranges them; the
+    /// camera never zooms with the zoom track). A studio_take's screen is its screen unsaid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TakeRole>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What a clip is in a take ([`Clip::role`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TakeRole {
+    Screen,
+    Camera,
 }
 
 /// A drawn frame around a clip's picture: a device or a window, for product demos. Drawn by
@@ -1263,6 +1275,7 @@ impl Clip {
             words: Vec::new(),
             highlight: Default::default(),
             stabilise: None,
+            role: None,
             extra: Default::default(),
         }
     }
@@ -1497,6 +1510,11 @@ pub struct Sequence {
     /// The zoom track switched off: its zooms kept but not drawn (in the preview or the export).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zooms_hidden: bool,
+    /// The layouts track (timeline time, in order, not overlapping): each stretch arranges the
+    /// take's camera and screen (clips with a [`TakeRole`]) as a layout; elsewhere they're where
+    /// their clips put them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<crate::edit::CamLayout>,
     /// How it was last exported (the export panel opens with it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<crate::exporter::ExportSettings>,
@@ -1951,6 +1969,7 @@ impl Sequence {
             range: None,
             zooms: Vec::new(),
             zooms_hidden: false,
+            layouts: Vec::new(),
             export: None,
             background: None,
             safe_area: None,
@@ -2665,6 +2684,8 @@ impl SeqMut<'_> {
                 }
             }
         }
+        // a studio_take's camera recordings are its camera (the layouts track arranges them)
+        self.mark_take_cameras(&placed_all);
         // the parts of one thing go together (linkage)
         if placed_all.len() > 1 {
             let link = Id::new();
@@ -2675,6 +2696,33 @@ impl SeqMut<'_> {
             }
         }
         placed_all
+    }
+
+    /// Of `clips`, those playing a studio_take's camera recording (its `take.json` says
+    /// `"kind": "camera"`) when a studio_take is among them: given [`TakeRole::Camera`].
+    fn mark_take_cameras(&mut self, clips: &[Id]) {
+        let folder = clips.iter().find_map(|c| self.media(self.clip(*c)?.media)?.studio_take.clone());
+        let Some(folder) = folder else { return };
+        let take: serde_json::Value = std::fs::read(folder.join("take.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let cameras: Vec<PathBuf> = take["video"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["kind"].as_str() == Some("camera"))
+            .filter_map(|v| v["file"].as_str().map(|f| folder.join(f)))
+            .collect();
+        for c in clips {
+            let camera = self
+                .clip(*c)
+                .and_then(|cl| self.media(cl.media))
+                .is_some_and(|m| m.kind == MediaKind::Video && cameras.contains(&m.path));
+            if camera && let Some(cl) = self.clip_mut(*c) {
+                cl.role = Some(TakeRole::Camera);
+            }
+        }
     }
 
     /// Places all of a medium at `start` (on `track` if it's free there); the new clip's id.
@@ -2756,6 +2804,7 @@ impl SeqMut<'_> {
             masks: Vec::new(),
             tilt: (0.0, 0.0),
             grade: None,
+            role: None,
             ..cl
         };
         let id = sound.id;

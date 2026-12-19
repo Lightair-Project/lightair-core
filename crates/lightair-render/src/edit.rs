@@ -111,11 +111,225 @@ pub struct ZoomFeel {
     pub ease: i64,
     /// Zooms cut straight to their view (no move).
     pub instant: bool,
+    /// The take's camera (a clip with [`crate::sequence::TakeRole::Camera`]) gets smaller while
+    /// the zoom track zooms in, so it covers less of the zoomed picture. The camera never zooms
+    /// with the picture either way.
+    #[serde(default = "yes")]
+    pub camera_shrink: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for ZoomFeel {
     fn default() -> Self {
-        ZoomFeel { speed: 1.0, ease: 0, instant: false }
+        ZoomFeel { speed: 1.0, ease: 0, instant: false, camera_shrink: true }
+    }
+}
+
+/// What a stretch of the layouts track shows (`Sequence::layouts`): the layouts Live's screen
+/// recording scenes have (`lightair_model::screen_layouts`), and the camera standing in a corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutKind {
+    /// The screen alone (the camera hidden).
+    Screen,
+    /// The camera in a bubble in a corner, over the screen.
+    Bubble,
+    /// The screen and the camera side by side.
+    SideBySide,
+    /// The camera across the whole frame.
+    Camera,
+    /// The camera standing in a corner, its background keyed out (its clip's key).
+    Cutout,
+}
+
+impl LayoutKind {
+    pub const ALL: [LayoutKind; 5] =
+        [LayoutKind::Screen, LayoutKind::Bubble, LayoutKind::SideBySide, LayoutKind::Camera, LayoutKind::Cutout];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LayoutKind::Screen => "Screen",
+            LayoutKind::Bubble => "Bubble",
+            LayoutKind::SideBySide => "Side by side",
+            LayoutKind::Camera => "Camera",
+            LayoutKind::Cutout => "Cutout",
+        }
+    }
+}
+
+/// A corner of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// How a layout places the camera and the screen. Fractions are of the frame's height.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CamStyle {
+    /// The bubble's (and the cutout's) corner.
+    pub corner: Corner,
+    /// The bubble's size (its height).
+    pub size: f32,
+    /// Space between the bubble and the frame's edges.
+    pub margin: f32,
+    /// Side by side: the camera on the left of the screen.
+    pub camera_left: bool,
+    /// Side by side: the screen's share of the width.
+    pub split: f32,
+    /// Side by side: the space around the two and between them.
+    pub gap: f32,
+    /// The bubble a circle; else a rounded square.
+    pub circle: bool,
+    /// The camera mirrored left↔right.
+    pub mirror: bool,
+}
+
+impl Default for CamStyle {
+    fn default() -> Self {
+        CamStyle {
+            corner: Corner::BottomRight,
+            size: 0.22,
+            margin: 0.04,
+            camera_left: false,
+            split: 0.62,
+            gap: 0.03,
+            circle: true,
+            mirror: false,
+        }
+    }
+}
+
+/// One stretch of the layouts track (timeline time): from `start_ms` to `end_ms` the take's
+/// camera and screen are arranged as `kind`. Arriving from a stretch that ends where it starts,
+/// they glide from that arrangement over `move_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CamLayout {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub kind: LayoutKind,
+    #[serde(default)]
+    pub style: CamStyle,
+    /// How long the glide in takes (0 cuts).
+    #[serde(default = "move_in")]
+    pub move_ms: u64,
+    /// 0 a smooth glide, 1 a small overshoot that settles.
+    #[serde(default)]
+    pub ease: i64,
+}
+
+fn move_in() -> u64 {
+    400
+}
+
+/// A box on the frame (x, y, w, h), in the frame's pixels.
+pub type Rect = (f32, f32, f32, f32);
+
+/// Where a layout puts the camera and the screen on a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Arranged {
+    /// The camera's box (its picture covers it, cut to its shape).
+    pub camera: Rect,
+    /// Its corners' radius, as a fraction of the box's short side (0.5: a circle on a square).
+    pub radius: f32,
+    pub camera_opacity: f32,
+    /// The screen's box (its picture fitted inside, keeping its shape); `None`: where its clip
+    /// puts it.
+    pub screen: Option<Rect>,
+    /// How far the screen is in a box of its own (0..1): a take's screen is then cut to its
+    /// card (the backdrop around it left out).
+    pub boxed: f32,
+    pub mirror: bool,
+}
+
+impl CamLayout {
+    /// A new stretch of `kind` with the default style and move.
+    pub fn new(start_ms: u64, end_ms: u64, kind: LayoutKind) -> CamLayout {
+        CamLayout { start_ms, end_ms, kind, style: CamStyle::default(), move_ms: move_in(), ease: 0 }
+    }
+
+    /// Where it puts the camera and the screen on a `frame` (w, h) for a screen of `aspect`
+    /// (w/h).
+    pub fn arrange(&self, frame: (f32, f32), aspect: f32) -> Arranged {
+        let (w, h) = frame;
+        let s = &self.style;
+        let fit = |aspect: f32, (x, y, bw, bh): Rect| -> Rect {
+            let (fw, fh) = if bw / bh.max(1e-3) > aspect { (bh * aspect, bh) } else { (bw, bw / aspect.max(1e-3)) };
+            (x + (bw - fw) / 2.0, y + (bh - fh) / 2.0, fw, fh)
+        };
+        let corner = |bw: f32, bh: f32, margin: f32| -> Rect {
+            let left = matches!(s.corner, Corner::TopLeft | Corner::BottomLeft);
+            let top = matches!(s.corner, Corner::TopLeft | Corner::TopRight);
+            (if left { margin } else { w - margin - bw }, if top { margin } else { h - margin - bh }, bw, bh)
+        };
+        let d = (s.size.clamp(0.05, 0.6) * h).max(1.0);
+        let bubble = corner(d, d, s.margin.clamp(0.0, 0.3) * h);
+        let bubble_radius = if s.circle { 0.5 } else { 0.18 };
+        let (camera, radius, camera_opacity, screen) = match self.kind {
+            LayoutKind::Screen => (bubble, bubble_radius, 0.0, None),
+            LayoutKind::Bubble => (bubble, bubble_radius, 1.0, None),
+            LayoutKind::SideBySide => {
+                let g = s.gap.clamp(0.0, 0.2) * h;
+                let inner = (w - 3.0 * g).max(2.0);
+                let sw = inner * s.split.clamp(0.2, 0.85);
+                let cw = inner - sw;
+                let (sx, cx) = if s.camera_left { (2.0 * g + cw, g) } else { (g, 2.0 * g + sw) };
+                let screen = fit(aspect, (sx, g, sw, h - 2.0 * g));
+                // the camera as tall as the screen, beside it
+                ((cx, screen.1, cw, screen.3), 0.06, 1.0, Some(screen))
+            }
+            LayoutKind::Camera => ((0.0, 0.0, w, h), 0.0, 1.0, None),
+            LayoutKind::Cutout => {
+                let ch = h * (s.size.clamp(0.05, 0.6) * 2.6).clamp(0.3, 0.9);
+                let cw = ch * 0.75;
+                let left = matches!(s.corner, Corner::TopLeft | Corner::BottomLeft);
+                let m = s.margin.clamp(0.0, 0.3) * h;
+                ((if left { m } else { w - m - cw }, h - ch, cw, ch), 0.0, 1.0, None)
+            }
+        };
+        let boxed = if screen.is_some() { 1.0 } else { 0.0 };
+        Arranged { camera, radius, camera_opacity, screen, boxed, mirror: s.mirror }
+    }
+
+    /// How far into its glide in it is at `t` (timeline ms), eased: 1 once it's arrived.
+    pub fn arrived(&self, t: u64) -> f32 {
+        if self.move_ms == 0 || t >= self.start_ms + self.move_ms {
+            return 1.0;
+        }
+        let k = (t.saturating_sub(self.start_ms) as f32 / self.move_ms as f32).clamp(0.0, 1.0);
+        match self.ease {
+            // a small overshoot that settles
+            1 => {
+                let (c1, c3) = (1.2_f32, 2.2_f32);
+                1.0 + c3 * (k - 1.0).powi(3) + c1 * (k - 1.0).powi(2)
+            }
+            _ => k * k * (3.0 - 2.0 * k),
+        }
+    }
+}
+
+/// `a` at 0 to `b` at 1 (`screen` boxes: `None` is `own`, the screen where its clip puts it).
+pub fn mix_arranged(a: &Arranged, b: &Arranged, k: f32, own: Rect) -> Arranged {
+    let r =
+        |p: Rect, q: Rect| (p.0 + (q.0 - p.0) * k, p.1 + (q.1 - p.1) * k, p.2 + (q.2 - p.2) * k, p.3 + (q.3 - p.3) * k);
+    let screen = match (a.screen, b.screen) {
+        (None, None) => None,
+        (p, q) => Some(r(p.unwrap_or(own), q.unwrap_or(own))),
+    };
+    Arranged {
+        camera: r(a.camera, b.camera),
+        radius: a.radius + (b.radius - a.radius) * k.clamp(0.0, 1.0),
+        camera_opacity: (a.camera_opacity + (b.camera_opacity - a.camera_opacity) * k).clamp(0.0, 1.0),
+        screen,
+        boxed: a.boxed + (b.boxed - a.boxed) * k.clamp(0.0, 1.0),
+        mirror: if k < 0.5 { a.mirror } else { b.mirror },
     }
 }
 

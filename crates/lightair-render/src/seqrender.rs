@@ -15,7 +15,7 @@ use crate::edit::{Edit, Look};
 use crate::export::{Renderer, Source};
 use crate::media::{self, MediaError, Picture, Stream};
 use crate::sequence::{
-    Canvas, Clip, Content, Media, MediaKind, SeqRef, Sequence, ShapeKind, ShapeStyle, TextStyle, TrackKind,
+    Canvas, Clip, Content, Media, MediaKind, SeqRef, Sequence, ShapeKind, ShapeStyle, TakeRole, TextStyle, TrackKind,
     TransitionKind, Variable, media_of,
 };
 
@@ -235,6 +235,9 @@ pub struct SequenceRenderer {
     stills: HashMap<Id, (Vec<u8>, (u32, u32))>,
     /// Takes, by medium: drawn with their screen recording look at the sequence's size.
     takes: HashMap<Id, (Renderer, Option<PathBuf>)>,
+    /// The studio_takes' looks, by medium (read once; the layouts track cuts a take's screen to
+    /// its card).
+    take_looks: std::cell::RefCell<HashMap<Id, Look>>,
     /// Text and shapes, made once per content.
     made: crate::generate::Cache,
     /// Frames drawn (`crate::frames`), by what and at what size: under and over the picture.
@@ -319,6 +322,7 @@ impl SequenceRenderer {
             streams: HashMap::new(),
             stills: HashMap::new(),
             takes: HashMap::new(),
+            take_looks: Default::default(),
             made: Default::default(),
             backdrop: None,
             frames: HashMap::new(),
@@ -351,6 +355,7 @@ impl SequenceRenderer {
             self.compositor = c;
             self.out = out;
             self.takes.clear();
+            self.take_looks.borrow_mut().clear();
             self.streams.clear();
             self.attach();
         }
@@ -379,6 +384,7 @@ impl SequenceRenderer {
         if let Ok(c) = crate::compose::Compositor::new_with(self.out, Look::default(), self.preview.is_some()) {
             self.compositor = c;
             self.takes.clear();
+            self.take_looks.borrow_mut().clear();
             self.streams.clear();
         }
         self.attach();
@@ -529,6 +535,7 @@ impl SequenceRenderer {
                 Compositor::new_with(out, Look::default(), self.preview.is_some()).map_err(MediaError::Failed)?;
             self.out = out;
             self.takes.clear();
+            self.take_looks.borrow_mut().clear();
             self.attach();
         }
         self.fps = seq.fps.max(1.0);
@@ -560,6 +567,28 @@ impl SequenceRenderer {
     /// Draws a studio_take with its look again (the look changed).
     pub fn forget_studio_take(&mut self, media: Id) {
         self.takes.remove(&media);
+        self.take_looks.borrow_mut().remove(&media);
+    }
+
+    /// A studio_take's card in its picture (its rounded, shadowed edge, as fractions cut from
+    /// the left, top, right and bottom) and its corners (a fraction of the card's short side);
+    /// `None` for other media, or a take with no space around its screen.
+    fn take_card(&self, m: &Media) -> Option<((f32, f32, f32, f32), f32)> {
+        let folder = m.studio_take.as_ref()?;
+        let look = *self.take_looks.borrow_mut().entry(m.id).or_insert_with(|| {
+            let path = m.look.clone().unwrap_or_else(|| folder.join("edit.json"));
+            Edit::load(&path).map(|e| e.look).unwrap_or_default()
+        });
+        if look.padding <= 0.0 {
+            return None;
+        }
+        let (w, h) = (self.seq.size.0 as f32, self.seq.size.1.max(1) as f32);
+        let pad = h * (look.padding + look.inset);
+        let aspect = if m.width > 0 && m.height > 0 { m.width as f32 / m.height as f32 } else { w / h };
+        let (x, y, bw, bh) = fit(aspect, pad, pad, w - 2.0 * pad, h - 2.0 * pad);
+        let i = h * look.inset;
+        let (x, y, bw, bh) = (x - i, y - i, bw + 2.0 * i, bh + 2.0 * i);
+        Some(((x / w, y / h, 1.0 - (x + bw) / w, 1.0 - (y + bh) / h), look.radius))
     }
 
     pub fn sequence(&self) -> &Sequence {
@@ -1360,6 +1389,113 @@ impl SequenceRenderer {
         self.compositor.missed()
     }
 
+    /// The shape (w/h) of the take's screen under timeline time `t`: a studio_take's picture is
+    /// the whole frame (its look around it); another screen, its file's.
+    fn screen_aspect_at(&self, t: u64) -> f32 {
+        let frame = self.seq.size.0 as f32 / self.seq.size.1.max(1) as f32;
+        let screen = self.seq.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && !tr.hidden).find_map(|tr| {
+            let c = tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms())?;
+            let m = media_of(&self.media, c.media)?;
+            let screen = c.role == Some(TakeRole::Screen) || (c.role.is_none() && m.studio_take.is_some());
+            screen.then_some(m)
+        });
+        match screen {
+            Some(m) if m.studio_take.is_none() && m.width > 0 && m.height > 0 => m.width as f32 / m.height as f32,
+            // a take: its card's shape
+            Some(m) => match self.take_card(m) {
+                Some(((l, t, r, b), _)) => frame * (1.0 - l - r) / (1.0 - t - b).max(1e-3),
+                None => frame,
+            },
+            None => frame,
+        }
+    }
+
+    /// A take's camera or screen as the layouts track arranges it at `t`, gliding in from the
+    /// stretch before; `None`: where its clip puts it.
+    fn laid_out(&self, clip: &Clip, t: u64) -> Option<Clip> {
+        let layouts = &self.seq.layouts;
+        if layouts.is_empty() || clip.content.is_some() {
+            return None;
+        }
+        let media = media_of(&self.media, clip.media)?;
+        let camera = clip.role == Some(TakeRole::Camera);
+        let screen = clip.role == Some(TakeRole::Screen) || (clip.role.is_none() && media.studio_take.is_some());
+        if !(camera || screen) {
+            return None;
+        }
+        let i = layouts.iter().position(|l| l.start_ms <= t && t < l.end_ms)?;
+        let l = &layouts[i];
+        let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        let aspect = self.screen_aspect_at(t);
+        // where the screen is as its clip puts it
+        let (oc, od) = self.placement(clip, Some(media), None, t);
+        let own = (oc.0 - od.0 / 2.0, oc.1 - od.1 / 2.0, od.0, od.1);
+        let mut arr = l.arrange((fw, fh), aspect);
+        let k = l.arrived(t);
+        if k < 1.0
+            && let Some(prev) = i.checked_sub(1).map(|p| &layouts[p]).filter(|p| p.end_ms == l.start_ms)
+        {
+            arr = crate::edit::mix_arranged(&prev.arrange((fw, fh), aspect), &arr, k, own);
+        }
+        let tr = clip.transform_at(t);
+        let mut c = clip.clone();
+        // its own moves and crop give way to the layout's
+        c.keyframes.clear();
+        for p in crate::keys::TRANSFORM.iter().copied().chain(["crop.l", "crop.t", "crop.r", "crop.b"]) {
+            c.anim.remove(p);
+        }
+        let centre = |(x, y, w, h): crate::edit::Rect| (x + w / 2.0 - fw / 2.0, y + h / 2.0 - fh / 2.0);
+        if camera {
+            let (_, _, w, h) = arr.camera;
+            // its picture covers the box: cut to the box's shape, as large as it needs
+            let a = media.width.max(1) as f32 / media.height.max(1) as f32;
+            let (_, _, bw, bh) = fit(a, 0.0, 0.0, fw, fh);
+            let ta = w / h.max(1e-3);
+            let (crop, scale) = if a > ta {
+                let f = ta / a;
+                (((1.0 - f) / 2.0, 0.0, (1.0 - f) / 2.0, 0.0), w / (bw * f).max(1e-3))
+            } else {
+                let f = a / ta;
+                ((0.0, (1.0 - f) / 2.0, 0.0, (1.0 - f) / 2.0), h / (bh * f).max(1e-3))
+            };
+            let (x, y) = centre(arr.camera);
+            c.crop = crop;
+            c.transform =
+                crate::sequence::Transform { x, y, scale, rotation: 0.0, opacity: tr.opacity * arr.camera_opacity };
+            c.radius = arr.radius;
+            c.flip_h = clip.flip_h ^ arr.mirror;
+            c.frame = None;
+        } else {
+            let b = arr.screen?;
+            // a take's screen in a box: cut to its card, its corners the card's
+            let ((cl, ct, cr, cb), radius) = self.take_card(media).unwrap_or(((0.0, 0.0, 0.0, 0.0), 0.0));
+            let k = arr.boxed;
+            let crop = (cl * k, ct * k, cr * k, cb * k);
+            let drawn = (od.0 * (1.0 - crop.0 - crop.2), od.1 * (1.0 - crop.1 - crop.3));
+            // its picture fitted inside the box, keeping its shape
+            let (_, _, w, _) = fit(drawn.0 / drawn.1.max(1e-3), b.0, b.1, b.2, b.3);
+            let (x, y) = centre(b);
+            c.transform = crate::sequence::Transform { x, y, scale: tr.scale * w / drawn.0.max(1e-3), ..tr };
+            if k > 0.0 {
+                c.crop = crop;
+                c.radius = c.radius.max(radius * k);
+            }
+        }
+        Some(c)
+    }
+
+    /// Whether the take's camera gets smaller while the zoom track zooms in at `t` (the look of
+    /// the studio_take under it says; without one, it does).
+    fn camera_shrinks(&self, t: u64) -> bool {
+        self.seq
+            .tracks
+            .iter()
+            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
+            .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
+            .find_map(|c| self.takes.get(&c.media).map(|(r, _)| r.edit().zoom_feel.camera_shrink))
+            .unwrap_or(true)
+    }
+
     fn draw_frame(&mut self, t: u64) -> Vec<u8> {
         self.placed.clear();
         let main = self.seq.main_track();
@@ -1375,12 +1511,32 @@ impl SequenceRenderer {
         let mut pics: Vec<Pic> = Vec::new();
         // the main track's first picture (what a blurred background is made of)
         let mut main_pic: Option<usize> = None;
+        // the takes' cameras: their clips and pictures (they never zoom with the zoom track)
+        let mut cameras: Vec<(Id, std::ops::Range<usize>)> = Vec::new();
         for (track, clips) in tracks {
             if Some(track) == main && main_pic.is_none() {
                 main_pic = Some(pics.len());
             }
             let Some(i) = clips.iter().position(|c| c.start_ms <= t && t < c.end_ms()) else { continue };
+            // the layouts track arranges a take's camera and screen
+            let clips: Vec<Clip> = clips
+                .iter()
+                .enumerate()
+                .map(|(j, c)| match j.abs_diff(i) <= 1 {
+                    true => self.laid_out(c, t).unwrap_or_else(|| c.clone()),
+                    false => c.clone(),
+                })
+                .collect();
             let c = &clips[i];
+            let first = pics.len();
+            // hidden by its layout: not drawn
+            if c.role == Some(TakeRole::Camera)
+                && !self.seq.layouts.is_empty()
+                && c.transform.opacity <= 0.001
+                && c.keyframes.is_empty()
+            {
+                continue;
+            }
             // a transition across a cut: half in the clip before it, half in the clip after
             let across = match (c.transition, i.checked_sub(1).map(|p| &clips[p])) {
                 (Some(tn), Some(prev)) if prev.end_ms() == c.start_ms && t < c.start_ms + tn.duration_ms / 2 => Some((
@@ -1445,20 +1601,55 @@ impl SequenceRenderer {
                     }
                 }
             }
+            if c.role == Some(TakeRole::Camera) {
+                cameras.push((c.id, first..pics.len()));
+            }
         }
         let main_pic = main_pic.filter(|i| *i < pics.len()).map(|i| &pics[i]);
         let fill = self.background(main_pic);
+        let filled = fill.len();
         pics.splice(0..0, fill);
+        let camera_at = |i: usize| cameras.iter().any(|(_, r)| r.contains(&(i.wrapping_sub(filled))));
         // the zoom track: the whole canvas magnified around where the zoom looks
         if let Some(v) = self.canvas_view(t).filter(|v| v.scale > 1.0001) {
             let (rx, ry, _, _) = v.rect();
             let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
-            for p in pics.iter_mut().filter(|p| !p.adjust) {
+            for (_, p) in pics.iter_mut().enumerate().filter(|(i, p)| !p.adjust && !camera_at(*i)) {
                 p.center = ((p.center.0 - rx * ow) * v.scale, (p.center.1 - ry * oh) * v.scale);
                 p.draw = (p.draw.0 * v.scale, p.draw.1 * v.scale);
             }
+            // the cameras stay put; smaller the further in it is (to two thirds at 2×), towards
+            // the corner they're nearest
+            let shrink = if self.camera_shrinks(t) { 1.0 - 0.35 * (v.scale - 1.0).clamp(0.0, 1.0) } else { 1.0 };
+            let mut scaled: Vec<(Id, (f32, f32), f32)> = Vec::new();
+            for (id, r) in cameras.iter().filter(|_| shrink < 0.999) {
+                let Some(first) = pics.get(r.start + filled) else { continue };
+                // (a camera across the frame stays as it is)
+                if first.draw.0.abs() > ow * 0.8 {
+                    continue;
+                }
+                let corner = (
+                    if first.center.0 < ow / 2.0 { 0.0 } else { ow },
+                    if first.center.1 < oh / 2.0 { 0.0 } else { oh },
+                );
+                for p in &mut pics[r.start + filled..r.end + filled] {
+                    p.center =
+                        (corner.0 + (p.center.0 - corner.0) * shrink, corner.1 + (p.center.1 - corner.1) * shrink);
+                    p.draw = (p.draw.0 * shrink, p.draw.1 * shrink);
+                }
+                scaled.push((*id, (corner.0 / ow, corner.1 / oh), shrink));
+            }
             let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
             for p in &mut self.placed {
+                if let Some((_, c, k)) = scaled.iter().find(|s| s.0 == p.clip) {
+                    let c = (c.0 * fw, c.1 * fh);
+                    p.center = (c.0 + (p.center.0 - c.0) * k, c.1 + (p.center.1 - c.1) * k);
+                    p.size = (p.size.0 * k, p.size.1 * k);
+                    continue;
+                }
+                if cameras.iter().any(|(id, _)| *id == p.clip) {
+                    continue;
+                }
                 p.center = ((p.center.0 - rx * fw) * v.scale, (p.center.1 - ry * fh) * v.scale);
                 p.size = (p.size.0 * v.scale, p.size.1 * v.scale);
             }
