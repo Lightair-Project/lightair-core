@@ -22,18 +22,21 @@ use windows::Win32::Media::MediaFoundation::{
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_SHUTDOWN,
     MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_RATE_RANGE_MAX,
     MF_MT_FRAME_RATE_RANGE_MIN, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDeviceSource, MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
-    MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_FULL, MFStartup, MFVideoFormat_ARGB32, MFVideoFormat_NV12,
+    MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFNominalRange_48_208, MFSTARTUP_FULL, MFStartup,
+    MFVideoFormat_ARGB32, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
 use super::gpu::{Gpu, Image, Memory, Out, Publisher};
 use super::{com, fail, hns_ns, host_now_ns};
-use crate::camera::{Access, Camera, CameraKind, Config, DeviceEvent, Format, FpsRange, choose};
+use crate::camera::{
+    Access, Camera, CameraKind, Colour, ColourMatrix, ColourOverride, Config, DeviceEvent, Format, FpsRange, choose,
+};
 use crate::{Error, Frame, PixelFormat, VideoSink};
 
 /// Starts Media Foundation for the process (once; it stays started).
@@ -222,6 +225,26 @@ fn ratio(fps: f64) -> (u32, u32) {
     ((fps * 1000.0).round() as u32, 1000)
 }
 
+/// A camera is asked for BGRA (or its own wish isn't NV12).
+fn out_wants_rgb(format: PixelFormat) -> bool {
+    !matches!(format, PixelFormat::Nv12Video | PixelFormat::Nv12Full)
+}
+
+/// A `MF_MT_YUV_MATRIX` value as a matrix: BT.601, or BT.709 for the HD and wide-gamut ones
+/// (SMPTE 240M, BT.2020); `None` for unspecified.
+fn matrix_of(value: u32) -> Option<ColourMatrix> {
+    match value {
+        2 => Some(ColourMatrix::Bt601),
+        1 | 3 | 4 | 5 => Some(ColourMatrix::Bt709),
+        _ => None,
+    }
+}
+
+/// The matrix for a picture that doesn't say: SD's below 720 lines, HD's from 720 up.
+fn default_matrix(height: u32) -> ColourMatrix {
+    if height < 720 { ColourMatrix::Bt601 } else { ColourMatrix::Bt709 }
+}
+
 /// Objects a capture's thread uses.
 struct Reader {
     reader: IMFSourceReader,
@@ -230,6 +253,11 @@ struct Reader {
     size: (u32, u32),
     stride: usize,
     format: PixelFormat,
+    /// What the capture hands out (`format` is what the reader makes): they differ when the
+    /// reader makes NV12 for the GPU to turn into BGRA with the right matrix.
+    out_format: PixelFormat,
+    /// The picture's matrix and range, as the reader makes it (YCbCr only).
+    colour: Colour,
     /// The device the reader hands textures out on, when it does: the capture's copies must be
     /// made on the same one.
     gpu: Option<Arc<Gpu>>,
@@ -246,6 +274,7 @@ unsafe impl Sync for Source {}
 pub struct Session {
     format: Format,
     fps: f64,
+    colour: Colour,
     stop: Arc<AtomicBool>,
     source: Arc<Source>,
     thread: Option<JoinHandle<()>>,
@@ -253,12 +282,21 @@ pub struct Session {
 
 impl Session {
     pub fn start(id: &str, config: &Config, sink: Box<dyn VideoSink>) -> Result<Session, Error> {
+        Session::start_with_colour(id, config, ColourOverride::default(), sink)
+    }
+
+    pub fn start_with_colour(
+        id: &str,
+        config: &Config,
+        colour: ColourOverride,
+        sink: Box<dyn VideoSink>,
+    ) -> Result<Session, Error> {
         if access() == Access::Denied {
             return Err(Error::Permission("the camera (Windows' camera privacy setting)".into()));
         }
         let source = open(id)?;
-        let started = Session::configure(&source, config);
-        let (reader, format, fps) = match started {
+        let started = Session::configure(&source, config, colour);
+        let (reader, format, fps, chosen) = match started {
             Ok(r) => r,
             Err(e) => {
                 let _ = unsafe { source.Shutdown() };
@@ -277,12 +315,16 @@ impl Session {
                 read(reader, sink, thread_stop, depth)
             })
             .map_err(|e| Error::Failed(format!("starting the camera thread: {e}")))?;
-        Ok(Session { format, fps, stop, source, thread: Some(thread) })
+        Ok(Session { format, fps, colour: chosen, stop, source, thread: Some(thread) })
     }
 
     /// Sets the device's format and frame rate, and makes the reader that turns its pictures
     /// into the pixel format asked for (decoding MJPEG and converting on the GPU where it can).
-    fn configure(source: &IMFMediaSource, config: &Config) -> Result<(Reader, Format, f64), Error> {
+    fn configure(
+        source: &IMFMediaSource,
+        config: &Config,
+        over: ColourOverride,
+    ) -> Result<(Reader, Format, f64, Colour), Error> {
         let (handler, types) = native_types(source)?;
         let formats: Vec<Format> = types.iter().enumerate().map(|(i, t)| format_of(i, t)).collect();
         let index = choose(&formats, config).ok_or_else(|| Error::NotFound("a format the camera runs in".into()))?;
@@ -316,9 +358,20 @@ impl Session {
             None => (make_reader(source, None)?, None),
         };
 
+        // the matrix: the override, else the media type's own, else by height (SD below 720 lines)
+        let declared = unsafe { native.GetUINT32(&MF_MT_YUV_MATRIX) }.ok().and_then(matrix_of);
+        let matrix = over.matrix.or(declared).unwrap_or_else(|| default_matrix(format.size.1));
+        // MF turns YCbCr into RGB by its own idea of the matrix, which it can't be told, so the
+        // GPU does it (from NV12, with the matrix and range chosen here) when there's a reason
+        // to doubt MF's: an override, or BT.601
+        let own = gpu.is_some()
+            && out_wants_rgb(config.pixel_format)
+            && (matrix == ColourMatrix::Bt601 || over.matrix.is_some() || over.full_range.is_some());
+
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let wanted = match config.pixel_format {
             PixelFormat::Nv12Video | PixelFormat::Nv12Full => MFVideoFormat_NV12,
+            _ if own => MFVideoFormat_NV12,
             // ARGB32, not RGB32: RGB32's fourth byte is padding, left 0, which draws as transparent
             _ => MFVideoFormat_ARGB32,
         };
@@ -337,14 +390,28 @@ impl Session {
         let stride = unsafe { current.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
             .map(|s| (s as i32).unsigned_abs() as usize)
             .unwrap_or(if nv12 { size.0 as usize } else { size.0 as usize * 4 });
-        let full =
-            unsafe { current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
-        let pixel = match (nv12, full) {
-            (false, _) => PixelFormat::Bgra,
-            (true, true) => PixelFormat::Nv12Full,
-            (true, false) => PixelFormat::Nv12Video,
+        // the range: the override, else what the reader's output says (a decoder labels the range
+        // of what it makes), else the media type's, else video range
+        let range_of = |t: &IMFMediaType| match unsafe { t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) } {
+            Ok(r) if r == MFNominalRange_0_255.0 as u32 => Some(true),
+            Ok(r) if r == MFNominalRange_16_235.0 as u32 || r == MFNominalRange_48_208.0 as u32 => Some(false),
+            _ => None,
         };
-        Ok((Reader { reader, size, stride, format: pixel, gpu }, format, fps))
+        let full = over.full_range.or_else(|| range_of(&current)).or_else(|| range_of(native)).unwrap_or(false);
+        // what the NV12 the reader makes is read as: the matrix it was made with (the output's
+        // own when it says, so the pictures of a decoder that converted are read as it did)
+        let wire_matrix = if own {
+            matrix
+        } else {
+            unsafe { current.GetUINT32(&MF_MT_YUV_MATRIX) }.ok().and_then(matrix_of).unwrap_or(matrix)
+        };
+        let (pixel, out_format) = match (nv12, full) {
+            (false, _) => (PixelFormat::Bgra, PixelFormat::Bgra),
+            (true, true) => (PixelFormat::Nv12Full, if own { PixelFormat::Bgra } else { PixelFormat::Nv12Full }),
+            (true, false) => (PixelFormat::Nv12Video, if own { PixelFormat::Bgra } else { PixelFormat::Nv12Video }),
+        };
+        let colour = Colour { matrix: if nv12 { wire_matrix } else { matrix }, full_range: full };
+        Ok((Reader { reader, size, stride, format: pixel, out_format, colour, gpu }, format, fps, colour))
     }
 
     pub fn format(&self) -> &Format {
@@ -353,6 +420,11 @@ impl Session {
 
     pub fn fps(&self) -> f64 {
         self.fps
+    }
+
+    /// The matrix and range the camera's pictures are read with.
+    pub fn colour(&self) -> Colour {
+        self.colour
     }
 }
 
@@ -428,6 +500,9 @@ fn read(reader: Reader, mut sink: Box<dyn VideoSink>, stop: Arc<AtomicBool>, dep
     com();
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut publisher = reader.gpu.clone().map(|gpu| Publisher::new(gpu, depth));
+    if let Some(p) = publisher.as_mut() {
+        p.colour = Some(reader.colour);
+    }
     // the device's clock to the host's: none when its times are already the system's (the
     // performance counter), else fixed at the first sample
     let mut offset: Option<i64> = None;
@@ -469,7 +544,7 @@ fn read(reader: Reader, mut sink: Box<dyn VideoSink>, stop: Arc<AtomicBool>, dep
         // a texture whose copy fails (every shared texture still held) is dropped, not read back
         let on_gpu = match (texture_of(&buffer), publisher.as_mut()) {
             (Some((texture, slice)), Some(publisher)) => {
-                let out = Out { size: None, format: reader.format };
+                let out = Out { size: None, format: reader.out_format };
                 let Some(published) = publisher.publish(&texture, slice, None, &out) else { continue };
                 Some(published)
             }

@@ -38,6 +38,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Interface, PCWSTR};
 
 use super::{Owned, fail};
+use crate::camera::{Colour, ColourMatrix};
 use crate::{Error, PixelFormat, Rect};
 
 // ------------------------------------------------------------------ what frames carry
@@ -398,13 +399,23 @@ pub(crate) struct Publisher {
     slots: Vec<Arc<Slot>>,
     depth: usize,
     converter: Option<Converter>,
+    /// The matrix and range of the YCbCr (NV12) pictures given to [`Publisher::publish`], when
+    /// they're not BT.709 and video range: set by captures that know (cameras).
+    pub colour: Option<Colour>,
     /// Frames dropped because every texture was still held.
     pub dropped: u64,
 }
 
 impl Publisher {
     pub fn new(gpu: Arc<Gpu>, depth: u32) -> Publisher {
-        Publisher { gpu, slots: Vec::new(), depth: depth.clamp(2, 16) as usize, converter: None, dropped: 0 }
+        Publisher {
+            gpu,
+            slots: Vec::new(),
+            depth: depth.clamp(2, 16) as usize,
+            converter: None,
+            colour: None,
+            dropped: 0,
+        }
     }
 
     pub fn set_depth(&mut self, depth: u32) {
@@ -460,12 +471,15 @@ impl Publisher {
         let size = if wanted == DXGI_FORMAT_NV12 { even(size) } else { (size.0.max(2), size.1.max(2)) };
         let same_format = desc.Format == wanted
             || (wanted == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        // an NV12 picture whose matrix isn't BT.709 is converted (even NV12 to NV12), so what
+        // it's handed on as is always BT.709
+        let recolour = desc.Format == DXGI_FORMAT_NV12 && self.colour.is_some_and(|c| c.matrix != ColourMatrix::Bt709);
         let convertible =
             self.gpu.video && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && wanted != DXGI_FORMAT_R16G16B16A16_FLOAT;
 
         // the plan: a straight copy, a conversion, or (when the video processor can't) a copy in
         // the source's own format and size
-        let (format, size, convert) = if same_format && size == source_size {
+        let (format, size, convert) = if same_format && size == source_size && !recolour {
             (wanted, size, false)
         } else if convertible {
             (wanted, size, true)
@@ -484,8 +498,10 @@ impl Publisher {
         };
         let gpu = self.gpu.clone();
         let _lock = gpu.lock();
+        let source_colour = self.colour.filter(|_| desc.Format == DXGI_FORMAT_NV12);
         let content = if convert {
             let converter = self.converter.get_or_insert_with(Converter::default);
+            converter.colour = source_colour;
             match converter.blt(&gpu, source, subresource, region, &slot, pixel) {
                 Ok(content) => content,
                 Err(e) => {
@@ -551,14 +567,16 @@ struct Converter {
     processor: Option<Processor>,
     /// A copy of the source, for sources the video processor can't read directly.
     staging: Option<ID3D11Texture2D>,
+    /// The matrix and range the next source is read with (an NV12 source's, when known).
+    colour: Option<Colour>,
 }
 
-/// Colour space bits (`D3D11_VIDEO_PROCESSOR_COLOR_SPACE`): BT.709 matrix, and the nominal range
-/// (1: 16–235, 2: 0–255).
-fn colour_space(full: bool) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-    let matrix_709 = 1 << 2;
+/// Colour space bits (`D3D11_VIDEO_PROCESSOR_COLOR_SPACE`): the YCbCr matrix (bit 2: BT.709, else
+/// BT.601), and the nominal range (1: 16–235, 2: 0–255).
+fn colour_space(full: bool, matrix: ColourMatrix) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    let matrix = if matrix == ColourMatrix::Bt709 { 1 << 2 } else { 0 };
     let range = if full { 2 << 4 } else { 1 << 4 };
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: matrix_709 | range }
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: matrix | range }
 }
 
 impl Converter {
@@ -571,6 +589,7 @@ impl Converter {
         slot: &Slot,
         pixel: PixelFormat,
     ) -> Result<Rect, Error> {
+        let colour = self.colour;
         let e = |what: &'static str| move |e: windows::core::Error| fail(what, e);
         if self.video.is_none() {
             let device: ID3D11VideoDevice = gpu.device.cast().map_err(e("opening the video processor"))?;
@@ -677,8 +696,12 @@ impl Converter {
         let black = D3D11_VIDEO_COLOR {
             Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
         };
-        let source_space = colour_space(desc.Format != DXGI_FORMAT_NV12);
-        let output_space = colour_space(pixel != PixelFormat::Nv12Video);
+        // an NV12 source with a known colour is read as that; any other is BT.709 and video range
+        let source_space = match colour {
+            Some(c) => colour_space(c.full_range, c.matrix),
+            None => colour_space(desc.Format != DXGI_FORMAT_NV12, ColourMatrix::Bt709),
+        };
+        let output_space = colour_space(pixel != PixelFormat::Nv12Video, ColourMatrix::Bt709);
         unsafe {
             context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);

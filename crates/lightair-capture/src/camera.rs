@@ -171,7 +171,65 @@ pub struct CameraCapture {
     inner: imp::Session,
 }
 
+/// The matrix a camera's YCbCr pictures are turned into RGB with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColourMatrix {
+    /// HD video (BT.709).
+    Bt709,
+    /// SD video (BT.601).
+    Bt601,
+}
+
+/// The colours a camera's pictures are read with: its matrix and range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colour {
+    pub matrix: ColourMatrix,
+    /// Full range (0–255) rather than video range (16–235).
+    pub full_range: bool,
+}
+
+/// Overrides of the colours a camera's pictures are read with; `None` is Auto: what the
+/// camera's own media type says, and where it says nothing BT.601 below 720 lines and BT.709
+/// from 720 up. Used on Windows; macOS reads its cameras' colours itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColourOverride {
+    pub matrix: Option<ColourMatrix>,
+    /// `Some(true)` full range, `Some(false)` video range.
+    pub full_range: Option<bool>,
+}
+
 impl CameraCapture {
+    /// [`CameraCapture::start`] with the colour matrix and range overridden (Windows; elsewhere
+    /// the override is ignored).
+    pub fn start_with_colour(
+        id: &str,
+        config: &Config,
+        colour: ColourOverride,
+        sink: impl VideoSink,
+    ) -> Result<CameraCapture, Error> {
+        #[cfg(windows)]
+        {
+            Ok(CameraCapture { inner: imp::Session::start_with_colour(id, config, colour, Box::new(sink))? })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = colour;
+            CameraCapture::start(id, config, sink)
+        }
+    }
+
+    /// The colours its pictures are read with, once chosen (Windows; `None` elsewhere).
+    pub fn colour(&self) -> Option<Colour> {
+        #[cfg(windows)]
+        {
+            Some(self.inner.colour())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Opens camera `id` and starts capturing into `sink`. Asks for camera access the first
     /// time and fails with [`Error::Permission`] while it's denied. Blocks until the camera
     /// runs: call it off the main thread.
