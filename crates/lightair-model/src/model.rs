@@ -1450,6 +1450,20 @@ pub struct RecordingSettings {
     /// Start a new file every this many minutes (`None`: one file).
     #[serde(default)]
     pub split_minutes: Option<u32>,
+    /// Start a new file once the current one reaches this many gigabytes (`None`: no size limit).
+    /// Alongside `split_minutes`: whichever comes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_gb: Option<f32>,
+    /// Record while live: a recording starts when the first stream goes live and stops when the
+    /// last one ends (a recording started by hand is left running).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_while_live: bool,
+    /// Warn when the recording's drive has less than this many minutes left at its bit rate.
+    #[serde(default = "default_disk_warn_minutes")]
+    pub disk_warn_minutes: u32,
+    /// Stop a recording cleanly (file closed) while about 1 GB is still free.
+    #[serde(default = "default_true")]
+    pub stop_when_full: bool,
     /// Also record each track and bus marked Record (or every track, when none is) to its own
     /// audio file, sample-aligned (docs/plans/audio-engine.md, "Recording").
     #[serde(default)]
@@ -1504,6 +1518,14 @@ pub enum MultitrackPoint {
     PostFader,
 }
 
+fn default_disk_warn_minutes() -> u32 {
+    15
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn default_record_audio() -> u32 {
     192
 }
@@ -1521,6 +1543,10 @@ impl Default for RecordingSettings {
             height: None,
             audio_kbps: 192,
             split_minutes: None,
+            split_gb: None,
+            record_while_live: false,
+            disk_warn_minutes: 15,
+            stop_when_full: true,
             multitrack: false,
             audio_only: false,
             multitrack_format: MultitrackFormat::Pcm24,
