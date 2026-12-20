@@ -115,6 +115,15 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3(0.04045));
 }
 
+// the same, for an HDR compositor's pictures: values past 1 (brighter than SDR white) and below
+// 0 (colours outside BT.709's primaries) kept, the curve mirrored below 0
+fn to_linear_extended(c: vec3<f32>) -> vec3<f32> {
+    let a = abs(c);
+    let lo = a / 12.92;
+    let hi = pow((a + vec3(0.055)) / 1.055, vec3(2.4));
+    return sign(c) * select(hi, lo, a <= vec3(0.04045));
+}
+
 fn to_srgb(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3(0.0), vec3(1.0));
     let lo = x * 12.92;
@@ -352,10 +361,15 @@ fn fs(v: V) -> @location(0) vec4<f32> {
                 textureSampleLevel(curves, samp, vec2(at.b, 0.5), 0.0).b,
             );
         }
-        rgb = clamp(rgb, vec3(0.0), vec3(1.0));
         let linear = u.out_size.z > 0.5;
-        if (linear) {
-            rgb = to_linear(rgb);
+        if (u.out_size.w > 0.5) {
+            // an HDR compositor: what's past SDR's range kept
+            rgb = to_linear_extended(rgb);
+        } else {
+            rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+            if (linear) {
+                rgb = to_linear(rgb);
+            }
         }
         var alpha = c.a;
         // a cut-out: a rounded box around the crop window, in the picture's pixels, its soft
@@ -618,6 +632,9 @@ pub struct Compositor {
     layer_config: Option<wgpu::SurfaceConfiguration>,
     /// Picture layers blended in linear light into an sRGB target ([`Compositor::new_linear`]).
     linear: bool,
+    /// An HDR compositor ([`Compositor::new_hdr`]): linear light in a 16-bit float target,
+    /// pictures' values past SDR's range kept.
+    extended: bool,
     /// BGRA frames asked for where the GPU can't draw BGRA: drawn RGBA, swapped on read-back.
     swap: bool,
     /// The last frame was for a layer or visual that gave no texture to draw into: it wasn't
@@ -877,6 +894,19 @@ impl Compositor {
         Self::new_in(size, look, false, false, true)
     }
 
+    /// A compositor for an HDR canvas: picture layers blended in linear light into a 16-bit
+    /// float [`Compositor::target`] that holds linear light (1.0 is SDR white), kept on the GPU.
+    /// Pictures brighter than SDR white, and colours outside BT.709's primaries (as negative
+    /// values), are kept: frames are scRGB-like, BT.709's primaries in extended range.
+    pub fn new_hdr(size: (u32, u32)) -> Result<Compositor, String> {
+        Self::new_in(size, Look::default(), false, true, true)
+    }
+
+    /// Whether this is an HDR compositor ([`Compositor::new_hdr`]).
+    pub fn is_hdr(&self) -> bool {
+        self.extended
+    }
+
     fn new_in(size: (u32, u32), look: Look, bgra: bool, linear: bool, float: bool) -> Result<Compositor, String> {
         let (device, queue) = gpu()?;
         // BGRA where the GPU draws and reads it back; OpenGL ES (which says it can, then reads
@@ -1066,6 +1096,7 @@ impl Compositor {
             layer_config: None,
             missed: false,
             linear,
+            extended: linear && float,
             swap,
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             out_format,
@@ -1303,7 +1334,8 @@ impl Compositor {
     }
 
     /// The texture frames are drawn into: the compositor's size, `Rgba8UnormSrgb` for a linear
-    /// compositor (`Bgra8UnormSrgb` if asked for BGRA), else `Rgba8Unorm`/`Bgra8Unorm`;
+    /// compositor (`Bgra8UnormSrgb` if asked for BGRA), `Rgba16Float` for an export's or an HDR
+    /// canvas's (linear light there), else `Rgba8Unorm`/`Bgra8Unorm`;
     /// sampleable. Its content is the last frame drawn while [`Compositor::keep_on_gpu`] is on.
     pub fn target(&self) -> &wgpu::Texture {
         &self.target
@@ -1505,7 +1537,12 @@ impl Compositor {
             .enumerate()
             .map(|(i, l)| {
                 let mut u = [0f32; U_LEN];
-                u[0..4].copy_from_slice(&[ow, oh, if self.linear { 1.0 } else { 0.0 }, 0.0]);
+                u[0..4].copy_from_slice(&[
+                    ow,
+                    oh,
+                    if self.linear { 1.0 } else { 0.0 },
+                    if self.extended { 1.0 } else { 0.0 },
+                ]);
                 u[4..8].copy_from_slice(&[
                     l.center.0 - l.draw.0 / 2.0,
                     l.center.1 - l.draw.1 / 2.0,

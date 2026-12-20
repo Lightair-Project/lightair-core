@@ -134,6 +134,12 @@ impl SceneRenderer {
         Ok(SceneRenderer { compositor: Compositor::new_linear(size, false)?, size, folder: None })
     }
 
+    /// A renderer for an HDR canvas: frames in linear light in 16-bit float, 1.0 being SDR
+    /// white, kept on the GPU ([`Compositor::new_hdr`]).
+    pub fn new_hdr(size: (u32, u32)) -> Result<SceneRenderer, String> {
+        Ok(SceneRenderer { compositor: Compositor::new_hdr(size)?, size, folder: None })
+    }
+
     /// The workspace's folder: where relative file paths in effects (a LUT's) are found, as a
     /// portable copy (`project.export`) names its `assets/…`.
     pub fn set_folder(&mut self, folder: Option<std::path::PathBuf>) {

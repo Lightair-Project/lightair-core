@@ -24,12 +24,12 @@ pub use keycaps::{KeyPosition, KeyStyle, KeyWhich, Keycaps};
 pub use hierarchy::Frame;
 pub use model::{
     AccountKey, AudioMix, AudioSetup, Bus, Canvas, CanvasColour, ClipSettings, ColourMatrix, ColourRange, ColourSpace,
-    Crop, Destination, Direction, Dns, Effect, EncoderAdvanced, Encoding, EnhancedBroadcasting, Fit, Id, IpFamily,
-    Layout, MASTER_ID, Master, MixerStrip, MultitrackFormat, MultitrackPoint, NetworkOptions, Object, OutputSettings,
-    Pad, ProResFlavour, PtzCamera, RateControl, Reconnect, RecordingSettings, Route, Scene, ScreenZoomPointer, Segment,
-    Send, Shape, ShapeKind, Show, Source, Stinger, StreamDelay, StreamOptions, TalkMode, Track, TrackChannels,
-    TransitionKind, TransitionSettings, VideoEncoder, VideoProfile, VirtualCameraSettings, Workspace,
-    default_quick_transitions,
+    Crop, Destination, Direction, Dns, DynamicRange, Effect, EncoderAdvanced, Encoding, EnhancedBroadcasting, Fit, Id,
+    IpFamily, Layout, MASTER_ID, Master, MixerStrip, MultitrackFormat, MultitrackPoint, NetworkOptions, Object,
+    OutputSettings, Pad, ProResFlavour, PtzCamera, RateControl, Reconnect, RecordingSettings, Route, Scene,
+    ScreenZoomPointer, Segment, Send, Shape, ShapeKind, Show, Source, Stinger, StreamDelay, StreamOptions, TalkMode,
+    Track, TrackChannels, TransitionKind, TransitionSettings, VideoEncoder, VideoProfile, VirtualCameraSettings,
+    Workspace, default_quick_transitions,
 };
 
 /// `name` made safe for a file name (a canvas, track or workspace name in a file's name): the

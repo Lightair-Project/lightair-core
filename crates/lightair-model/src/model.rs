@@ -317,28 +317,122 @@ impl Canvas {
     }
 }
 
-/// The colour a canvas is mixed in and its outputs carry (lightair/docs/plans/colour-settings.md).
-/// The defaults are what every canvas was before there was a choice: sRGB-encoded colour with
-/// BT.709's primaries and matrix, limited range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// The colour a canvas is mixed in and its outputs carry (lightair/docs/plans/colour-settings.md,
+/// and hdr.md for the dynamic range). The defaults are what every canvas was before there was a
+/// choice: SDR, sRGB-encoded colour with BT.709's primaries and matrix, limited range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CanvasColour {
+    /// The space an SDR canvas is mixed in (an HDR canvas is Rec.2020 whatever this says).
     pub space: ColourSpace,
     pub range: ColourRange,
     /// How colour is packed into Y'CbCr; `None` follows the space ([`ColourSpace::matrix`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matrix: Option<ColourMatrix>,
+    /// SDR, or HDR with the PQ (HDR10) or HLG curve.
+    #[serde(skip_serializing_if = "DynamicRange::is_sdr")]
+    pub dynamic_range: DynamicRange,
+    /// HDR: how bright SDR white (an SDR source's white, the canvas's 1.0) is, in nits.
+    #[serde(skip_serializing_if = "CanvasColour::is_default_white")]
+    pub sdr_white_nits: u16,
+    /// HDR: the brightest highlight the canvas is mastered for, in nits (written to outputs as
+    /// mastering metadata; brighter sources are tone-mapped down to it).
+    #[serde(skip_serializing_if = "CanvasColour::is_default_peak")]
+    pub peak_nits: u16,
+}
+
+impl Default for CanvasColour {
+    fn default() -> CanvasColour {
+        CanvasColour {
+            space: ColourSpace::default(),
+            range: ColourRange::default(),
+            matrix: None,
+            dynamic_range: DynamicRange::Sdr,
+            sdr_white_nits: CanvasColour::SDR_WHITE,
+            peak_nits: CanvasColour::PEAK,
+        }
+    }
 }
 
 impl CanvasColour {
-    /// The matrix used: the chosen one, else the space's.
-    pub fn matrix(&self) -> ColourMatrix {
-        self.matrix.unwrap_or(self.space.matrix())
+    /// The broadcast reference white (ITU-R BT.2408), nits.
+    pub const SDR_WHITE: u16 = 203;
+    pub const PEAK: u16 = 1000;
+    /// The ranges the settings allow, nits.
+    pub const SDR_WHITE_RANGE: (u16, u16) = (80, 400);
+    pub const PEAK_RANGE: (u16, u16) = (400, 4000);
+
+    fn is_default_white(v: &u16) -> bool {
+        *v == Self::SDR_WHITE
     }
 
-    /// "Rec.709 · Limited", as a canvas's summary shows it.
+    fn is_default_peak(v: &u16) -> bool {
+        *v == Self::PEAK
+    }
+
+    /// The canvas is HDR (mixed in floating point, its outputs HDR where they can be).
+    pub fn is_hdr(&self) -> bool {
+        self.dynamic_range != DynamicRange::Sdr
+    }
+
+    /// SDR white and the peak in nits, kept within their ranges and the peak above white.
+    pub fn nits(&self) -> (f32, f32) {
+        let (w0, w1) = Self::SDR_WHITE_RANGE;
+        let (p0, p1) = Self::PEAK_RANGE;
+        let white = self.sdr_white_nits.clamp(w0, w1) as f32;
+        (white, (self.peak_nits.clamp(p0, p1) as f32).max(white))
+    }
+
+    /// The matrix used: the chosen one, else the space's (BT.2020 for an HDR canvas).
+    pub fn matrix(&self) -> ColourMatrix {
+        match self.matrix {
+            Some(m) => m,
+            None if self.is_hdr() => ColourMatrix::Bt2020,
+            None => self.space.matrix(),
+        }
+    }
+
+    /// The colour space's name as the settings show it: "Rec.709", or "Rec.2020 · PQ" for HDR.
+    pub fn space_label(&self) -> &'static str {
+        match self.dynamic_range {
+            DynamicRange::Sdr => self.space.label(),
+            DynamicRange::Hdr10 => "Rec.2020 · PQ",
+            DynamicRange::Hlg => "Rec.2020 · HLG",
+        }
+    }
+
+    /// "Rec.709 · Limited", as a canvas's summary shows it ("HDR10 · Limited" for HDR).
     pub fn label(&self) -> String {
-        format!("{} · {}", self.space.label(), self.range.label())
+        match self.dynamic_range {
+            DynamicRange::Sdr => format!("{} · {}", self.space.label(), self.range.label()),
+            hdr => format!("{} · {}", hdr.label(), self.range.label()),
+        }
+    }
+}
+
+/// A canvas's dynamic range: SDR, or HDR carried with the PQ curve (HDR10) or HLG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicRange {
+    #[default]
+    Sdr,
+    Hdr10,
+    Hlg,
+}
+
+impl DynamicRange {
+    pub const ALL: [DynamicRange; 3] = [DynamicRange::Sdr, DynamicRange::Hdr10, DynamicRange::Hlg];
+
+    pub fn is_sdr(&self) -> bool {
+        *self == DynamicRange::Sdr
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DynamicRange::Sdr => "SDR",
+            DynamicRange::Hdr10 => "HDR10",
+            DynamicRange::Hlg => "HLG",
+        }
     }
 }
 
