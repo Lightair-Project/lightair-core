@@ -1000,7 +1000,7 @@ fn inner_clip(
         at.dedup_by(|x, y| (*x - *y).abs() < 0.0005);
         clip.volume_keys = at
             .into_iter()
-            .map(|u| VolumeKey { at_ms: ((u - u0) * 1000.0 / speed).round() as u64, volume: level(u) })
+            .map(|u| VolumeKey { at_ms: ((u - u0) * 1000.0 / speed).round() as u64, volume: level(u), bend: 0.0 })
             .collect();
     }
     clip

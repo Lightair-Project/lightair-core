@@ -1284,11 +1284,24 @@ impl Sequence {
     }
 }
 
-/// The volume at a moment of a clip (from its start, timeline time).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// The volume at a moment of a clip (from its start, timeline time), and how the volume line
+/// bends on to the next key ([`bend_curve`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct VolumeKey {
     pub at_ms: u64,
     pub volume: f32,
+    /// −1..1: how the segment after this key bends (0 straight; up: it moves late, down: early).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub bend: f32,
+}
+
+/// How far along a bent segment's change it is at `x` (0..1 of its time): `x` raised to
+/// 2^(bend × 2.5), so 0 is straight, positive bends hold back then rush, negative rush then
+/// settle. The one curve the volume line is drawn with and the mix plays.
+pub fn bend_curve(x: f32, bend: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let b = bend.clamp(-1.0, 1.0);
+    if b == 0.0 { x } else { x.powf(2f32.powf(b * 2.5)) }
 }
 
 /// Voice clean-up: the audio engine's Voice Clarity chain, run on the file once.
@@ -1400,7 +1413,7 @@ impl Clip {
                 let i = k.partition_point(|f| f.at_ms <= at);
                 let (a, b) = (&k[i - 1], &k[i]);
                 let x = (at - a.at_ms) as f32 / (b.at_ms - a.at_ms).max(1) as f32;
-                a.volume + (b.volume - a.volume) * x
+                a.volume + (b.volume - a.volume) * bend_curve(x, a.bend)
             }
         }
     }
@@ -1415,7 +1428,7 @@ impl Clip {
         match self.volume_keys.iter_mut().find(|k| k.at_ms.abs_diff(at) < 40) {
             Some(k) => k.volume = v,
             None => {
-                self.volume_keys.push(VolumeKey { at_ms: at, volume: v });
+                self.volume_keys.push(VolumeKey { at_ms: at, volume: v, bend: 0.0 });
                 self.volume_keys.sort_by_key(|k| k.at_ms);
             }
         }
@@ -2728,13 +2741,25 @@ impl Sequence {
         let (mut vbefore, mut vafter) = (Vec::new(), Vec::new());
         if !cl.volume_keys.is_empty() {
             vbefore = cl.volume_keys.iter().filter(|k| k.at_ms < cut).copied().collect();
-            vbefore.push(VolumeKey { at_ms: cut, volume: loud });
-            vafter.push(VolumeKey { at_ms: 0, volume: loud });
+            vbefore.push(VolumeKey { at_ms: cut, volume: loud, bend: 0.0 });
+            // (the part of a bent segment after the cut: the bend that matches it halfway; the
+            // part before it is the same curve, so its key keeps its bend)
+            let bend = match cl.volume_keys.iter().rposition(|k| k.at_ms < cut) {
+                Some(i) if i + 1 < cl.volume_keys.len() && cl.volume_keys[i].bend != 0.0 => {
+                    let (a, b) = (cl.volume_keys[i], cl.volume_keys[i + 1]);
+                    let xc = (cut - a.at_ms) as f32 / (b.at_ms - a.at_ms).max(1) as f32;
+                    let (yc, ym) = (bend_curve(xc, a.bend), bend_curve(xc + (1.0 - xc) * 0.5, a.bend));
+                    let f = ((ym - yc) / (1.0 - yc).max(1e-6)).clamp(1e-4, 1.0 - 1e-4);
+                    ((f.ln() / 0.5f32.ln()).log2() / 2.5).clamp(-1.0, 1.0)
+                }
+                _ => 0.0,
+            };
+            vafter.push(VolumeKey { at_ms: 0, volume: loud, bend });
             vafter.extend(
                 cl.volume_keys
                     .iter()
                     .filter(|k| k.at_ms > cut)
-                    .map(|k| VolumeKey { at_ms: k.at_ms - cut, volume: k.volume }),
+                    .map(|k| VolumeKey { at_ms: k.at_ms - cut, ..*k }),
             );
         }
         let (abefore, aafter) = cl.split_keys(cut);
