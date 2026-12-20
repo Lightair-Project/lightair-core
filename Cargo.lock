@@ -2303,6 +2303,7 @@ version = "1.0.0"
 dependencies = [
  "ash",
  "cosmic-text",
+ "flate2",
  "hound",
  "lightair-audio",
  "lightair-encode",

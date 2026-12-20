@@ -22,7 +22,7 @@ pub const BACKDROPS: &[([u32; 3], f32)] = &[
 ];
 
 /// Floats in the shader's uniform block (`U`).
-const U_LEN: usize = 100;
+const U_LEN: usize = 108;
 
 /// One draw: its uniforms, the texture it samples, its mask (by [`crate::mask::MaskImage::id`])
 /// and its curves (by [`crate::grade::CurveTable::id`]).
@@ -63,6 +63,10 @@ struct U {
     g_info: vec4<f32>,
     // the offset wheel (each channel's amount) and w: contrast
     g_offset: vec4<f32>,
+    // chroma key: x despill, y light wrap, z clip black, w clip white
+    key_c: vec4<f32>,
+    // x: what the stage shows instead: 1 a chroma key's matte, 3 the picture as it was
+    view: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -155,15 +159,67 @@ fn suppress_spill(rgb: vec3<f32>, key: vec2<f32>, amount: f32) -> vec3<f32> {
     return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// a colour (straight alpha) through the layer's key
-fn keyed(c: vec4<f32>) -> vec4<f32> {
+// how much of a picture colour a chroma key keeps: its distance from the key colour in chroma,
+// then clipped between the matte's black and white points
+fn chroma_alpha(rgb: vec3<f32>) -> f32 {
+    let key = chroma(u.key_a.yzw);
+    let dist = distance(chroma(rgb), key);
+    let sim = u.key_b.x;
+    let a = smoothstep(sim, sim + max(u.key_b.y, 0.0001), dist);
+    let lo = u.key_c.z;
+    let hi = max(u.key_c.w, lo + 0.001);
+    return clamp((a - lo) / (hi - lo), 0.0, 1.0);
+}
+
+// a colour (straight alpha) through the layer's key; `pos` is the pixel drawn (what's under it
+// is read for the light wrap), `uv` where the picture is read, `dims` its size
+fn keyed(c: vec4<f32>, pos: vec2<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f32> {
     let k = u32(u.key_a.x + 0.5);
     if (k == 1u) {
         let key = chroma(u.key_a.yzw);
         let dist = distance(chroma(c.rgb), key);
         let sim = u.key_b.x;
-        let alpha = smoothstep(sim, sim + max(u.key_b.y, 0.0001), dist);
-        let rgb = suppress_spill(c.rgb, key, 1.0 - smoothstep(sim, sim + max(u.key_b.z, 0.0001), dist));
+        let alpha = chroma_alpha(c.rgb);
+        var rgb = suppress_spill(c.rgb, key, 1.0 - smoothstep(sim, sim + max(u.key_b.z, 0.0001), dist));
+        // despill: the key colour's own channel held to the average of the other two
+        if (u.key_c.x > 0.0) {
+            let kc = u.key_a.yzw;
+            var ch = 1;
+            if (kc.r >= kc.g && kc.r >= kc.b) {
+                ch = 0;
+            } else if (kc.b >= kc.g) {
+                ch = 2;
+            }
+            let others = (rgb.r + rgb.g + rgb.b - rgb[ch]) * 0.5;
+            rgb[ch] = mix(rgb[ch], min(rgb[ch], others), clamp(u.key_c.x, 0.0, 1.0));
+        }
+        // light wrap: the background, blurred, let in where the subject's edge is near
+        if (u.key_c.y > 0.0 && alpha > 0.0) {
+            let radius = u.key_c.y * 14.0 + 2.0;
+            var gone = 0.0;
+            var bg = vec3(0.0);
+            var bga = 0.0;
+            for (var i = 0; i < 8; i++) {
+                let a = f32(i) * 0.7854;
+                let d = vec2(cos(a), sin(a));
+                let q = textureSampleLevel(tex, samp, uv + d * radius / dims, 0.0);
+                gone += 1.0 - chroma_alpha(q.rgb) * q.a;
+                let b = textureLoad(backdrop, vec2<i32>(pos + d * radius * 1.5), 0);
+                bg += b.rgb;
+                bga += b.a;
+            }
+            let b0 = textureLoad(backdrop, vec2<i32>(pos), 0);
+            bg += b0.rgb;
+            bga += b0.a;
+            if (bga > 0.0001) {
+                var bgc = bg / bga;
+                if (u.out_size.z > 0.5) {
+                    bgc = to_srgb(bgc);
+                }
+                let edge = clamp(gone * 0.125 * 1.5, 0.0, 1.0);
+                rgb = mix(rgb, bgc, edge * clamp(u.key_c.y, 0.0, 1.0) * 0.7 * min(bga / 9.0, 1.0));
+            }
+        }
         return vec4(rgb, c.a * alpha);
     }
     if (k == 2u) {
@@ -342,7 +398,13 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         if (u.spare.x > 0.5 && c.a > 0.0) {
             c = vec4(c.rgb / c.a, c.a);
         }
-        c = keyed(c);
+        if (u.view.x < 2.5) {
+            c = keyed(c, v.pos.xy, uv, dims);
+        }
+        // the stage shows a chroma key's matte
+        if (u.view.x > 0.5 && u.view.x < 1.5 && u.key_a.x > 0.5 && u.key_a.x < 1.5) {
+            c = vec4(vec3(c.a), 1.0);
+        }
         var rgb = c.rgb + vec3(u.c0.x);
         rgb = (rgb - vec3(0.5)) * u.c0.y + vec3(0.5);
         let lum = dot(rgb, vec3(0.299, 0.587, 0.114));
@@ -350,8 +412,10 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         rgb += vec3(u.c0.w * 0.08, 0.0, -u.c0.w * 0.08);
         let edge = distance(v.local, vec2(0.5, 0.5)) * 1.414;
         rgb *= 1.0 - u.c1.x * smoothstep(0.3, 1.0, edge);
-        // the grade: lift, gain, gamma, then the curves
-        if (u.g_info.x > 0.5) {
+        // the grade: lift, gain, gamma, then the curves (not while the stage shows a matte or
+        // the picture as it was)
+        let plain = u.view.x > 0.5;
+        if (u.g_info.x > 0.5 && !plain) {
             let t = u.g_info.z * 0.2;
             let m = u.g_info.w * 0.2;
             let balance = vec3((1.0 + t) * (1.0 + m * 0.5), 1.0 - m, (1.0 - t) * (1.0 + m * 0.5));
@@ -360,7 +424,7 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             rgb = pow(max(lifted, vec3(0.0)), vec3(1.0) / max(vec3(1.0) + u.g_gamma.xyz, vec3(0.1)));
             rgb = (rgb - vec3(0.435)) * (1.0 + u.g_offset.w) + vec3(0.435);
         }
-        if (u.g_info.y > 0.5) {
+        if (u.g_info.y > 0.5 && !plain) {
             let at = (clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5)) / 256.0;
             rgb = vec3(
                 textureSampleLevel(curves, samp, vec2(at.r, 0.5), 0.0).r,
@@ -538,6 +602,10 @@ pub struct Layer<'a> {
     pub key: Option<crate::sequence::Keyer>,
     /// Its masks, drawn ([`crate::mask::draw`]): its alpha multiplied by them, over the picture.
     pub mask: Option<&'a crate::mask::MaskImage>,
+    /// A camera's person matte and how much what's behind the person is blurred (0..1): the
+    /// background blurred without the person in it, the person laid over it sharp
+    /// ([`crate::matte_blur`]).
+    pub matte: Option<(&'a crate::mask::MaskImage, f32)>,
     /// The picture comes premultiplied (a frame drawn by another compositor) and is drawn as a
     /// picture (filter, key, masks).
     pub unpremultiply: bool,
@@ -588,6 +656,8 @@ pub struct Compositor {
     accum: Option<wgpu::Texture>,
     /// The shader adding its colour to what's there, into a 16-bit float texture (the samples).
     pipeline_sum: wgpu::RenderPipeline,
+    /// A camera's background blurred behind the person (made when first wanted).
+    matte_blur: Option<crate::matte_blur::MatteBlur>,
     /// Layers' masks, by what they were drawn from.
     mask_tex: HashMap<u64, wgpu::Texture>,
     /// Layers' curve tables, by what they were made from.
@@ -1090,6 +1160,7 @@ impl Compositor {
             work: None,
             accum: None,
             pipeline_sum,
+            matte_blur: None,
             mask_tex: HashMap::new(),
             curve_tex: HashMap::new(),
             layout,
@@ -1535,8 +1606,8 @@ impl Compositor {
             self.fx_out.push(out);
             self.adjust.push((backdrop && l.effects.iter().any(|e| e.on)).then(|| (l.effects.to_vec(), l.time)));
         }
-        // masks, uploaded once each (those no layer uses any more let go)
-        for m in layers.iter().filter_map(|l| l.mask) {
+        // masks and mattes, uploaded once each (those no layer uses any more let go)
+        for m in layers.iter().flat_map(|l| l.mask.into_iter().chain(l.matte.map(|m| m.0))) {
             if !self.mask_tex.contains_key(&m.id) {
                 let t = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("mask"),
@@ -1566,8 +1637,25 @@ impl Compositor {
                 self.mask_tex.insert(m.id, t);
             }
         }
-        let used: Vec<u64> = layers.iter().filter_map(|l| l.mask.map(|m| m.id)).collect();
+        let used: Vec<u64> =
+            layers.iter().flat_map(|l| l.mask.into_iter().chain(l.matte.map(|m| m.0))).map(|m| m.id).collect();
         self.mask_tex.retain(|id, _| used.contains(id));
+        // a camera's background blurred behind the person: drawn from the picture as its
+        // effects left it
+        let mut blurred = Vec::new();
+        for (i, l) in layers.iter().enumerate() {
+            let Some((m, amount)) = l.matte.filter(|(_, a)| *a > 0.0) else { continue };
+            let Some(matte) = self.mask_tex.get(&m.id) else { continue };
+            let picture = self.fx_out[i].clone().unwrap_or_else(|| self.slots[i].0.clone());
+            let mb = self.matte_blur.get_or_insert_with(|| crate::matte_blur::MatteBlur::new(&self.device));
+            if let Some(out) = mb.run(&self.device, &self.queue, &picture, matte, amount, self.extended, i) {
+                self.fx_out[i] = Some(out);
+                blurred.push(i);
+            }
+        }
+        if let Some(mb) = &mut self.matte_blur {
+            mb.keep_only(&blurred);
+        }
         // curve tables likewise: 256 steps of RGBA
         for c in layers.iter().filter_map(|l| l.curves) {
             if !self.curve_tex.contains_key(&c.id) {
@@ -1636,12 +1724,26 @@ impl Compositor {
                         u[93] = 1.0;
                     }
                     match l.key {
-                        Some(crate::sequence::Keyer::Chroma { color, similarity, smoothness, spill })
-                            if !l.premultiplied =>
-                        {
+                        Some(crate::sequence::Keyer::Chroma {
+                            color,
+                            similarity,
+                            smoothness,
+                            spill,
+                            despill,
+                            wrap,
+                            clip_black,
+                            clip_white,
+                            view,
+                        }) if !l.premultiplied => {
                             let c = rgb(color);
                             u[68..72].copy_from_slice(&[1.0, c[0], c[1], c[2]]);
                             u[72..76].copy_from_slice(&[similarity, smoothness, spill, 0.0]);
+                            u[100..104].copy_from_slice(&[despill, wrap, clip_black, clip_white]);
+                            u[104] = match view {
+                                crate::sequence::KeyView::Result => 0.0,
+                                crate::sequence::KeyView::Matte => 1.0,
+                                crate::sequence::KeyView::Source => 3.0,
+                            };
                         }
                         Some(crate::sequence::Keyer::Luma { low, high, softness }) if !l.premultiplied => {
                             u[68] = 2.0;
@@ -2015,7 +2117,8 @@ impl Compositor {
         self.mips.end_frame();
         // a layer with a blend mode reads what's under it: the frame is drawn apart (`work`),
         // copied before each such layer (`back`), then put on the target
-        let blends = draws.iter().any(|(u, t, _, _)| u[64] > 0.5 || matches!(t, Tex::Backdrop));
+        // (a chroma key's light wrap reads what's under it too)
+        let blends = draws.iter().any(|(u, t, _, _)| u[64] > 0.5 || u[101] > 0.0 || matches!(t, Tex::Backdrop));
         if blends && self.work.as_ref().is_none_or(|(w, _)| (w.width(), w.height()) != self.size) {
             let make = || {
                 self.device.create_texture(&wgpu::TextureDescriptor {
@@ -2053,7 +2156,7 @@ impl Compositor {
                 let tex = chained[n].as_ref().unwrap_or(tex);
                 let mask = m.and_then(|id| self.mask_tex.get(&id)).unwrap_or(&self.blank);
                 let curves = cv.and_then(|id| self.curve_tex.get(&id)).unwrap_or(&self.blank);
-                let blended = u[64] > 0.5;
+                let blended = u[64] > 0.5 || u[101] > 0.0;
                 Some((self.bind(u, tex, if blended { &back } else { &self.blank }, mask, curves), blended))
             })
             .collect();

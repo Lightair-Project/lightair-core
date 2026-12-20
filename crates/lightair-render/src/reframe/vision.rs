@@ -70,6 +70,13 @@ unsafe extern "C" {
         out: *mut *mut CVBuffer,
     ) -> i32;
     fn CVPixelBufferRelease(buffer: *mut CVBuffer);
+    fn CVPixelBufferLockBaseAddress(buffer: *mut CVBuffer, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVBuffer, flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddress(buffer: *mut CVBuffer) -> *const u8;
+    fn CVPixelBufferGetBytesPerRow(buffer: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetWidth(buffer: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetHeight(buffer: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetPixelFormatType(buffer: *mut CVBuffer) -> u32;
 }
 
 /// kCVPixelFormatType_32BGRA.
@@ -169,5 +176,117 @@ pub fn boxes(rgba: &[u8], width: usize, height: usize, find: Find) -> Vec<[f32; 
     });
     unsafe { CVPixelBufferRelease(pb) };
     out.sort_by(|a, b| (b[2] * b[3]).total_cmp(&(a[2] * a[3])));
+    out
+}
+
+/// kCVPixelFormatType_OneComponent8.
+const ONE_COMPONENT_8: u32 = u32::from_be_bytes(*b"L008");
+
+/// How carefully Vision finds the person ([`person_matte`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Care {
+    /// The finest edges (hair), slowest: a clip studied once.
+    Accurate,
+    /// Quicker, a little coarser: a frame found while it's drawn.
+    Balanced,
+}
+
+/// Where the person is in an RGBA picture: Apple's person segmentation, one byte of coverage a
+/// pixel (255 the person), row by row, with its size (Vision's own). `None` when Vision can't
+/// say.
+pub fn person_matte(rgba: &[u8], width: usize, height: usize, care: Care) -> Option<(Vec<u8>, usize, usize)> {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return None;
+    }
+    let (request_class, handler_class, array_class, dict_class) = (
+        AnyClass::get(c"VNGeneratePersonSegmentationRequest")?,
+        AnyClass::get(c"VNImageRequestHandler")?,
+        AnyClass::get(c"NSArray")?,
+        AnyClass::get(c"NSDictionary")?,
+    );
+    // Vision wants BGRA; the segmentation works at its own size, so a copy of at most 1024 wide
+    let k = (1024.0 / width as f32).min(1.0);
+    let (w, h) = (((width as f32 * k) as usize).max(1), ((height as f32 * k) as usize).max(1));
+    let mut bgra = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let sy = (y * height / h).min(height - 1);
+        for x in 0..w {
+            let sx = (x * width / w).min(width - 1);
+            let s = (sy * width + sx) * 4;
+            let d = (y * w + x) * 4;
+            bgra[d] = rgba[s + 2];
+            bgra[d + 1] = rgba[s + 1];
+            bgra[d + 2] = rgba[s];
+            bgra[d + 3] = 255;
+        }
+    }
+    let mut pb: *mut CVBuffer = std::ptr::null_mut();
+    let made = unsafe {
+        CVPixelBufferCreateWithBytes(
+            std::ptr::null(),
+            w,
+            h,
+            BGRA,
+            bgra.as_mut_ptr() as *mut c_void,
+            w * 4,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &mut pb,
+        )
+    };
+    if made != 0 || pb.is_null() {
+        return None;
+    }
+    let out = autoreleasepool(|_| unsafe {
+        let request: *mut AnyObject = msg_send![request_class, new];
+        let options: *mut AnyObject = msg_send![dict_class, dictionary];
+        let handler: *mut AnyObject = msg_send![handler_class, alloc];
+        let handler: *mut AnyObject = msg_send![handler, initWithCVPixelBuffer: pb, options: options];
+        let mut found = None;
+        if !request.is_null() && !handler.is_null() {
+            // (VNGeneratePersonSegmentationRequestQualityLevelAccurate 0, Balanced 1, Fast 2)
+            let level: usize = match care {
+                Care::Accurate => 0,
+                Care::Balanced => 1,
+            };
+            let _: () = msg_send![request, setQualityLevel: level];
+            let requests: *mut AnyObject = msg_send![array_class, arrayWithObject: request];
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let ok: bool = msg_send![handler, performRequests: requests, error: &mut error];
+            if ok {
+                let results: *mut AnyObject = msg_send![request, results];
+                let n: usize = if results.is_null() { 0 } else { msg_send![results, count] };
+                if n > 0 {
+                    let obs: *mut AnyObject = msg_send![results, objectAtIndex: 0usize];
+                    let buffer: *mut CVBuffer = msg_send![obs, pixelBuffer];
+                    if !buffer.is_null()
+                        && CVPixelBufferGetPixelFormatType(buffer) == ONE_COMPONENT_8
+                        && CVPixelBufferLockBaseAddress(buffer, 1) == 0
+                    {
+                        let (mw, mh) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
+                        let stride = CVPixelBufferGetBytesPerRow(buffer);
+                        let base = CVPixelBufferGetBaseAddress(buffer);
+                        if !base.is_null() && mw > 0 && mh > 0 {
+                            let mut matte = Vec::with_capacity(mw * mh);
+                            for y in 0..mh {
+                                matte.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), mw));
+                            }
+                            found = Some((matte, mw, mh));
+                        }
+                        CVPixelBufferUnlockBaseAddress(buffer, 1);
+                    }
+                }
+            }
+        }
+        if !handler.is_null() {
+            let _: () = msg_send![handler, release];
+        }
+        if !request.is_null() {
+            let _: () = msg_send![request, release];
+        }
+        found
+    });
+    unsafe { CVPixelBufferRelease(pb) };
     out
 }

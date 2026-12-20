@@ -60,6 +60,7 @@ const BLUR_SAMPLES: usize = 24;
 const BLUR_STEP_PX: f32 = 1.5;
 
 /// A layer, before it's handed to the compositor.
+#[derive(Clone)]
 struct Pic {
     picture: Picture,
     size: (u32, u32),
@@ -82,6 +83,8 @@ struct Pic {
     key: Option<crate::sequence::Keyer>,
     /// Its masks, drawn (by their id, in `SequenceRenderer::mask_images`).
     mask: Option<u64>,
+    /// A camera's person matte (by its id there) and how much the background is blurred.
+    matte: Option<(u64, f32)>,
     /// A picture that comes premultiplied, drawn as pictures are (a compound's frame).
     unpremultiply: bool,
     /// Its 3D tilt (degrees).
@@ -262,16 +265,22 @@ pub struct SequenceRenderer {
     proxies: HashMap<Id, Option<PathBuf>>,
     /// Clips' masks drawn, by what they were drawn from (those off screen let go each frame).
     mask_images: HashMap<u64, crate::mask::MaskImage>,
+    /// Each camera clip's person matte found in its frame (not studied yet), by what it was
+    /// made for.
+    mattes: HashMap<Id, (u64, crate::matte::Found)>,
     /// Clips' grade curves baked, likewise.
     curve_tables: HashMap<u64, crate::grade::CurveTable>,
+    /// Draw the stage's viewing aids (a key's matte, the picture without its key): on in the
+    /// Editor's preview, off everywhere else, so no export carries one.
+    show_views: bool,
     placed: Vec<Placed>,
     /// The canvas camera (the zoom track's), with the zooms it was made for.
     canvas: Option<(Vec<crate::edit::Zoom>, crate::zoom::Camera)>,
+    /// The takes' pointers for the loupes, with the clips they were made for.
+    loupe_pointers: Option<(Vec<LoupeKey>, Vec<TakePointer>)>,
     /// Previews drawn into IOSurfaces for the window (macOS), not read back.
     zero_copy: bool,
     /// The viewer's scopes and false colour, run on a preview's frames.
-    /// The takes' pointers for the loupes, with the clips they were made for.
-    loupe_pointers: Option<(Vec<LoupeKey>, Vec<TakePointer>)>,
     scope_link: Option<crate::scopes::ScopeLink>,
     /// Windows: the composition visual previews are presented into (`IDCompositionVisual*`).
     #[cfg(windows)]
@@ -344,14 +353,16 @@ impl SequenceRenderer {
             out,
             proxies: HashMap::new(),
             mask_images: HashMap::new(),
+            mattes: HashMap::new(),
             curve_tables: HashMap::new(),
+            show_views: false,
             placed: Vec::new(),
             canvas: None,
+            loupe_pointers: None,
             zero_copy: false,
             scope_link: None,
             #[cfg(windows)]
             visual: 0,
-            loupe_pointers: None,
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             layer: 0,
         })
@@ -361,6 +372,40 @@ impl SequenceRenderer {
     /// (0 turns it off; 24 unless set): a player that can't keep up can ask for fewer.
     pub fn set_motion_blur_samples(&mut self, most: usize) {
         self.blur_samples = most;
+    }
+
+    /// Whether the stage's viewing aids are drawn (a chroma key's matte, the picture without its
+    /// key; a grade's qualifier matte): they are in no export, which leaves this off.
+    pub fn set_show_views(&mut self, on: bool) {
+        self.show_views = on;
+    }
+
+    /// A key as it's drawn: its viewing aid dropped unless they're shown.
+    fn viewed_key(&self, key: Option<crate::sequence::Keyer>) -> Option<crate::sequence::Keyer> {
+        match key {
+            Some(crate::sequence::Keyer::Chroma {
+                color,
+                similarity,
+                smoothness,
+                spill,
+                despill,
+                wrap,
+                clip_black,
+                clip_white,
+                ..
+            }) if !self.show_views => Some(crate::sequence::Keyer::Chroma {
+                color,
+                similarity,
+                smoothness,
+                spill,
+                despill,
+                wrap,
+                clip_black,
+                clip_white,
+                view: crate::sequence::KeyView::Result,
+            }),
+            k => k,
+        }
     }
 
     /// Frames for a preview: at most `max`, and BGRA (as a window draws them); `None`: the
@@ -862,6 +907,7 @@ impl SequenceRenderer {
             blend: Default::default(),
             key: None,
             mask: None,
+            matte: None,
             unpremultiply: false,
             tilt: (0.0, 0.0),
             adjust: false,
@@ -894,6 +940,7 @@ impl SequenceRenderer {
             blend: Default::default(),
             key: None,
             mask: None,
+            matte: None,
             unpremultiply: false,
             tilt: (0.0, 0.0),
             adjust: false,
@@ -944,6 +991,7 @@ impl SequenceRenderer {
                     blend: Default::default(),
                     key: None,
                     mask: None,
+                    matte: None,
                     unpremultiply: false,
                     tilt: (0.0, 0.0),
                     adjust: false,
@@ -1025,6 +1073,7 @@ impl SequenceRenderer {
             blend: Default::default(),
             key: None,
             mask: None,
+            matte: None,
             unpremultiply: true,
             tilt: (0.0, 0.0),
             adjust: true,
@@ -1302,6 +1351,7 @@ impl SequenceRenderer {
                             blend: Default::default(),
                             key: None,
                             mask: None,
+                            matte: None,
                             unpremultiply: false,
                             tilt,
                             adjust: false,
@@ -1348,6 +1398,7 @@ impl SequenceRenderer {
                             blend: Default::default(),
                             key: None,
                             mask: None,
+                            matte: None,
                             unpremultiply: false,
                             tilt,
                             adjust: false,
@@ -1377,7 +1428,21 @@ impl SequenceRenderer {
         {
             self.mask_images.insert(id, img);
         }
-        out.push(Pic {
+        // a camera's background removed (the person's matte multiplies its masks) or blurred
+        // (the compositor blurs what's behind the person and lays them over it)
+        let mut mask = mask;
+        let mut matte = None;
+        if let Some(bg) = clip.background.filter(|b| b.kind != crate::sequence::CamBackgroundKind::None)
+            && !premultiplied
+            && let Some(found) = self.person_matte(clip, &picture, size, t)
+        {
+            if bg.kind == crate::sequence::CamBackgroundKind::Remove {
+                mask = Some(self.matte_mask(found, Some(bg.softness), mask));
+            } else if bg.amount > 0.0 {
+                matte = Some((self.matte_mask(found, None, None), bg.amount.clamp(0.0, 1.0)));
+            }
+        }
+        let pic = Pic {
             picture,
             size,
             center: (center_pic.0 * k, center_pic.1 * k),
@@ -1394,15 +1459,85 @@ impl SequenceRenderer {
             turn,
             cut,
             blend: clip.blend,
-            key: clip.key_at(t),
+            key: self.viewed_key(clip.key_at(t)),
             mask,
+            matte,
             unpremultiply: clip.compound.is_some(),
             tilt,
             adjust: false,
             curves: self.curves_of(grade.as_ref()),
             grade,
-        });
+        };
+        out.push(pic);
         out.extend(frame_over);
+    }
+
+    /// Where the person is in a camera clip's `picture` at `t`: the clip's studied matte for
+    /// the frame shown (crate::matte), else one found in this picture now (kept while the frame
+    /// stays as it is). Its bytes, size and id; `None` where nothing can segment.
+    fn person_matte(
+        &mut self,
+        clip: &Clip,
+        picture: &Picture,
+        size: (u32, u32),
+        t: u64,
+    ) -> Option<crate::matte::Found> {
+        use std::hash::{Hash, Hasher};
+        let source = clip.source_held(t);
+        if let Some(media) = media_of(&self.media, clip.media)
+            && let Some(found) = crate::matte::cached(clip, media, source)
+        {
+            return Some(found);
+        }
+        // not studied yet: found in this frame (careful for an export)
+        let careful = self.preview.is_none();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (clip.media, source, size, careful).hash(&mut h);
+        let key = h.finish();
+        if let Some((k, found)) = self.mattes.get(&clip.id)
+            && *k == key
+        {
+            return Some(found.clone());
+        }
+        let rgba = picture.rgba();
+        let (bytes, msize) = crate::matte::person(&rgba, size, careful)?;
+        let found = (std::sync::Arc::new(bytes), msize, key);
+        self.mattes.insert(clip.id, (key, found.clone()));
+        Some(found)
+    }
+
+    /// A person's matte as a layer mask (in `mask_images`, by its id): for a cut-out its edge
+    /// feathered by `softness`, and the clip's own masks (`own`) multiplied in.
+    fn matte_mask(
+        &mut self,
+        (bytes, size, id): crate::matte::Found,
+        softness: Option<f32>,
+        own: Option<u64>,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (id, softness.map(f32::to_bits), own).hash(&mut h);
+        let key = h.finish();
+        if self.mask_images.contains_key(&key) {
+            return key;
+        }
+        let mut img = crate::matte::mask(&bytes, size, softness, key);
+        if let Some(own) = own.and_then(|id| self.mask_images.get(&id)) {
+            // the clip's masks, at their own size, sampled at the matte's pixels
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let (ow, oh) = (own.size.0 as usize, own.size.1 as usize);
+            for y in 0..h {
+                let oy = (y * oh / h.max(1)).min(oh.saturating_sub(1));
+                for x in 0..w {
+                    let ox = (x * ow / w.max(1)).min(ow.saturating_sub(1));
+                    let b = own.alpha.get(oy * ow + ox).copied().unwrap_or(255) as u32;
+                    let a = &mut img.alpha[y * w + x];
+                    *a = ((*a as u32 * b) / 255) as u8;
+                }
+            }
+        }
+        self.mask_images.insert(key, img);
+        key
     }
 
     /// `frame` drawn for a picture of `aspect` at about `px_per_unit` frame pixels a unit (in
@@ -1479,6 +1614,7 @@ impl SequenceRenderer {
             blend: clip.blend,
             key: None,
             mask,
+            matte: None,
             // what's under it comes premultiplied
             unpremultiply: true,
             tilt: (0.0, 0.0),
@@ -2015,6 +2151,7 @@ impl SequenceRenderer {
                 blend: p.blend,
                 key: p.key,
                 mask: p.mask.and_then(|id| self.mask_images.get(&id)),
+                matte: p.matte.and_then(|(id, a)| self.mask_images.get(&id).map(|m| (m, a))),
                 unpremultiply: p.unpremultiply,
                 grade: p.grade.as_ref(),
                 curves: p.curves.and_then(|id| self.curve_tables.get(&id)),
@@ -2024,7 +2161,7 @@ impl SequenceRenderer {
             .and_then(|w| self.blur_samples(t, w, &pics, &before, &cameras, filled, &animated))
             .unwrap_or_default();
         let out = self.compositor.layers_blur(&layers, &samples);
-        let used: Vec<u64> = pics.iter().filter_map(|p| p.mask).collect();
+        let used: Vec<u64> = pics.iter().flat_map(|p| p.mask.into_iter().chain(p.matte.map(|m| m.0))).collect();
         self.mask_images.retain(|id, _| used.contains(id));
         let used: Vec<u64> = pics.iter().filter_map(|p| p.curves).collect();
         self.curve_tables.retain(|id, _| used.contains(id));

@@ -349,6 +349,7 @@ impl SceneRenderer {
                 blend: Default::default(),
                 key: None,
                 mask: None,
+                matte: None,
                 grade: None,
                 curves: None,
             })

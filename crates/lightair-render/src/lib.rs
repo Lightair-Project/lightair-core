@@ -35,6 +35,8 @@ pub mod keycaps;
 pub mod keys;
 pub mod loudness;
 pub mod mask;
+pub mod matte;
+mod matte_blur;
 pub mod media;
 pub mod media_facts;
 mod mip;

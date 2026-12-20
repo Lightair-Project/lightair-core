@@ -782,6 +782,10 @@ pub struct Clip {
     /// camera never zooms with the zoom track). A studio_take's screen is its screen unsaid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TakeRole>,
+    /// The camera's background blurred or removed (a take's camera: what the Studio's camera
+    /// effect had when the take stopped; the file itself is as recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<CamBackground>,
     /// Markers on this clip (at times of its medium: they go with it when it moves, trims,
     /// splits or is copied).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -789,6 +793,47 @@ pub struct Clip {
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What is done to a camera's background ([`Clip::background`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CamBackgroundKind {
+    #[default]
+    None,
+    Blur,
+    Remove,
+}
+
+/// A camera's background effect, made from where the person is in each frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CamBackground {
+    pub kind: CamBackgroundKind,
+    /// Blur: how much the background is blurred (0..1).
+    pub amount: f32,
+    /// Remove: how much the edge of the cutout is feathered (0..1).
+    pub softness: f32,
+    /// The stretch of the camera's file studied for where the person is (source ms, from and
+    /// to), once it has been: its mattes are in the cache ([`crate::matte::file_for`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysed: Option<(u64, u64)>,
+}
+
+impl Default for CamBackground {
+    fn default() -> Self {
+        CamBackground { kind: CamBackgroundKind::None, amount: 0.6, softness: 0.3, analysed: None }
+    }
+}
+
+impl CamBackground {
+    /// The effect a take's `take.json` camera entry says (`"background": {"kind", "amount",
+    /// "softness"}`), when it does something.
+    pub fn of_take(entry: &serde_json::Value) -> Option<CamBackground> {
+        serde_json::from_value::<CamBackground>(entry.get("background")?.clone())
+            .ok()
+            .filter(|b| b.kind != CamBackgroundKind::None)
+    }
 }
 
 /// What a clip is in a take ([`Clip::role`]).
@@ -976,17 +1021,62 @@ impl BlendMode {
 pub enum Keyer {
     /// Clear where the colour is near `color` (0xRRGGBB) in chroma, brightness apart: fully
     /// within `similarity`, opaque past `similarity + smoothness` (distances 0..1); the key's
-    /// colour taken out of the edges within `spill`.
-    Chroma { color: u32, similarity: f32, smoothness: f32, spill: f32 },
+    /// colour taken out of the edges within `spill`. `despill` limits the key colour's own channel
+    /// to the average of the other two (0..1); `wrap` lets the background's light onto the
+    /// subject's edges (0..1); the matte is clipped below `clip_black` and above `clip_white`
+    /// (0..1; the defaults leave it as measured). `view` (never saved, and only drawn by a
+    /// renderer asked to show views) shows the matte or the source picture on the stage.
+    Chroma {
+        color: u32,
+        similarity: f32,
+        smoothness: f32,
+        spill: f32,
+        #[serde(default)]
+        despill: f32,
+        #[serde(default)]
+        wrap: f32,
+        #[serde(default)]
+        clip_black: f32,
+        #[serde(default = "key_white")]
+        clip_white: f32,
+        #[serde(skip)]
+        view: KeyView,
+    },
     /// Kept between `low` and `high` brightness (0..1), soft over `softness`; a `low` of 0 or a
     /// `high` of 1 cuts nothing on that side (the default takes dark tones away, white stays).
     Luma { low: f32, high: f32, softness: f32 },
 }
 
+fn key_white() -> f32 {
+    1.0
+}
+
+/// What the stage shows of a chroma key (a viewing aid: not saved, not exported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyView {
+    /// The keyed picture.
+    #[default]
+    Result,
+    /// The matte, white where the picture is kept.
+    Matte,
+    /// The picture as it was, without the key or the grade.
+    Source,
+}
+
 impl Keyer {
     /// A green screen's usual settings.
     pub fn green() -> Keyer {
-        Keyer::Chroma { color: 0x00FF00, similarity: 0.16, smoothness: 0.032, spill: 0.04 }
+        Keyer::Chroma {
+            color: 0x00FF00,
+            similarity: 0.16,
+            smoothness: 0.032,
+            spill: 0.04,
+            despill: 0.0,
+            wrap: 0.0,
+            clip_black: 0.0,
+            clip_white: 1.0,
+            view: KeyView::Result,
+        }
     }
 
     /// Black taken away.
@@ -1285,6 +1375,7 @@ impl Clip {
             stabilise: None,
             reframe: None,
             role: None,
+            background: None,
             markers: Vec::new(),
             extra: Default::default(),
         }
@@ -2840,20 +2931,25 @@ impl SeqMut<'_> {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let cameras: Vec<PathBuf> = take["video"]
+        let cameras: Vec<(PathBuf, Option<CamBackground>)> = take["video"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|v| v["kind"].as_str() == Some("camera"))
-            .filter_map(|v| v["file"].as_str().map(|f| folder.join(f)))
+            .filter_map(|v| v["file"].as_str().map(|f| (folder.join(f), CamBackground::of_take(v))))
             .collect();
         for c in clips {
             let camera = self
                 .clip(*c)
                 .and_then(|cl| self.media(cl.media))
-                .is_some_and(|m| m.kind == MediaKind::Video && cameras.contains(&m.path));
-            if camera && let Some(cl) = self.clip_mut(*c) {
+                .filter(|m| m.kind == MediaKind::Video)
+                .and_then(|m| cameras.iter().find(|(path, _)| *path == m.path))
+                .map(|(_, background)| *background);
+            if let Some(background) = camera
+                && let Some(cl) = self.clip_mut(*c)
+            {
                 cl.role = Some(TakeRole::Camera);
+                cl.background = background;
             }
         }
     }
@@ -2938,6 +3034,7 @@ impl SeqMut<'_> {
             tilt: (0.0, 0.0),
             grade: None,
             role: None,
+            background: None,
             ..cl
         };
         let id = sound.id;

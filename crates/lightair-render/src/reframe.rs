@@ -23,7 +23,7 @@ use crate::media::{self, MediaError};
 use crate::sequence::{Clip, Media, MediaKind};
 
 #[cfg(target_os = "macos")]
-mod vision;
+pub(crate) mod vision;
 
 /// What a clip's frame follows.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
