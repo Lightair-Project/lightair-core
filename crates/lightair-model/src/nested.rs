@@ -63,6 +63,37 @@ impl Workspace {
         false
     }
 
+    /// The sources `scene` puts on screen, for tally (TSL, the multiview's borders, phone
+    /// cameras' lights): every source shown on any canvas, through groups and the scenes it
+    /// shows (their scene sources too), hidden ones left out. One answer, so every tally agrees.
+    pub fn tally(&self, scene: Id) -> Vec<Id> {
+        let mut out = vec![];
+        let mut seen = vec![];
+        let mut todo = vec![(scene, 0)];
+        while let Some((s, depth)) = todo.pop() {
+            if seen.contains(&s) {
+                continue;
+            }
+            seen.push(s);
+            let Some(scene) = self.scene(s) else { continue };
+            for o in scene.flatten().objects {
+                let Some(source) = o.source else { continue };
+                if !o.layouts.values().any(|l| l.visible) {
+                    continue;
+                }
+                if !out.contains(&source) {
+                    out.push(source);
+                }
+                if depth < DEEPEST
+                    && let Some(inner) = self.sources.get(&source).and_then(scene_of)
+                {
+                    todo.push((inner, depth + 1));
+                }
+            }
+        }
+        out
+    }
+
     /// Whether `outer` may show `inner` without a cycle.
     pub fn can_nest(&self, outer: Id, inner: Id) -> bool {
         outer != inner && self.scene(inner).is_some() && !self.shows_scene(inner, outer)
