@@ -203,6 +203,9 @@ struct TakePointer {
     clip: Clip,
     track: crate::pointer::Track,
     screen: (f32, f32, f32, f32),
+    /// Where the layouts move the screen (timeline ms, its box), every few frames; empty: it
+    /// stays at `screen`.
+    moves: Vec<(u64, (f32, f32, f32, f32))>,
 }
 
 impl TakePointer {
@@ -210,7 +213,22 @@ impl TakePointer {
     fn at(&self, t: u64) -> Option<(f32, f32)> {
         let s = self.clip.in_ms + self.clip.advance(t.saturating_sub(self.start) as f64) as u64;
         let p = self.track.at(s, 1.0)?;
-        Some((self.screen.0 + p.x * self.screen.2, self.screen.1 + p.y * self.screen.3))
+        let b = self.screen_at(t);
+        Some((b.0 + p.x * b.2, b.1 + p.y * b.3))
+    }
+
+    /// The screen's box at `t`, between the layouts' samples.
+    fn screen_at(&self, t: u64) -> (f32, f32, f32, f32) {
+        let i = self.moves.partition_point(|(at, _)| *at <= t);
+        match (i.checked_sub(1).and_then(|j| self.moves.get(j)), self.moves.get(i)) {
+            (Some((a, p)), Some((b, q))) => {
+                let k = (t - a) as f32 / (b - a).max(1) as f32;
+                let m = |x: f32, y: f32| x + (y - x) * k;
+                (m(p.0, q.0), m(p.1, q.1), m(p.2, q.2), m(p.3, q.3))
+            }
+            (Some((_, p)), None) | (None, Some((_, p))) => *p,
+            (None, None) => self.screen,
+        }
     }
 }
 
@@ -280,6 +298,8 @@ pub struct SequenceRenderer {
     canvas: Option<(Vec<crate::edit::Zoom>, crate::zoom::Camera)>,
     /// The takes' pointers for the loupes, with the clips they were made for.
     loupe_pointers: Option<(Vec<LoupeKey>, Vec<TakePointer>)>,
+    /// The layouts (a hash of them) the takes' pointers were placed for.
+    pointers_for: u64,
     /// Previews drawn into IOSurfaces for the window (macOS), not read back.
     zero_copy: bool,
     /// The viewer's scopes and false colour, run on a preview's frames.
@@ -383,6 +403,7 @@ impl SequenceRenderer {
             placed: Vec::new(),
             canvas: None,
             loupe_pointers: None,
+            pointers_for: 0,
             zero_copy: false,
             scope_link: None,
             #[cfg(windows)]
@@ -1071,6 +1092,7 @@ impl SequenceRenderer {
         if self.seq.zooms.is_empty() || self.seq.zooms_hidden {
             return None;
         }
+        self.forget_moved_pointers();
         if self.canvas.as_ref().is_none_or(|(z, _)| *z != self.seq.zooms) {
             let pointers = self.take_pointers();
             let len = self.seq.zooms.iter().map(|z| z.end_ms).max().unwrap_or(0) + 2_000;
@@ -1185,6 +1207,7 @@ impl SequenceRenderer {
     /// Where the take under `t` has its pointer, as fractions of the frame (before the zoom
     /// camera): the pointers are made once for the clips that are there.
     fn loupe_pointer(&mut self, t: u64) -> Option<(f32, f32)> {
+        self.forget_moved_pointers();
         let key: Vec<LoupeKey> = self
             .seq
             .tracks
@@ -1201,8 +1224,21 @@ impl SequenceRenderer {
         self.loupe_pointers.as_ref()?.1.iter().find(|p| p.from <= t && t < p.to).and_then(|p| p.at(t))
     }
 
+    /// The layouts changed since the takes' pointers were placed: placed again when next wanted
+    /// (the zoom track's camera follows them, and the loupes).
+    fn forget_moved_pointers(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", self.seq.layouts).hash(&mut h);
+        let now = h.finish();
+        if std::mem::replace(&mut self.pointers_for, now) != now {
+            self.canvas = None;
+            self.loupe_pointers = None;
+        }
+    }
+
     /// The takes on the picture tracks (the main track first), each with its pointer and where
-    /// its screen is in the frame.
+    /// its screen is in the frame (and where the layouts move it).
     fn take_pointers(&self) -> Vec<TakePointer> {
         let main = self.seq.main_track();
         let order: Vec<usize> =
@@ -1225,16 +1261,35 @@ impl SequenceRenderer {
                 let pad = (edit.look.padding + edit.look.inset) * fh;
                 let aspect = m.width.max(1) as f32 / m.height.max(1) as f32;
                 let sb = crate::compose::fit(aspect, pad, pad, fw - 2.0 * pad, fh - 2.0 * pad);
-                let (center, draw) = self.placement(c, Some(m), None, c.start_ms);
-                let (bx, by) = (center.0 - draw.0 / 2.0, center.1 - draw.1 / 2.0);
-                let (kx, ky) = (draw.0 / fw, draw.1 / fh);
+                // the take's picture placed by its clip (a crop cuts it, it doesn't move it), its
+                // screen inside
+                let screen_of = |clip: &Clip, t: u64| {
+                    let (center, draw) = self.placement(clip, Some(m), None, t);
+                    let (bx, by) = (center.0 - draw.0 / 2.0, center.1 - draw.1 / 2.0);
+                    let (kx, ky) = (draw.0 / fw, draw.1 / fh);
+                    ((bx + sb.0 * kx) / fw, (by + sb.1 * ky) / fh, sb.2 * kx / fw, sb.3 * ky / fh)
+                };
+                // the layouts move it: where, every two frames at 30 fps
+                let mut moves = Vec::new();
+                if !self.seq.layouts.is_empty() {
+                    let mut t = c.start_ms;
+                    while t < c.end_ms() {
+                        if let Some(laid) = self.laid_out(c, t) {
+                            moves.push((t, screen_of(&laid, t)));
+                        } else {
+                            moves.push((t, screen_of(c, t)));
+                        }
+                        t += 66;
+                    }
+                }
                 out.push(TakePointer {
                     from: c.start_ms,
                     to: c.end_ms(),
                     start: c.start_ms,
                     clip: c.clone(),
                     track,
-                    screen: ((bx + sb.0 * kx) / fw, (by + sb.1 * ky) / fh, sb.2 * kx / fw, sb.3 * ky / fh),
+                    screen: screen_of(c, c.start_ms),
+                    moves,
                 });
             }
         }
