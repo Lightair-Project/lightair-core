@@ -96,6 +96,21 @@ pub fn boxes(rgba: &[u8], width: usize, height: usize, find: Find) -> Vec<[f32; 
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
         return Vec::new();
     }
+    // Vision wants BGRA
+    let mut bgra = rgba[..width * height * 4].to_vec();
+    for p in bgra.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    boxes_bgra(&mut bgra, width, height, width * 4, find)
+}
+
+/// The boxes of `find` in a BGRA picture whose rows are `stride` bytes apart (largest first):
+/// (x, y, width, height) each, 0..1 from its top left. Also the live Face blur's finder
+/// (`lightair-host`'s `vision::faces`), on the small copy its filters make.
+pub fn boxes_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, find: Find) -> Vec<[f32; 4]> {
+    if width == 0 || height == 0 || stride < width * 4 || bgra.len() < stride * height {
+        return Vec::new();
+    }
     let class = match find {
         Find::Faces => c"VNDetectFaceRectanglesRequest",
         Find::People => c"VNDetectHumanRectanglesRequest",
@@ -109,11 +124,6 @@ pub fn boxes(rgba: &[u8], width: usize, height: usize, find: Find) -> Vec<[f32; 
     ) else {
         return Vec::new();
     };
-    // Vision wants BGRA
-    let mut bgra = rgba[..width * height * 4].to_vec();
-    for p in bgra.as_chunks_mut::<4>().0 {
-        p.swap(0, 2);
-    }
     let mut pb: *mut CVBuffer = std::ptr::null_mut();
     let made = unsafe {
         CVPixelBufferCreateWithBytes(
@@ -122,7 +132,7 @@ pub fn boxes(rgba: &[u8], width: usize, height: usize, find: Find) -> Vec<[f32; 
             height,
             BGRA,
             bgra.as_mut_ptr() as *mut c_void,
-            width * 4,
+            stride,
             std::ptr::null(),
             std::ptr::null_mut(),
             std::ptr::null(),
