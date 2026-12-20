@@ -936,6 +936,14 @@ pub(crate) const TOOLS: &[Tool] = &[
         properties: r#"{"preset": {"type": "string"}, "all": {"type": "boolean"}, "loudness": {"description": "off, streaming, podcast, or a number of LUFS"}, "subtitles": {"type": "string", "enum": ["none", "embed", "srt", "vtt", "embed+srt"]}, "folder": {"type": "string", "description": "a folder on this computer (default: the Library's)"}, "batch": {"type": "object", "description": "start: one file per row. {rows: [{variable: value}, …], name: \"{{title}}.mp4\"} or {file: a .csv or .json path, name}", "properties": {"rows": {"type": "array", "items": {"type": "object"}}, "file": {"type": "string"}, "name": {"type": "string", "description": "The file-name pattern, {{variable}} filled from each row"}}}, "at_ms": {"type": "number", "description": "still: the frame's time on the timeline"}, "path": {"type": "string", "description": "still: the picture file to write (default: in the exports folder)"}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "still (default png)"}, "canvas": {"type": "string"}}"#,
         ..BASE
     },
+    Tool {
+        name: "editor_youtube",
+        title: "Upload the export to YouTube",
+        description: "What the canvas's export says on YouTube once it's made and uploaded (to the channel signed in for streaming, Settings › Connections). get: the upload's settings, whether YouTube is signed in, and the chapters the markers give (or why YouTube won't show them); set: any of `on` (upload after each export), `title` (100 characters at most), `description` (the chapters are written below it), `privacy` (private, unlisted or public), `playlist` (a playlist's id from get's `playlists`, or null), `chapters` (the markers as chapters), `thumbnail_at_ms` (the frame there as the thumbnail; null: YouTube's pick). The upload itself starts when editor_export start finishes.",
+        actions: &[("get", "editor.export.youtube.get", ""), ("set", "editor.export.youtube.set", "")],
+        properties: r#"{"on": {"type": "boolean"}, "title": {"type": "string"}, "description": {"type": "string"}, "privacy": {"type": "string", "enum": ["private", "unlisted", "public"]}, "playlist": {"type": ["string", "null"]}, "chapters": {"type": "boolean"}, "thumbnail_at_ms": {"type": ["number", "null"]}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
     // ---- the Editor's web compositions, variables and templates
     Tool {
         name: "editor_snapshot",

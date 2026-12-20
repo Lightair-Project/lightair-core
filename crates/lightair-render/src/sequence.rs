@@ -1654,6 +1654,9 @@ pub struct Sequence {
     /// How it was last exported (the export panel opens with it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<crate::exporter::ExportSettings>,
+    /// Where its export goes once made: YouTube, and what the video says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube: Option<crate::publish::YouTube>,
     /// What fills the frame behind the pictures where they don't cover it (a picture fitted
     /// into another shape; Lightair Editor's ED-18). `None`: black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2236,6 +2239,7 @@ impl Sequence {
             zooms_hidden: false,
             layouts: Vec::new(),
             export: None,
+            youtube: None,
             background: None,
             safe_area: None,
             master_db: 0.0,

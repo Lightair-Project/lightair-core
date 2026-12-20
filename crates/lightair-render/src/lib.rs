@@ -52,6 +52,7 @@ pub mod pointer;
 pub mod reframe;
 #[cfg(feature = "export")]
 pub mod proxy;
+pub mod publish;
 pub mod scene;
 pub mod scopes;
 pub mod seqrender;

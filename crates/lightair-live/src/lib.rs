@@ -39,6 +39,7 @@ pub mod stream_info;
 pub mod tiktok;
 pub mod twitcasting;
 pub mod twitch;
+pub mod upload;
 pub mod youtube;
 
 pub use event::{Channel, ChatEvent, Fragment, Kind, Paid, Role, Status, User};
