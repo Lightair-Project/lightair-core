@@ -19,7 +19,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::mask::MaskImage;
 use crate::media::{self, MediaError};
 use crate::sequence::{Clip, Media};
 
@@ -170,29 +169,6 @@ fn guided(guide: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> V
 
 // ---------------------------------------------------------------------------------------------
 // what the compositor gets
-
-/// The person's edge as the Studio's camera background draws it (and the phones' engine): the
-/// matte's threshold and softness for an edge `shift` (−100..100: drawn in or out) and a
-/// `feather` (0..100).
-pub fn edge(shift: f32, feather: f32) -> (f32, f32) {
-    let threshold = (0.5 - shift.clamp(-100.0, 100.0) * 0.004).clamp(0.05, 0.95);
-    let softness = 0.01 + feather.clamp(0.0, 100.0) / 100.0 * 0.25;
-    (threshold, softness)
-}
-
-/// A matte (bytes at `size`) as the layer mask the compositor draws with: through the edge the
-/// Studio draws for `shift` and `feather` ([`edge`]). `id` names it (what it was made from).
-pub fn mask(alpha: &[u8], size: (u32, u32), shift: f32, feather: f32, id: u64) -> MaskImage {
-    let (threshold, softness) = edge(shift, feather);
-    let (lo, hi) = (threshold - softness, threshold + softness);
-    let table: Vec<u8> = (0..256)
-        .map(|v| {
-            let x = ((v as f32 / 255.0 - lo) / (hi - lo)).clamp(0.0, 1.0);
-            (x * x * (3.0 - 2.0 * x) * 255.0 + 0.5) as u8
-        })
-        .collect();
-    MaskImage { alpha: alpha.iter().map(|a| table[*a as usize]).collect(), size, id }
-}
 
 /// The person in one RGBA picture of `size`, found now (a clip not studied yet): the matte's
 /// bytes and size. `careful` for an export, quicker for a player. `None` where nothing can
@@ -419,8 +395,7 @@ pub fn forget(file: &Path) {
 /// The studied matte of `clip` (of `media`) at source time `source_ms`: its bytes, size and a
 /// name for what it is. `None` when the clip's stretch isn't studied.
 pub fn cached(clip: &Clip, media: &Media, source_ms: u64) -> Option<Found> {
-    let bg = clip.background.as_ref()?;
-    let range = bg.analysed?;
+    let range = clip.background.as_ref()?.analysed?;
     if !(range.0 <= clip.in_ms + 1 && clip.out_ms <= range.1 + 1) {
         return None;
     }

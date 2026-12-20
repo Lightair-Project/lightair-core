@@ -16,6 +16,7 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod cam_background;
 pub mod clicks;
 pub mod compose;
 pub mod convert;
@@ -36,7 +37,6 @@ pub mod keys;
 pub mod loudness;
 pub mod mask;
 pub mod matte;
-mod matte_blur;
 pub mod media;
 pub mod media_facts;
 mod mip;

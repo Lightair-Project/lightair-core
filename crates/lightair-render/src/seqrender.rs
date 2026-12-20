@@ -83,8 +83,8 @@ struct Pic {
     key: Option<crate::sequence::Keyer>,
     /// Its masks, drawn (by their id, in `SequenceRenderer::mask_images`).
     mask: Option<u64>,
-    /// A camera's person matte (by its id there) and how much the background is blurred.
-    matte: Option<(u64, f32)>,
+    /// A camera's person matte (by its id there) and its background effect.
+    matte: Option<(u64, crate::cam_background::Look)>,
     /// A picture that comes premultiplied, drawn as pictures are (a compound's frame).
     unpremultiply: bool,
     /// Its 3D tilt (degrees).
@@ -1426,19 +1426,14 @@ impl SequenceRenderer {
         {
             self.mask_images.insert(id, img);
         }
-        // a camera's background removed (the person's matte multiplies its masks) or blurred
-        // (the compositor blurs what's behind the person and lays them over it)
-        let mut mask = mask;
+        // a camera's background blurred, removed or replaced behind the person (the compositor
+        // does it from the person's matte)
         let mut matte = None;
-        if let Some(bg) = clip.background.filter(|b| b.kind != crate::sequence::CamBackgroundKind::None)
+        if let Some(bg) = clip.background.as_ref().filter(|b| b.look.on())
             && !premultiplied
             && let Some(found) = self.person_matte(clip, &picture, size, t)
         {
-            if bg.kind == crate::sequence::CamBackgroundKind::Remove {
-                mask = Some(self.matte_mask(found, bg, mask));
-            } else if bg.amount > 0.0 {
-                matte = Some((self.matte_mask(found, bg, None), bg.amount.clamp(0.0, 1.0)));
-            }
+            matte = Some((self.matte_image(found), bg.look.clone()));
         }
         let pic = Pic {
             picture,
@@ -1504,38 +1499,12 @@ impl SequenceRenderer {
         Some(found)
     }
 
-    /// A person's matte as a layer mask (in `mask_images`, by its id): its edge as `bg` says
-    /// (the Studio's edge and feather), and the clip's own masks (`own`) multiplied in.
-    fn matte_mask(
-        &mut self,
-        (bytes, size, id): crate::matte::Found,
-        bg: crate::sequence::CamBackground,
-        own: Option<u64>,
-    ) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (id, bg.shift.to_bits(), bg.softness.to_bits(), own).hash(&mut h);
-        let key = h.finish();
-        if self.mask_images.contains_key(&key) {
-            return key;
-        }
-        let mut img = crate::matte::mask(&bytes, size, bg.shift * 100.0, bg.softness * 100.0, key);
-        if let Some(own) = own.and_then(|id| self.mask_images.get(&id)) {
-            // the clip's masks, at their own size, sampled at the matte's pixels
-            let (w, h) = (size.0 as usize, size.1 as usize);
-            let (ow, oh) = (own.size.0 as usize, own.size.1 as usize);
-            for y in 0..h {
-                let oy = (y * oh / h.max(1)).min(oh.saturating_sub(1));
-                for x in 0..w {
-                    let ox = (x * ow / w.max(1)).min(ow.saturating_sub(1));
-                    let b = own.alpha.get(oy * ow + ox).copied().unwrap_or(255) as u32;
-                    let a = &mut img.alpha[y * w + x];
-                    *a = ((*a as u32 * b) / 255) as u8;
-                }
-            }
-        }
-        self.mask_images.insert(key, img);
-        key
+    /// A person's matte kept for the compositor (in `mask_images`, by its id).
+    fn matte_image(&mut self, (bytes, size, id): crate::matte::Found) -> u64 {
+        self.mask_images
+            .entry(id)
+            .or_insert_with(|| crate::mask::MaskImage { alpha: bytes.to_vec(), size, id });
+        id
     }
 
     /// `frame` drawn for a picture of `aspect` at about `px_per_unit` frame pixels a unit (in
@@ -2149,7 +2118,7 @@ impl SequenceRenderer {
                 blend: p.blend,
                 key: p.key,
                 mask: p.mask.and_then(|id| self.mask_images.get(&id)),
-                matte: p.matte.and_then(|(id, a)| self.mask_images.get(&id).map(|m| (m, a))),
+                cam_bg: p.matte.as_ref().and_then(|(id, look)| self.mask_images.get(id).map(|m| (m, look))),
                 unpremultiply: p.unpremultiply,
                 grade: p.grade.as_ref(),
                 curves: p.curves.and_then(|id| self.curve_tables.get(&id)),
@@ -2159,7 +2128,8 @@ impl SequenceRenderer {
             .and_then(|w| self.blur_samples(t, w, &pics, &before, &cameras, filled, &animated))
             .unwrap_or_default();
         let out = self.compositor.layers_blur(&layers, &samples);
-        let used: Vec<u64> = pics.iter().flat_map(|p| p.mask.into_iter().chain(p.matte.map(|m| m.0))).collect();
+        let used: Vec<u64> =
+            pics.iter().flat_map(|p| p.mask.into_iter().chain(p.matte.as_ref().map(|m| m.0))).collect();
         self.mask_images.retain(|id, _| used.contains(id));
         let used: Vec<u64> = pics.iter().filter_map(|p| p.curves).collect();
         self.curve_tables.retain(|id, _| used.contains(id));

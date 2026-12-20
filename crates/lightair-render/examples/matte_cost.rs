@@ -7,8 +7,9 @@
 
 use std::time::Instant;
 
+use lightair_render::cam_background::Look;
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{CamBackground, CamBackgroundKind, Media, Project, TakeRole};
+use lightair_render::sequence::{CamBackground, Media, Project, TakeRole};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -38,16 +39,15 @@ fn main() {
     let m = seq.add_media(media);
     let clip = seq.append(m).unwrap();
     seq.background = Some(lightair_render::sequence::Background::Color { color: 0x2B6CB0 });
-    for (name, kind, studied) in [
-        ("none", CamBackgroundKind::None, true),
-        ("blur", CamBackgroundKind::Blur, true),
-        ("remove", CamBackgroundKind::Remove, true),
-        ("blur-live", CamBackgroundKind::Blur, false),
-    ] {
+    for (name, kind, studied) in
+        [("none", 0, true), ("blur", 1, true), ("remove", 2, true), ("colour", 3, true), ("blur-live", 1, false)]
+    {
         if let Some(c) = seq.clip_mut(clip) {
             c.role = Some(TakeRole::Camera);
-            c.background =
-                Some(CamBackground { kind, analysed: studied.then_some((0, len)), ..CamBackground::default() });
+            c.background = Some(CamBackground {
+                look: Look { mode: kind, ..Look::default() },
+                analysed: studied.then_some((0, len)),
+            });
         }
         let mut r = SequenceRenderer::new(seq.view()).unwrap();
         r.frame(0);

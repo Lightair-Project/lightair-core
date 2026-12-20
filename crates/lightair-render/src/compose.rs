@@ -641,10 +641,9 @@ pub struct Layer<'a> {
     pub key: Option<crate::sequence::Keyer>,
     /// Its masks, drawn ([`crate::mask::draw`]): its alpha multiplied by them, over the picture.
     pub mask: Option<&'a crate::mask::MaskImage>,
-    /// A camera's person matte and how much what's behind the person is blurred (0..1): the
-    /// background blurred without the person in it, the person laid over it sharp
-    /// ([`crate::matte_blur`]).
-    pub matte: Option<(&'a crate::mask::MaskImage, f32)>,
+    /// A camera's person matte and its background effect: what's behind the person blurred
+    /// (without the person in it), removed or replaced ([`crate::cam_background`]).
+    pub cam_bg: Option<(&'a crate::mask::MaskImage, &'a crate::cam_background::Look)>,
     /// The picture comes premultiplied (a frame drawn by another compositor) and is drawn as a
     /// picture (filter, key, masks).
     pub unpremultiply: bool,
@@ -695,8 +694,11 @@ pub struct Compositor {
     accum: Option<wgpu::Texture>,
     /// The shader adding its colour to what's there, into a 16-bit float texture (the samples).
     pipeline_sum: wgpu::RenderPipeline,
-    /// A camera's background blurred behind the person (made when first wanted).
-    matte_blur: Option<crate::matte_blur::MatteBlur>,
+    /// Cameras' backgrounds done behind the person (made when first wanted): the pipelines,
+    /// each layer's textures, and the pictures put behind.
+    cam_bg: Option<crate::cam_background::Pipelines>,
+    cam_bg_states: HashMap<usize, crate::cam_background::State>,
+    cam_bg_images: HashMap<String, Option<wgpu::Texture>>,
     /// Layers' masks, by what they were drawn from.
     mask_tex: HashMap<u64, wgpu::Texture>,
     /// Layers' curve tables, by what they were made from.
@@ -1199,7 +1201,9 @@ impl Compositor {
             work: None,
             accum: None,
             pipeline_sum,
-            matte_blur: None,
+            cam_bg: None,
+            cam_bg_states: HashMap::new(),
+            cam_bg_images: HashMap::new(),
             mask_tex: HashMap::new(),
             curve_tex: HashMap::new(),
             layout,
@@ -1655,8 +1659,8 @@ impl Compositor {
             self.fx_out.push(out);
             self.adjust.push((backdrop && l.effects.iter().any(|e| e.on)).then(|| (l.effects.to_vec(), l.time)));
         }
-        // masks and mattes, uploaded once each (those no layer uses any more let go)
-        for m in layers.iter().flat_map(|l| l.mask.into_iter().chain(l.matte.map(|m| m.0))) {
+        // masks, uploaded once each (those no layer uses any more let go)
+        for m in layers.iter().filter_map(|l| l.mask) {
             if !self.mask_tex.contains_key(&m.id) {
                 let t = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("mask"),
@@ -1686,25 +1690,48 @@ impl Compositor {
                 self.mask_tex.insert(m.id, t);
             }
         }
-        let used: Vec<u64> =
-            layers.iter().flat_map(|l| l.mask.into_iter().chain(l.matte.map(|m| m.0))).map(|m| m.id).collect();
+        let used: Vec<u64> = layers.iter().filter_map(|l| l.mask.map(|m| m.id)).collect();
         self.mask_tex.retain(|id, _| used.contains(id));
-        // a camera's background blurred behind the person: drawn from the picture as its
-        // effects left it
-        let mut blurred = Vec::new();
+        // a camera's background done behind the person, from the picture as its effects left it
+        let mut done = Vec::new();
         for (i, l) in layers.iter().enumerate() {
-            let Some((m, amount)) = l.matte.filter(|(_, a)| *a > 0.0) else { continue };
-            let Some(matte) = self.mask_tex.get(&m.id) else { continue };
+            let Some((m, look)) = l.cam_bg.filter(|(_, look)| look.on()) else { continue };
             let picture = self.fx_out[i].clone().unwrap_or_else(|| self.slots[i].0.clone());
-            let mb = self.matte_blur.get_or_insert_with(|| crate::matte_blur::MatteBlur::new(&self.device));
-            if let Some(out) = mb.run(&self.device, &self.queue, &picture, matte, amount, self.extended, i) {
-                self.fx_out[i] = Some(out);
-                blurred.push(i);
-            }
+            let image = match look.image.as_deref().filter(|_| look.mode == 4) {
+                Some(path) => self
+                    .cam_bg_images
+                    .entry(path.to_string())
+                    .or_insert_with(|| {
+                        let path = std::path::Path::new(path);
+                        let c = crate::media::contents(path).ok()?;
+                        let k = (2560.0 / c.width.max(1) as f32).min(1.0);
+                        let size = (((c.width as f32 * k) as u32).max(2), ((c.height as f32 * k) as u32).max(2));
+                        let rgba = crate::media::frame_at(path, 0, size).ok()?;
+                        Some(Self::texture_of(&self.device, &self.queue, &rgba, size))
+                    })
+                    .clone(),
+                None => None,
+            };
+            let pipelines = self
+                .cam_bg
+                .get_or_insert_with(|| crate::cam_background::Pipelines::new(&self.device, wgpu::TextureFormat::Rgba16Float));
+            let state = self.cam_bg_states.entry(i).or_default();
+            let mask = crate::cam_background::Mask { bytes: &m.alpha, size: m.size, rotation: 0, mirrored: false, serial: m.id };
+            let out = crate::cam_background::draw(
+                &self.device,
+                &self.queue,
+                pipelines,
+                state,
+                &picture,
+                &mask,
+                image.as_ref(),
+                look,
+                self.extended,
+            );
+            self.fx_out[i] = Some(out);
+            done.push(i);
         }
-        if let Some(mb) = &mut self.matte_blur {
-            mb.keep_only(&blurred);
-        }
+        self.cam_bg_states.retain(|i, _| done.contains(i));
         // curve tables likewise: 256 steps of RGBA
         for c in layers.iter().filter_map(|l| l.curves) {
             if !self.curve_tex.contains_key(&c.id) {

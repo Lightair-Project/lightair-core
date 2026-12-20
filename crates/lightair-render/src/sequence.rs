@@ -795,46 +795,27 @@ pub struct Clip {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// What is done to a camera's background ([`Clip::background`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CamBackgroundKind {
-    #[default]
-    None,
-    Blur,
-    Remove,
-}
-
-/// A camera's background effect, made from where the person is in each frame.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// A take camera's background effect ([`Clip::background`]): the Studio's own settings
+/// ([`crate::cam_background::Look`], as the camera's effect had them when the take stopped), and
+/// the stretch of its file studied for where the person is.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CamBackground {
-    pub kind: CamBackgroundKind,
-    /// Blur: how much the background is blurred (0..1).
-    pub amount: f32,
-    /// How soft the person's edge is (0..1, the Studio's Feather).
-    pub softness: f32,
-    /// The person's edge drawn in (below 0) or out (−1..1, the Studio's Edge).
-    pub shift: f32,
-    /// The stretch of the camera's file studied for where the person is (source ms, from and
-    /// to), once it has been: its mattes are in the cache ([`crate::matte::file_for`]).
+    pub look: crate::cam_background::Look,
+    /// The stretch of the camera's file studied (source ms, from and to), once it has been: its
+    /// mattes are in the cache ([`crate::matte::file_for`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysed: Option<(u64, u64)>,
 }
 
-impl Default for CamBackground {
-    fn default() -> Self {
-        CamBackground { kind: CamBackgroundKind::None, amount: 0.6, softness: 0.3, shift: 0.0, analysed: None }
-    }
-}
-
 impl CamBackground {
-    /// The effect a take's `take.json` camera entry says (`"background": {"kind", "amount",
-    /// "softness"}`), when it does something.
+    /// The effect a take's `take.json` camera entry kept (`"background"`: the Studio's
+    /// [`crate::cam_background::Look`]), when it does something.
     pub fn of_take(entry: &serde_json::Value) -> Option<CamBackground> {
-        serde_json::from_value::<CamBackground>(entry.get("background")?.clone())
+        serde_json::from_value::<crate::cam_background::Look>(entry.get("background")?.clone())
             .ok()
-            .filter(|b| b.kind != CamBackgroundKind::None)
+            .filter(|l| l.on())
+            .map(|look| CamBackground { look, analysed: None })
     }
 }
 
@@ -2944,7 +2925,7 @@ impl SeqMut<'_> {
                 .and_then(|cl| self.media(cl.media))
                 .filter(|m| m.kind == MediaKind::Video)
                 .and_then(|m| cameras.iter().find(|(path, _)| *path == m.path))
-                .map(|(_, background)| *background);
+                .map(|(_, background)| background.clone());
             if let Some(background) = camera
                 && let Some(cl) = self.clip_mut(*c)
             {
