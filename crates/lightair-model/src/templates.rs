@@ -34,7 +34,7 @@ impl Template {
     pub fn description(self) -> &'static str {
         match self {
             Template::Streaming => "Mic, desktop audio, music that ducks when you talk, a VOD mix without it",
-            Template::Podcast => "A track per mic, a Guests bus, a remote guest and their mix-minus",
+            Template::Podcast => "A track per mic, a Guests bus, a guest on a call app and the mix they hear back",
             Template::Music => "Vocal and instrument you hear live, a reverb bus, a low-latency buffer",
             Template::Gaming => "Mic, game and chat apps as tracks, and a mix without the chat",
         }
@@ -168,6 +168,8 @@ pub fn apply(workspace: &Workspace, template: Template, m: &Mics) -> Command {
         }
         Template::Podcast => {
             let ids = mics(&mut b, m, &["Host", "Guest 1", "Guest 2", "Guest 3"], || vec![voice()]);
+            // a guest on another call app (Zoom, Discord…), taken in as app audio; Lightair's own
+            // remote guests need none of this: each hears everyone but themselves on its own
             let remote_in = b.app_audio("Remote guest", false);
             let remote = b.track("Remote guest", remote_in, vec![voice()]).id;
             // every voice to its own file, for editing
@@ -184,8 +186,8 @@ pub fn apply(workspace: &Workspace, template: Template, m: &Mics) -> Command {
                 }
                 b.buses.push(guests);
             }
-            // a mix-minus: everyone but the remote guest, to send back to them
-            let minus = AudioMix::new("Mix-minus");
+            // a mix-minus: everyone but the call guest, to send back to the call app
+            let minus = AudioMix::new("Call return (mix-minus)");
             for t in &mut b.tracks {
                 if t.id != remote {
                     t.sends.push(Send { mix: minus.id, level_db: 0.0, pre_fader: false });
