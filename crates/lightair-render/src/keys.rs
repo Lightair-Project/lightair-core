@@ -371,12 +371,19 @@ impl Clip {
     pub fn key_at(&self, t: u64) -> Option<crate::sequence::Keyer> {
         use crate::sequence::Keyer;
         Some(match self.key? {
-            Keyer::Chroma { color, similarity, smoothness, spill } => Keyer::Chroma {
-                color,
-                similarity: self.prop_at("key.similarity", t, similarity),
-                smoothness: self.prop_at("key.smoothness", t, smoothness),
-                spill: self.prop_at("key.spill", t, spill),
-            },
+            Keyer::Chroma { color, similarity, smoothness, spill, despill, wrap, clip_black, clip_white, view } => {
+                Keyer::Chroma {
+                    color,
+                    similarity: self.prop_at("key.similarity", t, similarity),
+                    smoothness: self.prop_at("key.smoothness", t, smoothness),
+                    spill: self.prop_at("key.spill", t, spill),
+                    despill: self.prop_at("key.despill", t, despill),
+                    wrap: self.prop_at("key.wrap", t, wrap),
+                    clip_black: self.prop_at("key.clip_black", t, clip_black),
+                    clip_white: self.prop_at("key.clip_white", t, clip_white),
+                    view,
+                }
+            }
             Keyer::Luma { low, high, softness } => Keyer::Luma {
                 low: self.prop_at("key.low", t, low),
                 high: self.prop_at("key.high", t, high),
