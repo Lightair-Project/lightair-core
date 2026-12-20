@@ -21,7 +21,7 @@ pub struct Facts {
     pub codec: String,
     /// The start timecode's frame count on the camera's clock, and its clock's rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timecode: Option<TimecodeStart>,
+    pub timecode: Option<crate::start_timecode::StartTimecode>,
     /// The reel: the timecode track's name, else the card folder's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reel: Option<String>,
@@ -33,13 +33,6 @@ pub struct Facts {
     pub camera: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct TimecodeStart {
-    pub frame: u64,
-    pub fps: f64,
-    pub drop: bool,
-}
-
 impl Facts {
     /// The frame rate as people say it ("29.97"); `None` without one.
     pub fn rate_label(&self) -> Option<String> {
@@ -48,7 +41,7 @@ impl Facts {
 
     /// The start timecode as written, "10:02:14:08".
     pub fn timecode_label(&self) -> Option<String> {
-        self.timecode.map(|t| Rate::of_fps(t.fps).timecode_of(t.frame, t.drop))
+        self.timecode.map(|t| t.label())
     }
 }
 
@@ -71,7 +64,7 @@ pub fn read(path: &Path) -> Option<Facts> {
     {
         codec = format!("{codec} {}-bit", v.bit_depth);
     }
-    let timecode = crate::start_timecode::read(path).map(|t| TimecodeStart { frame: t.frame, fps: t.fps, drop: t.drop });
+    let timecode = crate::start_timecode::read(path);
     let reel = info
         .tracks
         .iter()

@@ -4,13 +4,15 @@
 
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use lightair_media::demux;
 use lightair_media::packet::{Codec, TrackKind};
 
 use crate::timecode::Rate;
 
-/// The timecode of a file's first frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The timecode of a file's first frame (also kept in a medium's facts).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StartTimecode {
     /// How many frames since midnight on the clock's own count (what the track stores).
     pub frame: u64,
