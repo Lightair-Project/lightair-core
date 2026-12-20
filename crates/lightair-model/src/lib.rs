@@ -27,7 +27,7 @@ pub use hierarchy::Frame;
 pub use model::{
     AccountKey, AudioMix, AudioSetup, Backup, Bus, Canvas, CanvasColour, ClipSettings, ColourMatrix, ColourRange, ColourSpace,
     Crop, Destination, Direction, Dns, DynamicRange, Effect, EncoderAdvanced, Encoding, EnhancedBroadcasting, Fit, Id,
-    IpFamily, Layout, MASTER_ID, Master, MixerStrip, MultitrackFormat, MultitrackPoint, NetworkOptions, Object,
+    IpFamily, Layout, MASTER_ID, Master, MixerStrip, MultitrackFormat, NetworkOptions, Object,
     OutputSettings, Pad, ProResFlavour, PtzCamera, RateControl, Reconnect, RecordingSettings, Route, Scene,
     ScreenZoomPointer, Segment, Send, Shape, ShapeKind, Show, Source, SrtListen, Stinger, StreamDelay, StreamOptions, TalkMode,
     Track, TrackChannels, TransitionKind, TransitionSettings, VideoEncoder, VideoProfile, VirtualCameraSettings,

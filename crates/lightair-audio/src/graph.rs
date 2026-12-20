@@ -47,7 +47,10 @@ impl<const N: usize> Inputs for [InputBlock<'_>; N] {
 /// Where to listen to a strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tap {
-    /// After trim and polarity, before the inserts (the clean source).
+    /// As it arrives, before its sync offset, trim, polarity and mono: the clean source, the
+    /// strip's settings left to apply later (a recording's unbaked file).
+    Source,
+    /// After trim and polarity, before the inserts.
     Input,
     /// After trim and inserts, before the fader (what multitrack recording usually wants).
     PreFader,
@@ -144,6 +147,8 @@ struct StripRt {
     sends: Vec<SendRt>,
     /// Solo: this strip's post-fader signal into the cue (1 while soloed without a cue send).
     solo_feed: Smoothed,
+    /// Its sound as it arrives ([`Tap::Source`]).
+    arrived: Stereo,
     input: Stereo,
     pre: Stereo,
     post: Stereo,
@@ -341,6 +346,7 @@ impl Graph {
                         Dest::Nowhere => Out::Nowhere,
                     },
                     sends,
+                    arrived: Stereo::new(),
                     input: Stereo::new(),
                     pre: Stereo::new(),
                     post: Stereo::new(),
@@ -649,6 +655,8 @@ impl Graph {
                     s.pre.r[..n].copy_from_slice(&bus_sums[*b].r[..n]);
                 }
             }
+            s.arrived.l[..n].copy_from_slice(&s.pre.l[..n]);
+            s.arrived.r[..n].copy_from_slice(&s.pre.r[..n]);
             // sync offset
             if let Some(d) = &mut s.delay {
                 d.process(&mut s.pre.l[..n], &mut s.pre.r[..n]);
@@ -860,6 +868,7 @@ impl Graph {
     pub fn tap(&self, id: NodeId, tap: Tap) -> Option<(&[f32], &[f32])> {
         let s = self.strips.iter().find(|s| s.id == id)?;
         let b = match tap {
+            Tap::Source => &s.arrived,
             Tap::Input => &s.input,
             Tap::PreFader => &s.pre,
             Tap::PostFader => &s.post,
@@ -886,7 +895,7 @@ impl Graph {
         }
         let s = self.strips.iter().find(|s| s.id == id)?;
         Some(match tap {
-            Tap::Input => s.lat_in,
+            Tap::Source | Tap::Input => s.lat_in,
             Tap::PreFader | Tap::PostFader => s.lat_out,
         })
     }

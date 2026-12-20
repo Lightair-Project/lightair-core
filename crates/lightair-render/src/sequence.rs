@@ -2992,6 +2992,8 @@ impl SeqMut<'_> {
         }
         // a studio_take's camera recordings are its camera (the layouts track arranges them)
         self.mark_take_cameras(&placed_all);
+        // an unbaked sound file's track plays it as its strip did live
+        self.apply_take_strips(&placed_all);
         // a raw recording's bus, mix and master files: in the project, not on the timeline
         let folder = placed_all.iter().find_map(|c| self.media(self.clip(*c)?.media)?.studio_take.clone());
         if let Some(folder) = folder {
@@ -3011,6 +3013,51 @@ impl SeqMut<'_> {
             }
         }
         placed_all
+    }
+
+    /// Of `clips`, those playing a raw recording's unbaked sound file (its `take.json` entry has
+    /// the strip's settings, Bake off): their tracks take those settings (trim, polarity, mono,
+    /// sync offset, fader, pan and effects), so the clean file plays as it was heard live and
+    /// stays editable. Baked files' tracks are left as they are.
+    fn apply_take_strips(&mut self, clips: &[Id]) {
+        let folder = clips.iter().find_map(|c| self.media(self.clip(*c)?.media)?.studio_take.clone());
+        let Some(folder) = folder else { return };
+        let take: serde_json::Value = std::fs::read(folder.join("take.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let strips: Vec<(PathBuf, &serde_json::Value)> = take["audio_tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["strip"].is_object())
+            .filter_map(|a| Some((folder.join(a["file"].as_str()?), &a["strip"])))
+            .collect();
+        for c in clips {
+            let Some(path) = self.clip(*c).and_then(|c| self.media(c.media)).map(|m| m.path.clone()) else { continue };
+            let Some((_, strip)) = strips.iter().find(|(f, _)| *f == path) else { continue };
+            let Some(t) = self.tracks.iter_mut().find(|t| t.clips.iter().any(|x| x.id == *c)) else { continue };
+            let num = |k: &str| strip[k].as_f64().unwrap_or(0.0) as f32;
+            t.trim_db = num("trim_db");
+            t.invert = strip["invert"].as_bool().unwrap_or(false);
+            t.mono = strip["mono"].as_bool().unwrap_or(false);
+            t.sync_ms = strip["sync_ms"].as_i64().unwrap_or(0) as i32;
+            t.gain_db = num("volume_db");
+            t.pan = num("pan");
+            t.audio_effects = strip["effects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| {
+                    Some(ClipEffect {
+                        id: serde_json::from_value(e["id"].clone()).unwrap_or_else(|_| Id::new()),
+                        kind: e["kind"].as_str()?.to_string(),
+                        settings: e["settings"].as_object().cloned().unwrap_or_default(),
+                        on: e["enabled"].as_bool().unwrap_or(true),
+                    })
+                })
+                .collect();
+        }
     }
 
     /// Of `clips`, those playing a studio_take's camera recording (its `take.json` says

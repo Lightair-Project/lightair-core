@@ -903,6 +903,11 @@ pub struct Track {
     /// Recorded to its own audio file (REC lit) in raw recordings: on unless turned off.
     #[serde(default = "default_true")]
     pub record_raw: bool,
+    /// What its own audio file holds: as heard (`true`: trim, polarity, mono, sync, effects,
+    /// fader and pan baked in), or the clean input, its settings carried to the Editor beside
+    /// the file (`false`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub bake: bool,
     /// The strip's colour in the mixer (0xRRGGBB).
     #[serde(default)]
     pub color: Option<u32>,
@@ -935,6 +940,7 @@ impl Track {
             sends: Vec::new(),
             record: false,
             record_raw: true,
+            bake: true,
             color: None,
             named: false,
         }
@@ -1011,6 +1017,11 @@ pub struct Bus {
     /// Recorded to its own audio file (REC lit) in raw recordings (its tracks are already).
     #[serde(default)]
     pub record_raw: bool,
+    /// What its own audio file holds: as heard (`true`: trim, polarity, mono, sync, effects,
+    /// fader and pan baked in), or the clean input, its settings carried to the Editor beside
+    /// the file (`false`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub bake: bool,
     /// Gain before its effects.
     #[serde(default)]
     pub trim_db: f32,
@@ -1035,6 +1046,7 @@ impl Bus {
             sends: Vec::new(),
             record: false,
             record_raw: false,
+            bake: true,
             trim_db: 0.0,
             cue: false,
             color: None,
@@ -1071,6 +1083,11 @@ pub struct AudioMix {
     /// Recorded to its own audio file (REC lit) in raw recordings.
     #[serde(default)]
     pub record_raw: bool,
+    /// What its own audio file holds: as heard (`true`: trim, polarity, mono, sync, effects,
+    /// fader and pan baked in), or the clean input, its settings carried to the Editor beside
+    /// the file (`false`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub bake: bool,
     /// The strip's colour in the mixer (0xRRGGBB).
     #[serde(default)]
     pub color: Option<u32>,
@@ -1094,6 +1111,7 @@ impl AudioMix {
             cue: false,
             record: false,
             record_raw: false,
+            bake: true,
             color: None,
             device: None,
         }
@@ -1602,9 +1620,6 @@ pub struct RecordingSettings {
     #[serde(default)]
     #[serde(alias = "stem_format")]
     pub multitrack_format: MultitrackFormat,
-    #[serde(default)]
-    #[serde(alias = "stem_point")]
-    pub multitrack_point: MultitrackPoint,
     /// Mixes recorded as extra audio tracks in the video file (after the program; up to 5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mixes: Vec<Id>,
@@ -1637,26 +1652,16 @@ pub enum MultitrackFormat {
     Float32,
 }
 
-/// Where in a strip a multitrack file listens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MultitrackPoint {
-    /// Before its effects (the clean source, to process later).
-    #[serde(alias = "raw")]
-    Input,
-    /// After its effects, before the fader (as heard, level untouched).
-    #[default]
-    PreFader,
-    /// After the fader and pan (as mixed).
-    PostFader,
-}
-
 fn default_disk_warn_minutes() -> u32 {
     15
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 fn default_record_audio() -> u32 {
@@ -1684,7 +1689,6 @@ impl Default for RecordingSettings {
             raw: false,
             audio_only: false,
             multitrack_format: MultitrackFormat::Pcm24,
-            multitrack_point: MultitrackPoint::PreFader,
             file_mixes: Vec::new(),
             advanced: EncoderAdvanced::default(),
             keyframe_ms: None,

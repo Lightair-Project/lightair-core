@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::catalog;
 use crate::command::Command;
 use crate::model::{
-    AudioMix, Bus, Effect, Id, Master, MultitrackFormat, MultitrackPoint, Route, Send, Source, Track, TrackChannels,
+    AudioMix, Bus, Effect, Id, Master, MultitrackFormat, Route, Send, Source, Track, TrackChannels,
     Workspace,
 };
 
@@ -200,7 +200,10 @@ pub fn apply(workspace: &Workspace, template: Template, m: &Mics) -> Command {
             ));
             b.master.push(limiter(-1.0));
             recording.multitrack = true;
-            recording.multitrack_point = MultitrackPoint::Input;
+            // each voice's file clean, its processing carried to the Editor
+            for t in &mut b.tracks {
+                t.bake = false;
+            }
         }
         Template::Music => {
             // no voice processing: it colours singing and instruments
@@ -229,7 +232,10 @@ pub fn apply(workspace: &Workspace, template: Template, m: &Mics) -> Command {
             b.master.push(limiter(-1.0));
             recording.multitrack = true;
             recording.multitrack_format = MultitrackFormat::Pcm24;
-            recording.multitrack_point = MultitrackPoint::Input;
+            // each part's file clean, its processing carried to the Editor
+            for t in &mut b.tracks {
+                t.bake = false;
+            }
         }
         Template::Gaming => {
             let mic = mics(&mut b, m, &["Mic"], || vec![voice()])[0];
