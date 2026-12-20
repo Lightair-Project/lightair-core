@@ -200,7 +200,7 @@ pub fn apply(workspace: &Workspace, template: Template, m: &Mics) -> Command {
             ));
             b.master.push(limiter(-1.0));
             recording.multitrack = true;
-            recording.multitrack_point = MultitrackPoint::Raw;
+            recording.multitrack_point = MultitrackPoint::Input;
         }
         Template::Music => {
             // no voice processing: it colours singing and instruments
@@ -229,7 +229,7 @@ pub fn apply(workspace: &Workspace, template: Template, m: &Mics) -> Command {
             b.master.push(limiter(-1.0));
             recording.multitrack = true;
             recording.multitrack_format = MultitrackFormat::Pcm24;
-            recording.multitrack_point = MultitrackPoint::Raw;
+            recording.multitrack_point = MultitrackPoint::Input;
         }
         Template::Gaming => {
             let mic = mics(&mut b, m, &["Mic"], || vec![voice()])[0];

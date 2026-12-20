@@ -43,8 +43,22 @@ pub fn studio_take_track_name(studio_take: &serde_json::Value, file: &Path) -> S
     stem.strip_prefix("Audio - ").unwrap_or(&stem).to_string()
 }
 
+/// A raw recording's sound files that aren't a track's (`take.json`'s `audio_tracks` with a
+/// `role` of "bus", "mix" or "master"): kept in the take, never played with its tracks. Each
+/// with its strip's name.
+pub fn raw_extra_sounds(take: &serde_json::Value, folder: &Path) -> Vec<(PathBuf, String)> {
+    take["audio_tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["role"].as_str().is_some_and(|r| r != "track"))
+        .filter_map(|t| Some((folder.join(t["file"].as_str()?), t["name"].as_str().unwrap_or("Sound").to_string())))
+        .collect()
+}
+
 impl Source {
-    /// A studio_take folder: its screen, its stems and its input log (from studio_take.json).
+    /// A raw recording's folder: its screen, its tracks' sound files and its input log (from
+    /// take.json; its bus, mix and master files aren't among them: [`raw_extra_sounds`]).
     pub fn of_studio_take(folder: &Path) -> Option<Source> {
         let studio_take: serde_json::Value =
             serde_json::from_slice(&std::fs::read(folder.join("take.json")).ok()?).ok()?;

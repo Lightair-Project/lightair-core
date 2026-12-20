@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 pub enum Kind {
     /// The program, one file per canvas.
     Recording,
-    /// A studio take: raw tracks and source data (docs/plans/screen-studio.md, 4.2).
+    /// A raw recording, for the Editor: each screen and camera on its own (picture only), each
+    /// strip whose raw REC is lit and the master as sound files, and the pointer, clicks and
+    /// keys (docs/plans/screen-studio.md, 4.2). Called a Studio take before.
     #[serde(alias = "take")]
     StudioTake,
     /// A replay clip.
@@ -35,7 +37,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Recording => "Recording",
-            Kind::StudioTake => "Studio take",
+            Kind::StudioTake => "Raw recording",
             Kind::Clip => "Clip",
             Kind::Multitrack => "Multitrack audio",
             Kind::Export => "Export",
@@ -242,8 +244,8 @@ impl Index {
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            // a take (or a studio_take package from someone else): all its files, as one item
-            if path.is_dir() && path.extension().is_some_and(|e| e == "lightair-take") {
+            // a raw recording (or a package of one from someone else): all its files, as one item
+            if path.is_dir() && is_raw_folder(&path) {
                 if let Some(item) = studio_take_item(&path).filter(|i| !i.files.iter().any(|f| self.has_file(&f.path)))
                 {
                     out.push(item);
@@ -319,7 +321,16 @@ impl Index {
     }
 }
 
-/// A studio_take folder as an item: its files, from its studio_take.json.
+/// A raw recording's folder's extension (`Raw 2026-12-20 16.30.04.lightair-raw`).
+pub const RAW_EXT: &str = "lightair-raw";
+
+/// Whether `path` is a raw recording's folder by its name: `.lightair-raw`, or `.lightair-take`
+/// as they were named before.
+pub fn is_raw_folder(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == RAW_EXT || e == "lightair-take")
+}
+
+/// A raw recording's folder as an item: its files, from its take.json.
 pub fn studio_take_item(folder: &Path) -> Option<Item> {
     let studio_take: serde_json::Value = serde_json::from_slice(&fs::read(folder.join("take.json")).ok()?).ok()?;
     let mut files: Vec<File> = studio_take["video"]
@@ -333,6 +344,14 @@ pub fn studio_take_item(folder: &Path) -> Option<Item> {
     files.extend(
         studio_take["audio"].as_array().into_iter().flatten().filter_map(|a| Some(File::new(folder.join(a.as_str()?)))),
     );
+    // its bus, mix and master sound files (not among `audio`: they aren't played with the tracks)
+    for t in studio_take["audio_tracks"].as_array().into_iter().flatten() {
+        if let Some(file) = t["file"].as_str().map(|f| folder.join(f))
+            && !files.iter().any(|f| f.path == file)
+        {
+            files.push(File { track: t["name"].as_str().map(String::from), ..File::new(file) });
+        }
+    }
     for extra in ["input.bin", "take.json", "edit.json"] {
         if folder.join(extra).exists() {
             files.push(File::new(folder.join(extra)));
@@ -344,16 +363,16 @@ pub fn studio_take_item(folder: &Path) -> Option<Item> {
     Some(item)
 }
 
-/// Copies a studio_take, with its edit, into `to` as a package (a `.lightair-studio_take` folder) to give to
+/// Copies a raw recording, with its edit, into `to` as a package (a `.lightair-raw` folder) to give to
 /// someone else or keep. Returns the package.
 pub fn export_package(item: &Item, edit: Option<&Path>, to: &Path) -> io::Result<PathBuf> {
-    let name = format!("{}.lightair-take", item.title.replace(['/', ':', '\\'], "-"));
+    let name = format!("{}.{RAW_EXT}", item.title.replace(['/', ':', '\\'], "-"));
     let package = (1..)
         .map(|n| {
             if n == 1 {
                 to.join(&name)
             } else {
-                to.join(name.replace(".lightair-take", &format!(" {n}.lightair-take")))
+                to.join(name.replace(&format!(".{RAW_EXT}"), &format!(" {n}.{RAW_EXT}")))
             }
         })
         .find(|p| !p.exists())

@@ -390,6 +390,23 @@ impl Media {
         out
     }
 
+    /// A raw recording's bus, mix and master sound files, as media to keep in a project without
+    /// placing them (its tracks' files already make that sound): to use one, drag it in.
+    pub fn raw_extras(folder: &Path) -> Vec<Media> {
+        let take: serde_json::Value = std::fs::read(folder.join("take.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        crate::export::raw_extra_sounds(&take, folder)
+            .into_iter()
+            .filter_map(|(file, name)| {
+                let mut m = Media::from_file(&file).ok()?;
+                m.name = name;
+                Some(m)
+            })
+            .collect()
+    }
+
     /// A Studio studio_take folder as a medium: its screen, drawn with its look, and its stems.
     pub fn from_studio_take(folder: &Path) -> Option<Media> {
         let source = crate::export::Source::of_studio_take(folder)?;
@@ -2971,6 +2988,15 @@ impl SeqMut<'_> {
         }
         // a studio_take's camera recordings are its camera (the layouts track arranges them)
         self.mark_take_cameras(&placed_all);
+        // a raw recording's bus, mix and master files: in the project, not on the timeline
+        let folder = placed_all.iter().find_map(|c| self.media(self.clip(*c)?.media)?.studio_take.clone());
+        if let Some(folder) = folder {
+            for m in Media::raw_extras(&folder) {
+                if !self.media.iter().any(|have| have.path == m.path) {
+                    self.add_media(m);
+                }
+            }
+        }
         // the parts of one thing go together (linkage)
         if placed_all.len() > 1 {
             let link = Id::new();

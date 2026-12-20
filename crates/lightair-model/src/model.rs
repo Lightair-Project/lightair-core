@@ -897,9 +897,12 @@ pub struct Track {
     /// Sends to mixes (headphones, VOD, mix-minus).
     #[serde(default)]
     pub sends: Vec<Send>,
-    /// Recorded to its own audio file in multitrack recordings.
+    /// Recorded to its own audio file (REC lit) in recordings.
     #[serde(default)]
     pub record: bool,
+    /// Recorded to its own audio file (REC lit) in raw recordings: on unless turned off.
+    #[serde(default = "default_true")]
+    pub record_raw: bool,
     /// The strip's colour in the mixer (0xRRGGBB).
     #[serde(default)]
     pub color: Option<u32>,
@@ -931,6 +934,7 @@ impl Track {
             route: Route::Master,
             sends: Vec::new(),
             record: false,
+            record_raw: true,
             color: None,
             named: false,
         }
@@ -1001,8 +1005,12 @@ pub struct Bus {
     pub route: Route,
     #[serde(default)]
     pub sends: Vec<Send>,
+    /// Recorded to its own audio file (REC lit) in recordings.
     #[serde(default)]
     pub record: bool,
+    /// Recorded to its own audio file (REC lit) in raw recordings (its tracks are already).
+    #[serde(default)]
+    pub record_raw: bool,
     /// Gain before its effects.
     #[serde(default)]
     pub trim_db: f32,
@@ -1026,6 +1034,7 @@ impl Bus {
             route: Route::Master,
             sends: Vec::new(),
             record: false,
+            record_raw: false,
             trim_db: 0.0,
             cue: false,
             color: None,
@@ -1056,6 +1065,12 @@ pub struct AudioMix {
     /// Heard in headphones (to check what it sends out).
     #[serde(default)]
     pub cue: bool,
+    /// Recorded to its own audio file (REC lit) in recordings.
+    #[serde(default)]
+    pub record: bool,
+    /// Recorded to its own audio file (REC lit) in raw recordings.
+    #[serde(default)]
+    pub record_raw: bool,
     /// The strip's colour in the mixer (0xRRGGBB).
     #[serde(default)]
     pub color: Option<u32>,
@@ -1077,6 +1092,8 @@ impl AudioMix {
             pan: 0.0,
             trim_db: 0.0,
             cue: false,
+            record: false,
+            record_raw: false,
             color: None,
             device: None,
         }
@@ -1570,11 +1587,16 @@ pub struct RecordingSettings {
     /// Stop a recording cleanly (file closed) while about 1 GB is still free.
     #[serde(default = "default_true")]
     pub stop_when_full: bool,
-    /// Also record each track and bus marked Record (or every track, when none is) to its own
-    /// audio file, sample-aligned (docs/plans/audio-engine.md, "Recording").
+    /// From before the mixer's REC buttons decided it alone: kept so older workspaces read as
+    /// they were written. Recordings don't read it (each strip whose REC is lit gets its file).
     #[serde(default)]
     pub multitrack: bool,
-    /// Record audio only (no video): the multitrack files plus the program mix.
+    /// What Record records: the show as it's on air (`false`), or a raw recording for the
+    /// Editor (each screen and camera on its own, picture only; each strip whose raw REC is
+    /// lit and the master as sound files; the pointer, clicks and keys).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw: bool,
+    /// Record audio only (no video): the files of the strips whose REC is lit, and the master.
     #[serde(default)]
     pub audio_only: bool,
     #[serde(default)]
@@ -1620,7 +1642,8 @@ pub enum MultitrackFormat {
 #[serde(rename_all = "snake_case")]
 pub enum MultitrackPoint {
     /// Before its effects (the clean source, to process later).
-    Raw,
+    #[serde(alias = "raw")]
+    Input,
     /// After its effects, before the fader (as heard, level untouched).
     #[default]
     PreFader,
@@ -1658,6 +1681,7 @@ impl Default for RecordingSettings {
             disk_warn_minutes: 15,
             stop_when_full: true,
             multitrack: false,
+            raw: false,
             audio_only: false,
             multitrack_format: MultitrackFormat::Pcm24,
             multitrack_point: MultitrackPoint::PreFader,
