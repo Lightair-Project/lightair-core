@@ -315,6 +315,27 @@ fn even(v: f32) -> u32 {
     ((v.round() as u32).max(2)) & !1
 }
 
+/// What the Editor's preview compares: a clip with and without its sharpen and denoise, split at
+/// a fraction of its width (`whole`: all of it without). Held for the process; only a renderer
+/// told to show views (the Editor's preview) reads it, so no export does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Compare {
+    pub clip: Id,
+    pub split: f32,
+    pub whole: bool,
+}
+
+static COMPARE: std::sync::Mutex<Option<Compare>> = std::sync::Mutex::new(None);
+
+/// Sets (or, with `None`, ends) the compare.
+pub fn set_compare(c: Option<Compare>) {
+    *COMPARE.lock().unwrap_or_else(|e| e.into_inner()) = c;
+}
+
+fn compare() -> Option<Compare> {
+    *COMPARE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl SequenceRenderer {
     pub fn new(seq: SeqRef<'_>) -> Result<SequenceRenderer, MediaError> {
         Self::new_with(seq, None)
@@ -378,6 +399,32 @@ impl SequenceRenderer {
     /// key; a grade's qualifier matte): they are in no export, which leaves this off.
     pub fn set_show_views(&mut self, on: bool) {
         self.show_views = on;
+    }
+
+    /// Half of a picture as a mask (the left of `split`, or the right), multiplied by the mask
+    /// `own` it already has; in `mask_images` by its id.
+    fn half_mask(&mut self, size: (u32, u32), split: f32, left: bool, own: Option<u64>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (size, split.to_bits(), left, own).hash(&mut h);
+        let key = h.finish();
+        if self.mask_images.contains_key(&key) {
+            return key;
+        }
+        let (w, h) = crate::mask::size_for(size);
+        let edge = (split.clamp(0.0, 1.0) * w as f32).round() as u32;
+        let mut alpha = vec![0u8; (w * h) as usize];
+        let own = own.and_then(|id| self.mask_images.get(&id)).filter(|m| m.size == (w, h));
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                if (x < edge) == left {
+                    alpha[i] = own.map_or(255, |m| m.alpha[i]);
+                }
+            }
+        }
+        self.mask_images.insert(key, crate::mask::MaskImage { alpha, size: (w, h), id: key });
+        key
     }
 
     /// A key as it's drawn: its viewing aid dropped unless they're shown.
@@ -1494,6 +1541,25 @@ impl SequenceRenderer {
                 out.push(under);
             }
             pic.mask = Some(id);
+        }
+        // the Editor's compare: this clip without its sharpen and denoise, on the left of a line
+        // or all over (a viewing aid, drawn by the preview only)
+        if self.show_views
+            && let Some(cmp) = compare()
+            && cmp.clip == clip.id
+        {
+            let plain = |p: &Pic| -> Vec<crate::sequence::ClipEffect> {
+                p.effects.iter().filter(|e| !matches!(e.kind.as_str(), "fx.sharpen" | "fx.denoise")).cloned().collect()
+            };
+            if cmp.whole {
+                pic.effects = plain(&pic);
+            } else {
+                let mut before = pic.clone();
+                before.effects = plain(&pic);
+                before.mask = Some(self.half_mask(size, cmp.split, true, before.mask));
+                pic.mask = Some(self.half_mask(size, cmp.split, false, pic.mask));
+                out.push(before);
+            }
         }
         out.push(pic);
         out.extend(frame_over);
