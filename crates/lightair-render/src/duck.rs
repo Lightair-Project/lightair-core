@@ -165,6 +165,19 @@ fn speech_of(seq: SeqRef<'_>, t: &crate::sequence::Track, c: &Clip, d: &Ducking)
 /// A file's sound level every 10 ms (RMS in dBFS, both channels), from its start: worked out
 /// once and kept in the cache, named by the file, its size and time.
 pub fn levels(file: &Path, track: Option<u32>) -> Result<Vec<f32>, MediaError> {
+    levels_with(file, track, 0, &|_| true)
+}
+
+/// [`levels`], read a minute at a time (a long recording never sits in memory whole), telling
+/// `go` how far it is (0..1 of `duration_ms`, when known) and stopping when it answers false; a
+/// stopped read returns what it has and isn't kept.
+pub fn levels_with(
+    file: &Path,
+    track: Option<u32>,
+    duration_ms: u64,
+    go: &dyn Fn(f32) -> bool,
+) -> Result<Vec<f32>, MediaError> {
+    const CHUNK_S: u64 = 60;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     file.hash(&mut h);
     track.hash(&mut h);
@@ -177,15 +190,24 @@ pub fn levels(file: &Path, track: Option<u32>) -> Result<Vec<f32>, MediaError> {
         return Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect());
     }
     let rate = 16_000u32;
-    let audio = crate::sound::decode_track(file, track, rate, 2)?;
     let step = (rate as u64 * STEP_MS / 1000) as usize * 2;
-    let out: Vec<f32> = audio
-        .chunks(step)
-        .map(|c| {
+    let chunk = (CHUNK_S * rate as u64) as usize;
+    let mut out: Vec<f32> = Vec::new();
+    let mut from = 0u64;
+    loop {
+        if !go(if duration_ms > 0 { (from * 1000 / rate as u64) as f32 / duration_ms as f32 } else { 0.0 }) {
+            return Ok(out);
+        }
+        let audio = crate::sound::decode_range(file, track, rate, 2, from, chunk)?;
+        out.extend(audio.chunks(step).map(|c| {
             let ms = c.iter().map(|v| v * v).sum::<f32>() / c.len().max(1) as f32;
             10.0 * ms.max(1e-12).log10()
-        })
-        .collect();
+        }));
+        if audio.len() < chunk * 2 {
+            break;
+        }
+        from += chunk as u64;
+    }
     std::fs::create_dir_all(crate::sound::cache())?;
     let part = crate::sound::part_beside(&kept);
     std::fs::write(&part, out.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;

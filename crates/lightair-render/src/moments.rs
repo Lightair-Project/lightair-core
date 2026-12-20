@@ -102,27 +102,15 @@ pub fn db_of(mean_square: f64) -> f32 {
 /// A file's sound, a level per second (as the log keeps it), read through the media backend a
 /// minute at a time. `go` hears how far it is (0 to 1) and stops it by answering `false`.
 pub fn loudness_of_file(path: &Path, duration_ms: u64, go: &dyn Fn(f32) -> bool) -> Result<Vec<f32>, MediaError> {
-    const RATE: u32 = 8_000;
-    const CHUNK_S: u64 = 60;
-    let seconds = duration_ms.div_ceil(1000);
-    let mut out = Vec::with_capacity(seconds as usize);
-    let mut from = 0;
-    while from < seconds {
-        if !go(from as f32 / seconds.max(1) as f32) {
-            break;
-        }
-        let samples =
-            crate::sound::decode_range(path, None, RATE, 1, from * RATE as u64, (CHUNK_S * RATE as u64) as usize)?;
-        if samples.is_empty() {
-            break;
-        }
-        for second in samples.chunks(RATE as usize) {
-            let power = second.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / second.len().max(1) as f64;
-            out.push(db_of(power));
-        }
-        from += CHUNK_S;
-    }
-    Ok(out)
+    // the 10 ms levels the ducker keeps (cached), averaged by power over each second
+    let levels = crate::duck::levels_with(path, None, duration_ms, go)?;
+    Ok(levels
+        .chunks(100)
+        .map(|second| {
+            let power = second.iter().map(|db| 10f64.powf(*db as f64 / 10.0)).sum::<f64>() / second.len() as f64;
+            db_of(power)
+        })
+        .collect())
 }
 
 /// What a peak was found by.
