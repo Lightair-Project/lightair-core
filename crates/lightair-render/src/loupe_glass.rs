@@ -25,9 +25,10 @@ pub fn glass(frame: &[u8], window: (u32, u32), size: (u32, u32), corner: f32, ci
             }
             // towards the rim the glass bends: it looks further out, so the edge's picture is
             // squeezed in (a lens's thick edge), each colour a little differently
-            let t = ((r - 0.7) / 0.3).clamp(0.0, 1.0);
-            let bend = 1.0 + 0.22 * t * t;
-            let fringe = 0.016 * smooth(0.72, 1.0, r);
+            // (only in a thin band at the edge: the lens is clear everywhere inside it)
+            let t = ((r - 0.9) / 0.1).clamp(0.0, 1.0);
+            let bend = 1.0 + 0.12 * t * t;
+            let fringe = 0.012 * smooth(0.9, 1.0, r);
             let at = |k: f32| (fcx + px * k, fcy + py * k);
             let red = sample(frame, fw, fh, at(bend * (1.0 + fringe)))[0];
             let mid = sample(frame, fw, fh, at(bend));
