@@ -22,6 +22,7 @@ mod speed;
 mod strip;
 mod subtitles;
 mod tracking;
+mod transitions;
 
 use std::path::Path;
 

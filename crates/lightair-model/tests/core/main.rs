@@ -7,3 +7,4 @@ mod document;
 mod hierarchy;
 mod recording;
 mod templates;
+mod transitions;

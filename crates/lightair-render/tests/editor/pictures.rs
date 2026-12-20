@@ -38,6 +38,18 @@ fn multiply_darkens_and_screen_lightens_what_is_under() {
 }
 
 #[test]
+fn lighter_colour_keeps_whichever_whole_picture_is_brighter_where_lighten_mixes_channels() {
+    // a dark red over a brighter green: each channel's brighter one would make an orange
+    let Some(lighter) = frame(&over("/lc/009600.solid", "/lc/c80000.solid", |c| c.blend = BlendMode::LighterColour))
+    else {
+        return;
+    };
+    let lighten = frame(&over("/lc/009600.solid", "/lc/c80000.solid", |c| c.blend = BlendMode::Lighten)).unwrap();
+    assert!(near(px(&lighter, W, 160, 90), [0, 150, 0], 6), "the green, whole: {:?}", px(&lighter, W, 160, 90));
+    assert!(near(px(&lighten, W, 160, 90), [200, 150, 0], 6), "lighten mixes: {:?}", px(&lighten, W, 160, 90));
+}
+
+#[test]
 fn a_green_screen_keys_out_to_what_is_under_it() {
     let Some(f) = frame(&over("/m/0000ff.solid", "/m/greenscreen.key", |c| c.key = Some(Keyer::green()))) else {
         return;

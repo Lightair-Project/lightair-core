@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lightair_model::{
     Canvas, Crop, Direction, Effect, Fit, Id, Layout, Object, Scene, Shape, ShapeKind, Source, TransitionKind,
-    TransitionSettings, Workspace,
+    TransitionLook, TransitionSettings, Workspace,
 };
 use lightair_render::scene::{Pictures, SceneRenderer, Shot, unsupported};
 use serde_json::json;
@@ -310,4 +310,27 @@ fn transitions_between_two_scenes() {
     let b = s.scene(vec![s.object("red", box_at(280.0))]);
     let f = r.transition(&s.ws, a, b, s.canvas, &t(TransitionKind::Move, Direction::Left), 0.5, &mut Test, 0.0);
     assert!(is(&f, 160, 90, RED) && is(&f, 20, 90, BLACK) && is(&f, 300, 90, BLACK));
+}
+
+#[test]
+fn a_shared_catalogue_transition_plays_between_two_scenes() {
+    let Some(mut r) = renderer() else { return };
+    let mut s = Setup::new();
+    let full = || {
+        let mut l = Layout::boxed(0.0, 0.0, W as f32, H as f32);
+        l.fit = Fit::Stretch;
+        l
+    };
+    let a = s.scene(vec![s.object("red", full())]);
+    let b = s.scene(vec![s.object("blue", full())]);
+    let iris = TransitionSettings {
+        kind: TransitionKind::Look(TransitionLook::Iris),
+        duration_ms: 500,
+        direction: Direction::Left,
+    };
+    let mut at = |p: f32| r.transition(&s.ws, a, b, s.canvas, &iris, p, &mut Test, 0.0);
+    // half way the new scene shows in a circle from the middle; the old one in the corners
+    let half = at(0.5);
+    assert!(is(&half, 160, 90, BLUE) && is(&half, 4, 4, RED), "{:?} {:?}", px(&half, 160, 90), px(&half, 4, 4));
+    assert!(is(&at(1.0), 4, 4, BLUE), "all of the new one by the end");
 }

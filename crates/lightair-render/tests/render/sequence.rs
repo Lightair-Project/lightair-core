@@ -98,7 +98,7 @@ fn text_filters_keyframes_and_a_crossfade() {
     let b = seq.add_media(Media::from_file(&blue).unwrap());
     let first = seq.append(r).unwrap();
     let second = seq.append(b).unwrap();
-    seq.clip_mut(second).unwrap().transition = Some(Transition { kind: TransitionKind::Crossfade, duration_ms: 1_000 });
+    seq.clip_mut(second).unwrap().transition = Some(Transition::new(TransitionKind::Crossfade, 1_000));
     // the red one in black and white
     seq.clip_mut(first).unwrap().filter = Filter::PRESETS.iter().find(|p| p.0 == "Mono").unwrap().1;
     // a title over both, moving from the left to the right
@@ -202,7 +202,8 @@ fn fades_volume_keys_detached_sound_and_clean_voices() {
     // faded in over the first second, then down to a fifth from 2 s to 3 s
     let c = seq.clip_mut(sound_clip).unwrap();
     c.fade_in_ms = 1_000;
-    c.volume_keys = vec![VolumeKey { at_ms: 2_000, volume: 1.0, bend: 0.0 }, VolumeKey { at_ms: 3_000, volume: 0.2, bend: 0.0 }];
+    c.volume_keys =
+        vec![VolumeKey { at_ms: 2_000, volume: 1.0, bend: 0.0 }, VolumeKey { at_ms: 3_000, volume: 0.2, bend: 0.0 }];
 
     let mixed = mixed(seq.view());
     assert!(loudest(&mixed, 0, 100) < level * 0.2, "silent at first");
