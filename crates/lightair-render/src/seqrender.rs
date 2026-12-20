@@ -1537,6 +1537,123 @@ impl SequenceRenderer {
             .unwrap_or(true)
     }
 
+    /// The shutter's window around `t` when the canvas has motion blur on (the look of the
+    /// studio_take under it says, as for the camera; at 180° without one), `None` when off.
+    fn blur_window(&self, t: u64) -> Option<(f64, f64)> {
+        if self.fps <= 0.0 {
+            return None;
+        }
+        let look = self
+            .seq
+            .tracks
+            .iter()
+            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
+            .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
+            .find_map(|c| self.takes.get(&c.media).map(|(r, _)| (r.edit().look, r.edit().zoom_feel.instant)));
+        let (on, degrees) = look.map_or((true, 180.0), |(l, instant)| (l.motion_blur && !instant, l.shutter));
+        crate::motion_blur::window(crate::motion_blur::Shutter { on, degrees }, self.fps, t as f64)
+    }
+
+    /// A clip's centre, drawn size and turn at `t`, with its animations (what moves its picture).
+    fn clip_geom(&self, clip: &Clip, t: u64) -> crate::compose::Place {
+        let media = media_of(&self.media, clip.media);
+        let (c, d) = self.placement(clip, media, None, t);
+        let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        let m = clip.motion_at(t);
+        ((c.0 + m.dx * fw, c.1 + m.dy * fh), (d.0 * m.scale, d.1 * m.scale), clip.transform_at(t).rotation + m.rotation)
+    }
+
+    /// The frame's pictures as they are at moments across the shutter, when the zoom track or a
+    /// clip's keyframes move them enough to show: `before` their places at `t` without the zoom
+    /// track's move. `None` while nothing moves (a frame at rest is drawn once, as ever).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn blur_samples(
+        &self,
+        t: u64,
+        (a, b): (f64, f64),
+        pics: &[Pic],
+        before: &[((f32, f32), (f32, f32))],
+        cameras: &[(Id, std::ops::Range<usize>)],
+        filled: usize,
+        animated: &[(Clip, std::ops::Range<usize>)],
+    ) -> Option<Vec<Vec<crate::compose::Place>>> {
+        let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
+        let k = self.k();
+        let shrinks = self.camera_shrinks(t);
+        let rest: Vec<crate::compose::Place> =
+            animated.iter().map(|(c, _)| self.clip_geom(c, t)).collect();
+        let at = |ti: f64| -> Vec<crate::compose::Place> {
+            let tm = ti.max(0.0).round() as u64;
+            let mut g: Vec<crate::compose::Place> =
+                before.iter().zip(pics).map(|(p, q)| (p.0, p.1, q.rotation)).collect();
+            for ((clip, r), z) in animated.iter().zip(&rest) {
+                let n = self.clip_geom(clip, tm);
+                for i in r.clone().map(|i| i + filled) {
+                    let Some(p) = g.get_mut(i) else { continue };
+                    p.0 = (p.0.0 + (n.0.0 - z.0.0) * k, p.0.1 + (n.0.1 - z.0.1) * k);
+                    let ratio = (n.1.0 / z.1.0, n.1.1 / z.1.1);
+                    if ratio.0.is_finite() && ratio.1.is_finite() {
+                        p.1 = (p.1.0 * ratio.0, p.1.1 * ratio.1);
+                    }
+                    p.2 += n.2 - z.2;
+                }
+            }
+            let camera_at = |i: usize| cameras.iter().any(|(_, r)| r.contains(&(i.wrapping_sub(filled))));
+            if let Some(v) = self.canvas_at(ti).filter(|v| v.scale > 1.0001) {
+                let (rx, ry, _, _) = v.rect();
+                for (i, p) in g.iter_mut().enumerate().filter(|(i, _)| !pics[*i].adjust && !camera_at(*i)) {
+                    let _ = i;
+                    p.0 = ((p.0.0 - rx * ow) * v.scale, (p.0.1 - ry * oh) * v.scale);
+                    p.1 = (p.1.0 * v.scale, p.1.1 * v.scale);
+                }
+                let shrink = if shrinks { 1.0 - 0.35 * (v.scale - 1.0).clamp(0.0, 1.0) } else { 1.0 };
+                for (_, r) in cameras.iter().filter(|_| shrink < 0.999) {
+                    let Some(first) = g.get(r.start + filled).copied() else { continue };
+                    if first.1.0.abs() > ow * 0.8 {
+                        continue;
+                    }
+                    let corner = (
+                        if first.0.0 < ow / 2.0 { 0.0 } else { ow },
+                        if first.0.1 < oh / 2.0 { 0.0 } else { oh },
+                    );
+                    for p in g.iter_mut().skip(r.start + filled).take(r.len()) {
+                        p.0 = (corner.0 + (p.0.0 - corner.0) * shrink, corner.1 + (p.0.1 - corner.1) * shrink);
+                        p.1 = (p.1.0 * shrink, p.1.1 * shrink);
+                    }
+                }
+            }
+            g
+        };
+        // how far the furthest corner of any picture goes across the shutter
+        let (ga, gb) = (at(a), at(b));
+        let d = ga
+            .iter()
+            .zip(&gb)
+            .zip(pics)
+            .filter(|(_, p)| !p.adjust)
+            .map(|((p, q), _)| {
+                [(-0.5f32, -0.5f32), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)]
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let pa = (p.0.0 + cx * p.1.0, p.0.1 + cy * p.1.1);
+                        let pb = (q.0.0 + cx * q.1.0, q.0.1 + cy * q.1.1);
+                        ((pa.0 - pb.0).powi(2) + (pa.1 - pb.1).powi(2)).sqrt()
+                    })
+                    .fold(0.0f32, f32::max)
+            })
+            .fold(0.0f32, f32::max);
+        let n = crate::motion_blur::sample_count(d, 8)?;
+        Some((0..n).map(|i| at(a + (b - a) * (i as f64 + 0.5) / n as f64)).collect())
+    }
+
+    /// The canvas camera at timeline time `t` to a fraction of a millisecond, once made.
+    fn canvas_at(&self, t: f64) -> Option<crate::zoom::View> {
+        if self.seq.zooms.is_empty() || self.seq.zooms_hidden {
+            return None;
+        }
+        self.canvas.as_ref().map(|(_, c)| c.at_f(t))
+    }
+
     fn draw_frame(&mut self, t: u64) -> Vec<u8> {
         self.placed.clear();
         let main = self.seq.main_track();
@@ -1554,6 +1671,8 @@ impl SequenceRenderer {
         let mut main_pic: Option<usize> = None;
         // the takes' cameras: their clips and pictures (they never zoom with the zoom track)
         let mut cameras: Vec<(Id, std::ops::Range<usize>)> = Vec::new();
+        // clips whose keyframes move them (their pictures), for motion blur
+        let mut animated: Vec<(Clip, std::ops::Range<usize>)> = Vec::new();
         for (track, clips) in tracks {
             if Some(track) == main && main_pic.is_none() {
                 main_pic = Some(pics.len());
@@ -1593,6 +1712,13 @@ impl SequenceRenderer {
                     })
                 }),
             };
+            let moves = across.is_none()
+                && (!c.keyframes.is_empty() || !c.anim.is_empty())
+                && c.frame.is_none()
+                && c.compound.is_none()
+                && c.content.is_none()
+                && !c.adjustment
+                && c.reframe.is_none();
             match across {
                 None => self.layer_of(c, t, Shift::default(), &mut pics),
                 Some((a, b, k, kind)) => {
@@ -1645,12 +1771,20 @@ impl SequenceRenderer {
             if c.role == Some(TakeRole::Camera) {
                 cameras.push((c.id, first..pics.len()));
             }
+            if moves {
+                animated.push((c.clone(), first..pics.len()));
+            }
         }
         let main_pic = main_pic.filter(|i| *i < pics.len()).map(|i| &pics[i]);
         let fill = self.background(main_pic);
         let filled = fill.len();
         pics.splice(0..0, fill);
         let camera_at = |i: usize| cameras.iter().any(|(_, r)| r.contains(&(i.wrapping_sub(filled))));
+        // motion blur: where every picture is before the zoom track moves it (only wanted while
+        // something could move)
+        let window = self.blur_window(t);
+        let before: Vec<((f32, f32), (f32, f32))> =
+            if window.is_some() { pics.iter().map(|p| (p.center, p.draw)).collect() } else { Vec::new() };
         // the zoom track: the whole canvas magnified around where the zoom looks
         if let Some(v) = self.canvas_view(t).filter(|v| v.scale > 1.0001) {
             let (rx, ry, _, _) = v.rect();
@@ -1729,7 +1863,10 @@ impl SequenceRenderer {
                 curves: p.curves.and_then(|id| self.curve_tables.get(&id)),
             })
             .collect();
-        let out = self.compositor.layers(&layers);
+        let samples = window
+            .and_then(|w| self.blur_samples(t, w, &pics, &before, &cameras, filled, &animated))
+            .unwrap_or_default();
+        let out = self.compositor.layers_blur(&layers, &samples);
         let used: Vec<u64> = pics.iter().filter_map(|p| p.mask).collect();
         self.mask_images.retain(|id, _| used.contains(id));
         let used: Vec<u64> = pics.iter().filter_map(|p| p.curves).collect();

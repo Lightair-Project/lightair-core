@@ -240,7 +240,7 @@ fn fs(v: V) -> @location(0) vec4<f32> {
     let mode = u.mode.x;
     if (mode > 4.5) {
         // a frame copied as it is (frames drawn apart for blend modes, put on the target)
-        return textureLoad(tex, vec2<i32>(v.pos.xy), 0);
+        return textureLoad(tex, vec2<i32>(v.pos.xy), 0) * u.mode.z;
     }
     if (mode < 0.5) {
         // backdrop: a three-colour gradient, and the shadow under the screen
@@ -490,6 +490,9 @@ pub enum Pixels<'a> {
     Backdrop,
 }
 
+/// A layer's centre, drawn size and turn (degrees), as a motion-blur sample puts them.
+pub type Place = ((f32, f32), (f32, f32), f32);
+
 pub struct Layer<'a> {
     pub pixels: Pixels<'a>,
     pub size: (u32, u32),
@@ -561,6 +564,8 @@ enum Tex {
     Fx(usize),
     /// What's been drawn so far (an adjustment layer).
     Backdrop,
+    /// The running average of a motion-blurred frame's samples.
+    Accum,
 }
 
 pub struct Compositor {
@@ -572,6 +577,8 @@ pub struct Compositor {
     pipeline_replace: wgpu::RenderPipeline,
     /// Where a frame with blend modes is drawn, and a copy of it a blended layer reads.
     work: Option<(wgpu::Texture, wgpu::Texture)>,
+    /// The running average of a motion-blurred frame's samples (made when first wanted).
+    accum: Option<wgpu::Texture>,
     /// Layers' masks, by what they were drawn from.
     mask_tex: HashMap<u64, wgpu::Texture>,
     /// Layers' curve tables, by what they were made from.
@@ -1068,6 +1075,7 @@ impl Compositor {
             pipeline,
             pipeline_replace,
             work: None,
+            accum: None,
             mask_tex: HashMap::new(),
             curve_tex: HashMap::new(),
             layout,
@@ -1394,6 +1402,13 @@ impl Compositor {
     }
 
     pub fn layers(&mut self, layers: &[Layer]) -> Vec<u8> {
+        self.layers_blur(layers, &[])
+    }
+
+    /// As [`Compositor::layers`], with motion blur: the whole frame drawn once for each of
+    /// `samples` (every layer's centre, drawn size and turn at that moment) and the draws
+    /// averaged. None: the frame as it always was.
+    pub fn layers_blur(&mut self, layers: &[Layer], samples: &[Vec<Place>]) -> Vec<u8> {
         let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
         // the buffers drawn last time: the GPU is done with them now (the paths that read the
         // frame back wait for it; the others hand them to the queue, released once it's done,
@@ -1548,10 +1563,12 @@ impl Compositor {
         }
         let used: Vec<u64> = layers.iter().filter_map(|l| l.curves.map(|c| c.id)).collect();
         self.curve_tex.retain(|id, _| used.contains(id));
-        let draws = layers
+        let build = |at: Option<&[Place]>| -> Vec<Draw> {
+            layers
             .iter()
             .enumerate()
             .map(|(i, l)| {
+                let (centre, drawn, turn) = at.and_then(|a| a.get(i).copied()).unwrap_or((l.center, l.draw, l.rotation));
                 let mut u = [0f32; U_LEN];
                 u[0..4].copy_from_slice(&[
                     ow,
@@ -1560,15 +1577,15 @@ impl Compositor {
                     if self.extended { 1.0 } else { 0.0 },
                 ]);
                 u[4..8].copy_from_slice(&[
-                    l.center.0 - l.draw.0 / 2.0,
-                    l.center.1 - l.draw.1 / 2.0,
-                    l.draw.0,
-                    l.draw.1,
+                    centre.0 - drawn.0 / 2.0,
+                    centre.1 - drawn.1 / 2.0,
+                    drawn.0,
+                    drawn.1,
                 ]);
                 u[8..12].copy_from_slice(&[l.uv.0, l.uv.1, l.uv.2, l.uv.3]);
                 let mode = if l.premultiplied { 2.0 } else { 3.0 };
-                u[12..16].copy_from_slice(&[mode, l.uv_turn, l.opacity.clamp(0.0, 1.0), l.rotation.to_radians()]);
-                u[16..20].copy_from_slice(&[l.center.0, l.center.1, 0.0, 0.0]);
+                u[12..16].copy_from_slice(&[mode, l.uv_turn, l.opacity.clamp(0.0, 1.0), turn.to_radians()]);
+                u[16..20].copy_from_slice(&[centre.0, centre.1, 0.0, 0.0]);
                 let f = l.filter;
                 u[20..24].copy_from_slice(&[f.brightness, f.contrast, f.saturation, f.temperature]);
                 u[24..28].copy_from_slice(&[f.vignette, f.blur, 0.0, 0.0]);
@@ -1631,8 +1648,82 @@ impl Compositor {
                 };
                 (u, tex, l.mask.map(|m| m.id), l.curves.filter(|_| !l.premultiplied).map(|c| c.id))
             })
-            .collect();
-        self.draw(draws)
+            .collect()
+        };
+        if samples.len() < 2 {
+            return self.draw(build(None));
+        }
+        let sets: Vec<Vec<Draw>> = samples.iter().map(|s| build(Some(s))).collect();
+        self.draw_averaged(sets)
+    }
+
+    /// Each set of draws as a frame of its own, the frames averaged (a running average, each
+    /// blended over the ones before at 1/1, 1/2, 1/3 …) in a texture of the target's format, and
+    /// that put through the one draw that presents or reads back.
+    fn draw_averaged(&mut self, sets: Vec<Vec<Draw>>) -> Vec<u8> {
+        let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
+        if self.accum.as_ref().is_none_or(|t| (t.width(), t.height(), t.format()) != (self.size.0, self.size.1, self.target.format())) {
+            self.accum = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blur average"),
+                size: wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target.format(),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }));
+        }
+        let Some(accum) = self.accum.clone() else { return Vec::new() };
+        let view = accum.create_view(&Default::default());
+        let kept = std::mem::replace(&mut self.keep, true);
+        // the decoder's buffers the samples read stay held until the last of them is drawn
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let held = std::mem::take(&mut self.held);
+        for (k, set) in sets.into_iter().enumerate() {
+            // the sample, into our own texture and kept there
+            self.draw(set);
+            let mut u = [0f32; U_LEN];
+            u[0..4].copy_from_slice(&[ow, oh, 0.0, 0.0]);
+            u[4..8].copy_from_slice(&[0.0, 0.0, ow, oh]);
+            u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+            u[12..16].copy_from_slice(&[5.0, 0.0, 1.0 / (k + 1) as f32, 0.0]);
+            let group = self.bind(&u, &self.target, &self.blank, &self.blank, &self.blank);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            {
+                let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: if k == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                p.set_pipeline(&self.pipeline);
+                p.set_bind_group(0, &group, &[]);
+                p.draw(0..6, 0..1);
+            }
+            self.queue.submit([encoder.finish()]);
+        }
+        self.keep = kept;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            self.held = held;
+        }
+        let mut u = [0f32; U_LEN];
+        u[0..4].copy_from_slice(&[ow, oh, 0.0, 0.0]);
+        u[4..8].copy_from_slice(&[0.0, 0.0, ow, oh]);
+        u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+        u[12..16].copy_from_slice(&[5.0, 0.0, 1.0, 0.0]);
+        self.draw(vec![(u, Tex::Accum, None, None)])
     }
 
     /// macOS: frames go into an IOSurface from now on (see [`Compositor::surface_frame`]), not
@@ -1934,6 +2025,7 @@ impl Compositor {
                     Tex::Slot(i) => self.slots.get(*i).map_or(&self.blank, |(t, _)| t),
                     Tex::Fx(i) => self.fx_out.get(*i).and_then(Option::as_ref).unwrap_or(&self.blank),
                     Tex::Blank => &self.blank,
+                    Tex::Accum => self.accum.as_ref().unwrap_or(&self.blank),
                     Tex::Backdrop => return None,
                 };
                 let tex = chained[n].as_ref().unwrap_or(tex);

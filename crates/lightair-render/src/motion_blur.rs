@@ -54,6 +54,22 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
+/// The window the shutter is open across for the frame at `t_ms`: (start, end) in ms, centred on
+/// the frame; `None` with the shutter off.
+pub fn window(shutter: Shutter, fps: f64, t_ms: f64) -> Option<(f64, f64)> {
+    if !shutter.on || shutter.degrees < 1.0 || fps <= 0.0 {
+        return None;
+    }
+    let open = shutter.degrees.clamp(1.0, 720.0) as f64 / 360.0 * 1000.0 / fps;
+    Some((t_ms - open / 2.0, t_ms + open / 2.0))
+}
+
+/// How many samples a move of `d` result pixels across the shutter wants, at most `max`
+/// (`None`: it moves too little to show).
+pub fn sample_count(d: f32, max: usize) -> Option<usize> {
+    (d >= MIN_PX).then(|| ((d / STEP_PX).ceil() as usize).clamp(2, max))
+}
+
 /// The samples for the frame at `t_ms` (source time) `fps` frames a second, or `None` when
 /// nothing moves enough to show. `view_at` and `pointer_at` give the camera and the pointer at
 /// any time (ms); `bx` is the screen's box in the result (pixels).
