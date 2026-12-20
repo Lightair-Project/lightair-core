@@ -85,6 +85,12 @@ pub fn displays() -> Vec<Display> {
     imp::displays()
 }
 
+/// The height in points of the notch's strip at the top of a display (its UUID or id as text;
+/// empty for the main display); 0 for a display without a notch, and off macOS.
+pub fn notch(display: &str) -> f64 {
+    imp::notch(display)
+}
+
 /// The displays, windows and apps there are now. Asks for screen recording access the first
 /// time (macOS's prompt) and fails with [`Error::Permission`] until it's given. Blocks until
 /// the window server answers: call it off the main thread and off any real-time one.
@@ -118,6 +124,12 @@ pub struct Config {
     pub cursor: bool,
     /// Leave Lightair's own windows out of a display capture.
     pub exclude_own: bool,
+    /// macOS, a display: leave the desktop's icons out of the picture (the wallpaper shows).
+    pub hide_icons: bool,
+    /// macOS, a display: leave the menu bar out of the picture (the wallpaper shows there).
+    pub hide_menubar: bool,
+    /// macOS, a display with a notch: start the picture just below the notch's strip.
+    pub hide_notch: bool,
     /// Pixel buffers the capture may have in flight (3–8): more lets the consumer hold frames
     /// longer before the capture stalls.
     pub queue_depth: u32,
@@ -148,6 +160,9 @@ impl Default for Config {
             format: PixelFormat::Bgra,
             cursor: false,
             exclude_own: true,
+            hide_icons: false,
+            hide_menubar: false,
+            hide_notch: false,
             queue_depth: 5,
             #[cfg(windows)]
             backend: Backend::Auto,
@@ -169,7 +184,7 @@ impl ScreenCapture {
     }
 
     /// Changes size, frame rate, format, pointer or queue depth without stopping (the target
-    /// and `exclude_own` stay as started).
+    /// and the `exclude_own`, `hide_*` choices stay as started).
     pub fn reconfigure(&self, config: &Config) -> Result<(), Error> {
         self.inner.reconfigure(config)
     }

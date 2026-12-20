@@ -136,7 +136,8 @@ pub fn displays() -> Vec<Display> {
 // ------------------------------------------------------------------ shareable content
 
 /// What ScreenCaptureKit can capture now (`on_screen`: only windows on screen).
-fn content(on_screen: bool) -> Result<Retained<SCShareableContent>, Error> {
+/// (`desktop`: with the desktop's own windows, the icons' among them.)
+fn content(on_screen: bool, desktop: bool) -> Result<Retained<SCShareableContent>, Error> {
     let got = answer("the shareable content", |tx| {
         let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
             let got = match unsafe { Retained::retain(content) } {
@@ -149,7 +150,7 @@ fn content(on_screen: bool) -> Result<Retained<SCShareableContent>, Error> {
         });
         unsafe {
             SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-                true, on_screen, &block,
+                !desktop, on_screen, &block,
             )
         };
     })?;
@@ -194,7 +195,7 @@ fn window_of(window: &SCWindow) -> Window {
 }
 
 pub fn shareable() -> Result<Shareable, Error> {
-    let content = content(true)?;
+    let content = content(true, false)?;
     let windows = unsafe { content.windows() }.iter().map(|w| window_of(&w)).collect();
     let mut apps: Vec<App> =
         unsafe { content.applications() }.iter().map(|a| app_of(&a)).filter(|a| !a.bundle.is_empty()).collect();
@@ -343,12 +344,53 @@ fn overlap(a: CGRect, b: CGRect) -> f64 {
     w.max(0.0) * h.max(0.0)
 }
 
+/// Finder's desktop icons are one window at this level (`kCGDesktopIconWindowLevel`).
+const DESKTOP_ICON_LEVEL: isize = -2_147_483_603;
+/// The menu bar's window and its status items' (`kCGMainMenuWindowLevel`, `kCGStatusWindowLevel`).
+const MENU_BAR_LEVELS: [isize; 2] = [24, 25];
+/// The tallest a menu bar is (a notched display's is the tallest, ~38 points).
+const MENU_BAR_MAX_HEIGHT: f64 = 60.0;
+
+/// The windows a display capture leaves out: the desktop icons and the menu bar when asked, on
+/// the display `bounds` (global points), and Lightair's own when `own`.
+fn clutter(content: &SCShareableContent, bounds: CGRect, config: &Config) -> Vec<Retained<SCWindow>> {
+    unsafe { content.windows() }
+        .iter()
+        .filter(|w| unsafe {
+            let layer = w.windowLayer();
+            let frame = w.frame();
+            let owner = w.owningApplication();
+            let bundle = owner.as_ref().map(|a| a.bundleIdentifier().to_string());
+            let own = config.exclude_own && owner.as_ref().is_some_and(|a| a.processID() == own_pid());
+            let icons = config.hide_icons
+                && layer == DESKTOP_ICON_LEVEL
+                && bundle.as_deref() == Some("com.apple.finder")
+                && overlap(frame, bounds) > 0.0;
+            let strip = frame.size.height <= MENU_BAR_MAX_HEIGHT
+                && frame.origin.y <= bounds.origin.y + 1.0
+                && overlap(frame, bounds) > 0.0;
+            let menubar = config.hide_menubar && MENU_BAR_LEVELS.contains(&layer) && strip;
+            own || icons || menubar
+        })
+        .collect()
+}
+
 /// The content filter for a target.
-fn filter(target: &Target, exclude_own: bool) -> Result<Retained<SCContentFilter>, Error> {
+fn filter(target: &Target, config: &Config) -> Result<Retained<SCContentFilter>, Error> {
+    let exclude_own = config.exclude_own;
     match target {
         Target::Display(wanted) => {
-            let content = content(true)?;
+            let hide = config.hide_icons || config.hide_menubar;
+            let content = content(true, hide)?;
             let display = find_display(&content, wanted).ok_or_else(|| Error::NotFound(format!("display {wanted}")))?;
+            if hide {
+                // (windows can't be left out beside an app: Lightair's own go in the same list)
+                let windows = clutter(&content, unsafe { display.frame() }, config);
+                let windows = NSArray::from_retained_slice(&windows);
+                return Ok(unsafe {
+                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &windows)
+                });
+            }
             let own: Vec<Retained<SCRunningApplication>> = if exclude_own {
                 unsafe { content.applications() }.iter().filter(|a| unsafe { a.processID() } == own_pid()).collect()
             } else {
@@ -367,7 +409,7 @@ fn filter(target: &Target, exclude_own: bool) -> Result<Retained<SCContentFilter
         }
         Target::Window(id) => {
             // (every window, not only those on screen: one on another Space is still there)
-            let content = content(false)?;
+            let content = content(false, false)?;
             let window = unsafe { content.windows() }
                 .iter()
                 .find(|w| unsafe { w.windowID() } == *id)
@@ -375,7 +417,7 @@ fn filter(target: &Target, exclude_own: bool) -> Result<Retained<SCContentFilter
             Ok(unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) })
         }
         Target::App { bundle, display } => {
-            let content = content(true)?;
+            let content = content(true, false)?;
             let apps: Vec<Retained<SCRunningApplication>> = unsafe { content.applications() }
                 .iter()
                 .filter(|a| unsafe { a.bundleIdentifier() }.to_string() == *bundle)
@@ -424,13 +466,76 @@ fn filter(target: &Target, exclude_own: bool) -> Result<Retained<SCContentFilter
 }
 
 /// The filter's content at full resolution, in pixels.
-fn native_size(filter: &SCContentFilter) -> (u32, u32) {
+/// (`crop`: the strip at the top left out, in points.)
+fn native_size(filter: &SCContentFilter, crop: f64) -> (u32, u32) {
     let (rect, scale) = unsafe { (filter.contentRect(), filter.pointPixelScale() as f64) };
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    (((rect.size.width * scale).round() as u32).max(2), ((rect.size.height * scale).round() as u32).max(2))
+    (
+        ((rect.size.width * scale).round() as u32).max(2),
+        (((rect.size.height - crop).max(0.0) * scale).round() as u32).max(2),
+    )
 }
 
-fn configuration(config: &Config, size: (u32, u32)) -> Retained<SCStreamConfiguration> {
+/// The display a `Display` target names, as its id (empty: the main display).
+fn display_id(wanted: &str) -> Option<u32> {
+    if wanted.is_empty() {
+        return Some(unsafe { CGMainDisplayID() });
+    }
+    if let Ok(id) = wanted.parse::<u32>() {
+        return Some(id);
+    }
+    let mut ids = [0u32; 32];
+    let mut count = 0u32;
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
+        return None;
+    }
+    ids[..count as usize].iter().copied().find(|&id| display_uuid(id).eq_ignore_ascii_case(wanted))
+}
+
+/// The height in points of the notch's strip on a display (its safe area's top inset): 0
+/// without a notch. AppKit's screens answer from any thread.
+pub fn notch(wanted: &str) -> f64 {
+    let Some(id) = display_id(wanted) else { return 0.0 };
+    let Some(class) = AnyClass::get(c"NSScreen") else { return 0.0 };
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let screens: Option<Retained<NSArray<AnyObject>>> = msg_send![class, screens];
+        let Some(screens) = screens else { return 0.0 };
+        let key = super::ns("NSScreenNumber");
+        for screen in screens.iter() {
+            let description: Retained<NSDictionary<AnyObject, AnyObject>> = msg_send![&*screen, deviceDescription];
+            let number = description.objectForKey(&key).and_then(|n| n.downcast::<NSNumber>().ok());
+            if number.is_some_and(|n| n.unsignedIntValue() == id) {
+                let responds: bool = msg_send![&*screen, respondsToSelector: objc2::sel!(safeAreaInsets)];
+                if !responds {
+                    return 0.0;
+                }
+                let insets: objc2_foundation::NSEdgeInsets = msg_send![&*screen, safeAreaInsets];
+                return insets.top.max(0.0);
+            }
+        }
+        0.0
+    })
+}
+
+/// A display capture's crop below its notch, when asked for and the display has one: the part
+/// of the display to take, in points.
+fn notch_crop(target: &Target, config: &Config, filter: &SCContentFilter) -> Option<CGRect> {
+    let Target::Display(wanted) = target else { return None };
+    if !config.hide_notch {
+        return None;
+    }
+    let strip = notch(wanted);
+    if strip <= 0.0 {
+        return None;
+    }
+    let size = unsafe { filter.contentRect() }.size;
+    Some(CGRect {
+        origin: objc2_core_foundation::CGPoint { x: 0.0, y: strip },
+        size: objc2_core_foundation::CGSize { width: size.width, height: (size.height - strip).max(2.0) },
+    })
+}
+
+fn configuration(config: &Config, size: (u32, u32), crop: Option<CGRect>) -> Retained<SCStreamConfiguration> {
     unsafe {
         let c = SCStreamConfiguration::new();
         // even sizes: 4:2:0 formats need them, and encoders prefer them
@@ -462,6 +567,9 @@ fn configuration(config: &Config, size: (u32, u32)) -> Retained<SCStreamConfigur
                 c.setColorSpaceName(kCGColorSpaceExtendedLinearSRGB);
             }
         }
+        if let Some(crop) = crop {
+            c.setSourceRect(crop);
+        }
         c.setShowsCursor(config.cursor);
         c.setQueueDepth(config.queue_depth.clamp(3, 8) as isize);
         c.setScalesToFit(true);
@@ -477,6 +585,8 @@ pub struct Stream {
     _queue: DispatchRetained<DispatchQueue>,
     /// The size asked for (when the config gives none, the target's own when started).
     size: (u32, u32),
+    /// The part of a display taken (below its notch), in points.
+    crop: Option<CGRect>,
 }
 
 // ScreenCaptureKit's streams may be configured and stopped from any thread; the output's state
@@ -501,9 +611,10 @@ fn completion(what: &str, call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSErro
 
 impl Stream {
     pub fn start(target: &Target, config: &Config, sink: Box<dyn VideoSink>) -> Result<Stream, Error> {
-        let filter = filter(target, config.exclude_own)?;
-        let size = config.size.unwrap_or_else(|| native_size(&filter));
-        let configuration = configuration(config, size);
+        let filter = filter(target, config)?;
+        let crop = notch_crop(target, config, &filter);
+        let size = config.size.unwrap_or_else(|| native_size(&filter, crop.map_or(0.0, |c| c.origin.y)));
+        let configuration = configuration(config, size, crop);
         let output = Output::new(sink);
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
@@ -526,11 +637,11 @@ impl Stream {
         }
         .map_err(|e| Error::Failed(format!("the stream's output: {}", error_text(&e))))?;
         completion("starting the capture", |done| unsafe { stream.startCaptureWithCompletionHandler(Some(done)) })?;
-        Ok(Stream { stream, output, _queue: queue, size })
+        Ok(Stream { stream, output, _queue: queue, size, crop })
     }
 
     pub fn reconfigure(&self, config: &Config) -> Result<(), Error> {
-        let configuration = configuration(config, config.size.unwrap_or(self.size));
+        let configuration = configuration(config, config.size.unwrap_or(self.size), self.crop);
         completion("changing the capture", |done| unsafe {
             self.stream.updateConfiguration_completionHandler(&configuration, Some(done))
         })

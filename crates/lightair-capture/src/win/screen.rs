@@ -289,6 +289,11 @@ pub(crate) fn main_window_of(exe: &str) -> Option<Listed> {
         .max_by_key(|l| l.window.size.0 as u64 * l.window.size.1 as u64)
 }
 
+/// (Windows has no notch.)
+pub fn notch(_: &str) -> f64 {
+    0.0
+}
+
 pub fn shareable() -> Result<Shareable, Error> {
     let windows: Vec<Window> = top_windows().into_iter().map(|l| l.window).collect();
     let mut apps: Vec<App> = Vec::new();

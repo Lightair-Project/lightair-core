@@ -16,6 +16,10 @@ pub mod screen {
         Vec::new()
     }
 
+    pub fn notch(_: &str) -> f64 {
+        0.0
+    }
+
     pub fn shareable() -> Result<Shareable, Error> {
         Err(super::unsupported())
     }
