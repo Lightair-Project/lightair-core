@@ -338,3 +338,65 @@ impl crate::sequence::Project {
         }
     }
 }
+
+/// How the Media panel orders its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelSort {
+    /// As added.
+    #[default]
+    Added,
+    Name,
+    Rating,
+    Duration,
+}
+
+/// How the Media panel shows the project's media (E2-06), kept with the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelView {
+    /// The list (with details) instead of the grid.
+    pub list: bool,
+    /// Only clips rated at least this many stars (0: any).
+    pub min_rating: u8,
+    pub hide_rejected: bool,
+    pub sort: PanelSort,
+    /// What each row shows.
+    pub show_size_rate: bool,
+    pub show_codec: bool,
+    pub show_timecode: bool,
+    pub show_duration: bool,
+    pub show_rating: bool,
+    pub show_camera: bool,
+}
+
+impl Default for PanelView {
+    fn default() -> Self {
+        PanelView {
+            list: false,
+            min_rating: 0,
+            hide_rejected: false,
+            sort: PanelSort::Added,
+            show_size_rate: true,
+            show_codec: true,
+            show_timecode: true,
+            show_duration: true,
+            show_rating: true,
+            show_camera: false,
+        }
+    }
+}
+
+impl crate::sequence::Project {
+    pub fn panel_view(&self) -> PanelView {
+        self.extra.get("media_panel").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+
+    pub fn set_panel_view(&mut self, v: PanelView) {
+        if v == PanelView::default() {
+            self.extra.remove("media_panel");
+        } else if let Ok(j) = serde_json::to_value(v) {
+            self.extra.insert("media_panel".into(), j);
+        }
+    }
+}

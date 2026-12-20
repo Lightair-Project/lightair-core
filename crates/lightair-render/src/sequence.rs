@@ -3849,7 +3849,7 @@ impl Project {
         if !self.proxies {
             return Vec::new();
         }
-        self.media.iter().filter(|m| m.wants_proxy() && self.media_used(m.id) && m.proxy().is_none()).cloned().collect()
+        self.media.iter().filter(|m| m.wants_proxy() && (self.media_used(m.id) || m.proxy_choice().is_some()) && m.proxy().is_none()).cloned().collect()
     }
 
     /// The fonts any canvas's text names, each face once.

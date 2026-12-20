@@ -75,6 +75,7 @@ pub mod to_yuv;
 pub mod tracking;
 pub mod unreadable;
 pub mod variables;
+pub mod versions;
 // Android's zero-copy import's shaders (built everywhere but iOS, where nothing imports buffers: the
 // engine's tests check them on the desktop)
 #[cfg(not(target_os = "ios"))]
