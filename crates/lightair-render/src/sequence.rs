@@ -4009,6 +4009,8 @@ impl Project {
 
     /// The workspace's projects, the latest changed first.
     pub fn list(workspace: &Path) -> Vec<ProjectInfo> {
+        // (what's waiting to be written first, so the list is current)
+        flush_saves();
         let mut out: Vec<ProjectInfo> = std::fs::read_dir(Self::dir(workspace))
             .into_iter()
             .flatten()
@@ -4030,6 +4032,7 @@ impl Project {
     }
 
     pub fn load(workspace: &Path, id: Id) -> std::io::Result<Project> {
+        flush_saves();
         let mut p: Project =
             serde_json::from_slice(&std::fs::read(Self::path(workspace, id))?).map_err(std::io::Error::other)?;
         if p.canvases.is_empty() {
@@ -4082,9 +4085,100 @@ impl Project {
         std::fs::rename(tmp, path)
     }
 
+    /// [`Project::save`] off the caller's thread (the Editor saves after every change): the
+    /// project is stamped now, and a copy is written by one writer thread, which keeps only the
+    /// newest copy of each project waiting. [`flush_saves`] waits for what's waiting.
+    pub fn save_soon(&mut self, workspace: &Path) -> std::io::Result<()> {
+        if self.is_newer() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("“{}” was made by a newer Lightair: save it as a copy", self.name),
+            ));
+        }
+        self.version = PROJECT_VERSION;
+        self.modified_ms = now_ms();
+        saver::queue(Self::path(workspace, self.id), Self::dir(workspace), self.clone());
+        Ok(())
+    }
+
     /// Removes the project (its file; the media it uses stay).
     pub fn delete(workspace: &Path, id: Id) -> std::io::Result<()> {
         std::fs::remove_file(Self::path(workspace, id))
+    }
+}
+
+/// Waits until every project [`Project::save_soon`] was given is written (before quitting).
+pub fn flush_saves() {
+    saver::flush();
+}
+
+/// The projects' writer thread ([`Project::save_soon`]).
+mod saver {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use super::Project;
+
+    #[derive(Default)]
+    struct Queue {
+        /// By file: its folder and the newest copy.
+        waiting: HashMap<PathBuf, (PathBuf, Project)>,
+        /// The writer is writing.
+        busy: bool,
+    }
+
+    fn shared() -> &'static (Mutex<Queue>, Condvar) {
+        static Q: OnceLock<(Mutex<Queue>, Condvar)> = OnceLock::new();
+        Q.get_or_init(|| {
+            let _ = std::thread::Builder::new().name("lightair-project-saver".into()).spawn(write_loop);
+            (Mutex::new(Queue::default()), Condvar::new())
+        })
+    }
+
+    pub(super) fn queue(path: PathBuf, dir: PathBuf, project: Project) {
+        let (m, cv) = shared();
+        m.lock().unwrap_or_else(|e| e.into_inner()).waiting.insert(path, (dir, project));
+        cv.notify_all();
+    }
+
+    pub(super) fn flush() {
+        let (m, cv) = shared();
+        let mut q = m.lock().unwrap_or_else(|e| e.into_inner());
+        // (at most a few seconds: a stuck disk doesn't hold the quit forever)
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while (!q.waiting.is_empty() || q.busy) && std::time::Instant::now() < until {
+            q = cv.wait_timeout(q, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    fn write_loop() {
+        let (m, cv) = shared();
+        loop {
+            let batch: Vec<(PathBuf, (PathBuf, Project))> = {
+                let mut q = m.lock().unwrap_or_else(|e| e.into_inner());
+                while q.waiting.is_empty() {
+                    q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                q.busy = true;
+                q.waiting.drain().collect()
+            };
+            for (path, (dir, project)) in batch {
+                if let Err(e) = write(&path, &dir, &project) {
+                    tracing::warn!(%e, file = %path.display(), "a project couldn't be saved");
+                }
+            }
+            m.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+            cv.notify_all();
+        }
+    }
+
+    fn write(path: &std::path::Path, dir: &std::path::Path, project: &Project) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(project).map_err(std::io::Error::other)?)?;
+        std::fs::rename(tmp, path)
     }
 }
 
