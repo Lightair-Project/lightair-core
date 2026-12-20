@@ -14,8 +14,8 @@
 //! - [`variables`]: a project's variables filled into its clips (bindings, `{{ name }}` in
 //!   text); [`FrameSource`]: web compositions' pictures, from the desktop's browser.
 
-#[cfg(target_os = "android")]
 pub mod analysis;
+#[cfg(target_os = "android")]
 pub mod android;
 pub mod cam_background;
 pub mod clicks;
