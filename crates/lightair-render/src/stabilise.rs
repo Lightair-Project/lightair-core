@@ -171,13 +171,7 @@ impl CameraPath {
 /// Where the path of `media`'s stretch `range` (source ms) is kept: named by the file's content,
 /// so it's found again wherever the file goes.
 pub fn path_file(media: &Media, (from, to): (u64, u64)) -> PathBuf {
-    let name = crate::sequence::content_name(&media.path).unwrap_or_else(|| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        media.path.hash(&mut h);
-        format!("{:016x}", h.finish())
-    });
-    crate::sound::cache().join("stabilise").join(format!("{name}-{from}-{to}.path"))
+    crate::analysis::cache_file("stabilise", media, (from, to), ".path")
 }
 
 /// The frames of `media` from `from_ms` to `to_ms` studied, a step a frame (at the file's own

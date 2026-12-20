@@ -68,13 +68,7 @@ impl Scores {
 /// Where the scores of `media`'s stretch `range` (source ms) are kept, named by the file's
 /// content.
 pub fn scores_file(media: &Media, (from, to): (u64, u64)) -> PathBuf {
-    let name = crate::sequence::content_name(&media.path).unwrap_or_else(|| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        media.path.hash(&mut h);
-        format!("{:016x}", h.finish())
-    });
-    crate::sound::cache().join("scenes").join(format!("{name}-{from}-{to}.scores"))
+    crate::analysis::cache_file("scenes", media, (from, to), ".scores")
 }
 
 /// A frame as its luma histogram (normalised) and its edge map.

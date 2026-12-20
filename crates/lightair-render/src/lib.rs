@@ -15,6 +15,7 @@
 //!   text); [`FrameSource`]: web compositions' pictures, from the desktop's browser.
 
 #[cfg(target_os = "android")]
+pub mod analysis;
 pub mod android;
 pub mod cam_background;
 pub mod clicks;

@@ -184,13 +184,7 @@ impl Study {
 /// Where the study of `media`'s stretch `range` (source ms) of `subject` is kept: named by the
 /// file's content, so it's found again wherever the file goes.
 pub fn study_file(media: &Media, (from, to): (u64, u64), subject: &Subject) -> PathBuf {
-    let name = crate::sequence::content_name(&media.path).unwrap_or_else(|| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        media.path.hash(&mut h);
-        format!("{:016x}", h.finish())
-    });
-    crate::sound::cache().join("reframe").join(format!("{name}-{from}-{to}-{}.subject", subject.tag()))
+    crate::analysis::cache_file("reframe", media, (from, to), &format!("-{}.subject", subject.tag()))
 }
 
 /// Places a second a study makes.

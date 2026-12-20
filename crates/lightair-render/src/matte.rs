@@ -263,13 +263,7 @@ fn scale_rgba(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
 /// Where the mattes of `media`'s stretch `range` (source ms) are kept: named by the file's
 /// content, so they're found again wherever the file goes.
 pub fn file_for(media: &Media, (from, to): (u64, u64)) -> PathBuf {
-    let name = crate::sequence::content_name(&media.path).unwrap_or_else(|| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        media.path.hash(&mut h);
-        format!("{:016x}", h.finish())
-    });
-    crate::sound::cache().join("mattes").join(format!("{name}-{from}-{to}-2.matte"))
+    crate::analysis::cache_file("mattes", media, (from, to), "-2.matte")
 }
 
 /// The frames of `media` from `from_ms` to `to_ms` studied, a step a frame at the file's own
