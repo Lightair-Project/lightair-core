@@ -85,7 +85,7 @@ impl Workspace {
                     out.push(source);
                 }
                 if depth < DEEPEST
-                    && let Some(inner) = self.sources.get(&source).and_then(scene_of)
+                    && let Some(inner) = self.sources.get(&source).and_then(|s| scene_of(s))
                 {
                     todo.push((inner, depth + 1));
                 }
