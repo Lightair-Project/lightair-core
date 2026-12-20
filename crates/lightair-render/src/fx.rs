@@ -44,6 +44,16 @@ const FILES: &[(&str, &str)] = effect_files!(
     "wave",
 );
 
+/// Effects Lightair adds that have no .effect file (so none in the Live filter's module): their
+/// settings in order, with defaults. They're run from a clip's `effects` like the catalog's, and
+/// the Editor's Adjust tab holds their controls.
+const INTERNAL: &[(&str, &[(&str, f32)])] = &[
+    // an unsharp mask: amount 0..2, radius in pixels, only_edges (0 or 1)
+    ("sharpen", &[("amount", 0.6), ("radius", 1.0), ("only_edges", 0.0)]),
+    // strength, keep_detail, colour (noise) 0..1, over_time (0 or 1)
+    ("denoise", &[("strength", 0.5), ("keep_detail", 0.5), ("colour", 0.5), ("over_time", 1.0)]),
+];
+
 /// A uniform of an effect: its name, whether it's a colour, its default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Uniform {
@@ -54,6 +64,12 @@ pub struct Uniform {
 
 /// An effect's uniforms, in order (`u.p[0]`, `u.p[1]`, …).
 pub fn uniforms(name: &str) -> Vec<Uniform> {
+    if let Some((_, own)) = INTERNAL.iter().find(|(n, _)| *n == name) {
+        return own
+            .iter()
+            .map(|(k, d)| Uniform { name: k.to_string(), colour: false, default: [*d, 0.0, 0.0, 0.0] })
+            .collect();
+    }
     let Some((_, file)) = FILES.iter().find(|(n, _)| *n == name) else { return Vec::new() };
     file.lines()
         .filter_map(|l| {
@@ -230,6 +246,18 @@ struct Lut {
     table: Option<(wgpu::Texture, Cube)>,
 }
 
+/// What a denoise keeps from its last frame: its result, the one before, and when it was made.
+struct Temporal {
+    cur: wgpu::Texture,
+    prev: wgpu::Texture,
+    /// The clip's time (seconds) `cur` is for.
+    at: f32,
+    /// `cur` holds a result (not yet at the first frame, or after a jump).
+    valid: bool,
+    /// `prev` holds the result before `cur`.
+    prev_valid: bool,
+}
+
 /// The effects' pipelines, made as they're first used.
 pub struct Fx {
     device: wgpu::Device,
@@ -249,6 +277,8 @@ pub struct Fx {
     luts: HashMap<std::path::PathBuf, Lut>,
     /// "fx.custom": the shaders compiled, by file.
     customs: HashMap<std::path::PathBuf, Custom>,
+    /// "fx.denoise" over time: each layer's last results, by size and slot.
+    temporal: HashMap<((u32, u32), usize), Temporal>,
 }
 
 /// One effect to run: one of the catalog's (its passes and settings), or a table.
@@ -326,6 +356,7 @@ impl Fx {
             lut: None,
             luts: HashMap::new(),
             customs: HashMap::new(),
+            temporal: HashMap::new(),
         }
     }
 
@@ -581,7 +612,9 @@ impl Fx {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
                 })
             };
@@ -666,6 +699,42 @@ impl Fx {
                 None => input.create_view(&Default::default()),
                 Some(i) => targets[i].create_view(&Default::default()),
             };
+            // a denoise over time reads its last result (when this frame follows it closely),
+            // and keeps this one for the next
+            let temporal = name == "denoise" && n == 3 && values.get(3).is_some_and(|v| v[0] > 0.5);
+            let n = if name == "denoise" && !temporal { 2 } else { n };
+            let mut last: Option<(wgpu::Texture, Option<wgpu::Texture>)> = None;
+            if temporal {
+                let make = |this: &Self| {
+                    this.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("denoise state"),
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    })
+                };
+                if !self.temporal.contains_key(&(size, slot)) {
+                    let st = Temporal { cur: make(self), prev: make(self), at: 0.0, valid: false, prev_valid: false };
+                    self.temporal.insert((size, slot), st);
+                }
+                let st = self.temporal.get_mut(&(size, slot)).unwrap();
+                let dt = time - st.at;
+                if st.valid && dt.abs() < 1e-4 {
+                    // the same frame again: it reads what it read before
+                } else if st.valid && dt > 0.0 && dt <= 0.1 {
+                    std::mem::swap(&mut st.cur, &mut st.prev);
+                    st.prev_valid = true;
+                } else {
+                    st.prev_valid = false;
+                }
+                st.at = time;
+                st.valid = true;
+                last = Some((st.cur.clone(), st.prev_valid.then(|| st.prev.clone())));
+            }
             let mut image = current;
             for pass in 0..n {
                 let out = (0..3).find(|i| Some(*i) != image && Some(*i) != current).unwrap_or(0);
@@ -673,6 +742,9 @@ impl Fx {
                 let mut u = [0f32; 40];
                 u[0..4].copy_from_slice(&[size.0 as f32, size.1 as f32, 1.0 / size.0 as f32, 1.0 / size.1 as f32]);
                 u[4] = time;
+                if temporal && pass == 2 && last.as_ref().is_some_and(|l| l.1.is_some()) {
+                    u[5] = 1.0;
+                }
                 for (k, v) in values.iter().take(8).enumerate() {
                     u[8 + k * 4..12 + k * 4].copy_from_slice(v);
                 }
@@ -688,13 +760,20 @@ impl Fx {
                     None => input.create_view(&Default::default()),
                     Some(i) => targets[i].create_view(&Default::default()),
                 };
+                // (the over-time pass reads the last result where the source goes)
+                let prev_view = (temporal && pass == 2)
+                    .then(|| last.as_ref().and_then(|l| l.1.as_ref()).map(|t| t.create_view(&Default::default())))
+                    .flatten();
                 let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &self.layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&image_view) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&source_view) },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(prev_view.as_ref().unwrap_or(&source_view)),
+                        },
                         wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.linear) },
                         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.point) },
                     ],
@@ -724,6 +803,16 @@ impl Fx {
                     rp.set_pipeline(&pipeline);
                     rp.set_bind_group(0, &group, &[]);
                     rp.draw(0..3, 0..1);
+                }
+                if temporal
+                    && pass == 2
+                    && let Some((keep, _)) = &last
+                {
+                    encoder.copy_texture_to_texture(
+                        targets[out].as_image_copy(),
+                        keep.as_image_copy(),
+                        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    );
                 }
                 image = Some(out);
             }

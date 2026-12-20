@@ -450,3 +450,145 @@ fn fs_wave_0(v: VOut) -> @location(0) vec4<f32> {
     uv.y = uv.y + sin(uv.x * f * 0.7 + t * 0.8) * amount * 0.012;
     return img(uv);
 }
+
+// ---------------------------------------------------------------------------------------------
+// sharpen (no .effect file: Lightair's own, see fx.rs INTERNAL): an unsharp mask on brightness.
+// p0 amount, p1 radius (px), p2 only_edges
+
+fn sharpen_blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
+    let sigma = max(u.p[1].x, 0.3);
+    let taps = min(i32(ceil(sigma * 2.5)), 10);
+    var sum = img(uv);
+    var wsum = 1.0;
+    for (var i = 1; i <= taps; i++) {
+        let w = exp(-f32(i * i) / (2.0 * sigma * sigma));
+        let o = dir * u.texel * f32(i);
+        sum += (img(uv + o) + img(uv - o)) * w;
+        wsum += 2.0 * w;
+    }
+    return sum / wsum;
+}
+
+@fragment
+fn fs_sharpen_0(v: VOut) -> @location(0) vec4<f32> {
+    return sharpen_blur(v.uv, vec2<f32>(1.0, 0.0));
+}
+
+@fragment
+fn fs_sharpen_1(v: VOut) -> @location(0) vec4<f32> {
+    return sharpen_blur(v.uv, vec2<f32>(0.0, 1.0));
+}
+
+@fragment
+fn fs_sharpen_2(v: VOut) -> @location(0) vec4<f32> {
+    let c = src(v.uv);
+    let b = img(v.uv);
+    let d = luma(c.rgb) - luma(b.rgb);
+    var k = u.p[0].x;
+    if (u.p[2].x > 0.5) {
+        // smooth areas keep their noise out of it: only real edges are lifted
+        k = k * smoothstep(0.012, 0.06, abs(d));
+    }
+    return vec4<f32>(clamp(c.rgb + vec3<f32>(d * k), vec3<f32>(0.0), vec3<f32>(c.a)), c.a);
+}
+
+// ---------------------------------------------------------------------------------------------
+// denoise (Lightair's own): pass 0 a non-local-means filter (patches of five pixels over a 5×5
+// search), pass 1 the colour noise (chroma smoothed where the brightness agrees), pass 2 over
+// time (the previous result blended where nothing moved; `source` is that previous result).
+// p0 strength, p1 keep_detail, p2 colour, p3 over_time. clock.y: there is a previous result.
+
+@fragment
+fn fs_denoise_0(v: VOut) -> @location(0) vec4<f32> {
+    let strength = u.p[0].x;
+    let c0 = img(v.uv);
+    if (strength <= 0.0) {
+        return c0;
+    }
+    let h = (0.015 + 0.09 * strength) * mix(1.3, 0.7, u.p[1].x);
+    let ih = 1.0 / (h * h * 15.0);
+    let tx = u.texel;
+    let n1 = img(v.uv + vec2<f32>(tx.x, 0.0)).rgb;
+    let n2 = img(v.uv - vec2<f32>(tx.x, 0.0)).rgb;
+    let n3 = img(v.uv + vec2<f32>(0.0, tx.y)).rgb;
+    let n4 = img(v.uv - vec2<f32>(0.0, tx.y)).rgb;
+    var sum = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var dy = -2; dy <= 2; dy++) {
+        for (var dx = -2; dx <= 2; dx++) {
+            let q = v.uv + vec2<f32>(f32(dx), f32(dy)) * tx;
+            let q0 = img(q).rgb;
+            let d0 = q0 - c0.rgb;
+            let d1 = img(q + vec2<f32>(tx.x, 0.0)).rgb - n1;
+            let d2 = img(q - vec2<f32>(tx.x, 0.0)).rgb - n2;
+            let d3 = img(q + vec2<f32>(0.0, tx.y)).rgb - n3;
+            let d4 = img(q - vec2<f32>(0.0, tx.y)).rgb - n4;
+            let d = dot(d0, d0) + dot(d1, d1) + dot(d2, d2) + dot(d3, d3) + dot(d4, d4);
+            let w = exp(-d * ih);
+            sum += q0 * w;
+            wsum += w;
+        }
+    }
+    let filtered = sum / wsum;
+    // keeping detail lets a little of the original back
+    return vec4<f32>(mix(filtered, c0.rgb, u.p[1].x * 0.3), c0.a);
+}
+
+@fragment
+fn fs_denoise_1(v: VOut) -> @location(0) vec4<f32> {
+    let c = img(v.uv);
+    let colour = u.p[2].x;
+    if (colour <= 0.0) {
+        return c;
+    }
+    let y = luma(c.rgb);
+    var cb = c.b - y;
+    var cr = c.r - y;
+    var sb = cb;
+    var sr = cr;
+    var ws = 1.0;
+    let step = (1.0 + colour * 3.0) * u.texel;
+    for (var dy = -2; dy <= 2; dy++) {
+        for (var dx = -2; dx <= 2; dx++) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            let q = img(v.uv + vec2<f32>(f32(dx), f32(dy)) * step).rgb;
+            let yq = luma(q);
+            let w = exp(-(yq - y) * (yq - y) * 400.0) * exp(-f32(dx * dx + dy * dy) * 0.12);
+            sb += (q.b - yq) * w;
+            sr += (q.r - yq) * w;
+            ws += w;
+        }
+    }
+    let k = min(colour * 1.5, 1.0);
+    cb = mix(cb, sb / ws, k);
+    cr = mix(cr, sr / ws, k);
+    let r = y + cr;
+    let b = y + cb;
+    let g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
+    return vec4<f32>(vec3<f32>(r, g, b), c.a);
+}
+
+@fragment
+fn fs_denoise_2(v: VOut) -> @location(0) vec4<f32> {
+    let cur = img(v.uv);
+    if (u.clock.y < 0.5) {
+        return cur;
+    }
+    let prev = src(v.uv);
+    // how far this pixel moved or changed, looked at over a small neighbourhood so the
+    // remaining noise doesn't read as motion
+    var diff = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let o = vec2<f32>(f32(dx), f32(dy)) * u.texel * 1.5;
+            diff += abs(luma(img(v.uv + o).rgb) - luma(src(v.uv + o).rgb));
+        }
+    }
+    diff = diff / 9.0;
+    let m0 = 0.015 + 0.05 * u.p[0].x;
+    let still = 1.0 - smoothstep(m0, m0 + 0.07, diff);
+    let k = (0.5 + 0.35 * u.p[0].x) * still;
+    return vec4<f32>(mix(cur.rgb, prev.rgb, k), cur.a);
+}
