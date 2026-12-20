@@ -414,6 +414,10 @@ pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
     {
         return Vec::new();
     }
+    // the language the canvas plays, where the medium is dubbed into it (crate::dub)
+    if let Some(file) = seq.seq.language.as_deref().and_then(|l| crate::dub::Dubs::file(m, l)) {
+        return vec![(file, None)];
+    }
     // a take's stems: files of their own
     if !m.audio.is_empty() && m.audio.iter().any(|f| *f != m.path) {
         return m.audio.iter().map(|f| (f.clone(), None)).collect();

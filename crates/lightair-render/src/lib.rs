@@ -21,6 +21,7 @@ pub mod cam_background;
 pub mod clicks;
 pub mod compose;
 pub mod convert;
+pub mod dub;
 pub mod duck;
 pub use compose::{SharedGpu, set_backends, shared_gpu};
 pub mod edit;

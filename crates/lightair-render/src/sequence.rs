@@ -1658,6 +1658,10 @@ pub struct Sequence {
     /// Where its export goes once made: YouTube, and what the video says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube: Option<crate::publish::YouTube>,
+    /// The language the canvas plays and exports (a dub's code, `crate::dub`); none: the
+    /// original speech.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// What fills the frame behind the pictures where they don't cover it (a picture fitted
     /// into another shape; Lightair Editor's ED-18). `None`: black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2241,6 +2245,7 @@ impl Sequence {
             layouts: Vec::new(),
             export: None,
             youtube: None,
+            language: None,
             background: None,
             safe_area: None,
             master_db: 0.0,

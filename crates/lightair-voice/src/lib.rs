@@ -17,6 +17,7 @@ pub mod filter;
 mod gemini;
 pub mod hear;
 pub mod transcribe;
+pub mod eleven;
 mod net;
 mod system;
 mod worker;
