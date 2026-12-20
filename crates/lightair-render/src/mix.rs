@@ -226,6 +226,8 @@ struct Part {
 struct PartSpec {
     feed: FeedSpec,
     clip: Clip,
+    /// Its cross-fades over transitions (equal-power, so the middle keeps its loudness).
+    xfade: XFade,
     ducked: bool,
     /// Its track (its strip: [`TrackSpec`]).
     track: Id,
@@ -267,8 +269,9 @@ impl Recipe {
         for (t, c) in sound::sounding(seq) {
             let c: &Clip = &c;
             // (its track's sound held back by its sync offset)
-            let mut clip = across_cuts(seq, c);
+            let (mut clip, mut xfade) = across_cuts(seq, c);
             clip.start_ms += t.sync();
+            xfade.shift(t.sync());
             if !tracks.iter().any(|s: &TrackSpec| s.id == t.id) {
                 tracks.push(TrackSpec {
                     id: t.id,
@@ -279,7 +282,7 @@ impl Recipe {
                     effects: t.audio_effects.iter().filter(|e| e.on).cloned().collect(),
                 });
             }
-            let spec = |feed| PartSpec { feed, clip: clip.clone(), ducked: c.duck, track: t.id, outer: None };
+            let spec = |feed| PartSpec { feed, clip: clip.clone(), xfade, ducked: c.duck, track: t.id, outer: None };
             // a compound clip: its compound's own mix, read as a source
             if let Some(id) = c.compound {
                 if let Some(r) = seq.nested(id).filter(|_| depth < 8).and_then(|n| Self::of_at(n, rate, depth + 1)) {
@@ -299,7 +302,9 @@ impl Recipe {
             }
         }
         // a transition's whoosh, centred on it
-        for v in seq.seq.tracks.iter().filter(|t| t.kind == crate::sequence::TrackKind::Video).flat_map(|t| t.clips.iter()) {
+        for v in
+            seq.seq.tracks.iter().filter(|t| t.kind == crate::sequence::TrackKind::Video).flat_map(|t| t.clips.iter())
+        {
             let Some(tn) = v.transition.filter(|_| seq.before(v.id).is_some()) else { continue };
             let Some(m) = tn.sound.whoosh.and_then(|w| seq.media(w)) else { continue };
             let (s0, e0) = tn.window(v.start_ms);
@@ -307,9 +312,23 @@ impl Recipe {
             let at = (s0 + (e0 - s0) / 2).saturating_sub(len / 2);
             let whoosh = Clip::new(m.id, at, len);
             if !tracks.iter().any(|s| s.id == v.id) {
-                tracks.push(TrackSpec { id: v.id, trim: 1.0, mono: false, gain: 1.0, pan: (1.0, 1.0), effects: Vec::new() });
+                tracks.push(TrackSpec {
+                    id: v.id,
+                    trim: 1.0,
+                    mono: false,
+                    gain: 1.0,
+                    pan: (1.0, 1.0),
+                    effects: Vec::new(),
+                });
             }
-            parts.push(PartSpec { feed: FeedSpec::File((m.path.clone(), None)), clip: whoosh, ducked: false, track: v.id, outer: None });
+            parts.push(PartSpec {
+                feed: FeedSpec::File((m.path.clone(), None)),
+                clip: whoosh,
+                xfade: XFade::default(),
+                ducked: false,
+                track: v.id,
+                outer: None,
+            });
         }
         let clicks = if depth == 0 { crate::clicks::clicks_of(seq) } else { Vec::new() };
         (!parts.is_empty() || !clicks.is_empty()).then(|| Recipe {
@@ -380,7 +399,8 @@ impl Mix {
             .tracks
             .into_iter()
             .map(|spec| {
-                let of: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.spec.track == spec.id).map(|(i, _)| i).collect();
+                let of: Vec<usize> =
+                    parts.iter().enumerate().filter(|(_, p)| p.spec.track == spec.id).map(|(i, _)| i).collect();
                 Stage::new(spec, of, r.rate, played)
             })
             .collect();
@@ -603,7 +623,9 @@ impl Mix {
             if t_ms != at_ms {
                 at_ms = t_ms;
                 // (a composition's sound: under its clip's level too)
-                let gain_at = |t: u64| c.gain_at(t) * p.spec.outer.as_ref().map_or(1.0, |o| o.gain_at(t));
+                let gain_at = |t: u64| {
+                    c.gain_at(t) * p.spec.xfade.gain_at(t) * p.spec.outer.as_ref().map_or(1.0, |o| o.gain_at(t))
+                };
                 g_now = gain_at(t_ms);
                 g_next = gain_at((t_ms + 1).min(end));
             }
@@ -1084,10 +1106,34 @@ fn stretched(s: &[f32], source_at: f64, u: f64, g0: i64, starts: &[f64], rate: f
 /// at a cut with a transition, on the clip's own picture or its linked picture's, the sound
 /// either side cross-fades over the transition's stretch, and a J cut brings the next clip's
 /// sound in early (an L cut lets the clip before run on) by the transition's offset.
-fn across_cuts(seq: SeqRef<'_>, c: &Clip) -> Clip {
+/// A sound's cross-fades over transitions (timeline ms): faded in over one stretch and out over
+/// another, equal-power (sine and cosine), so two sounds cross-fading hold their loudness.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct XFade {
+    fade_in: Option<(u64, u64)>,
+    fade_out: Option<(u64, u64)>,
+}
+
+impl XFade {
+    fn shift(&mut self, ms: u64) {
+        for w in [&mut self.fade_in, &mut self.fade_out].into_iter().flatten() {
+            *w = (w.0 + ms, w.1 + ms);
+        }
+    }
+
+    fn gain_at(&self, t: u64) -> f32 {
+        let k = |(s, e): (u64, u64)| ((t.saturating_sub(s)) as f32 / (e - s).max(1) as f32).clamp(0.0, 1.0);
+        let q = std::f32::consts::FRAC_PI_2;
+        self.fade_in.map_or(1.0, |w| (k(w) * q).sin()) * self.fade_out.map_or(1.0, |w| (k(w) * q).cos())
+    }
+}
+
+fn across_cuts(seq: SeqRef<'_>, c: &Clip) -> (Clip, XFade) {
     let mut out = c.clone();
+    let mut xfade = XFade::default();
     let same = |a: &Clip, b: &Clip| a.id == b.id || (a.link.is_some() && a.link == b.link);
-    let pictures = || seq.seq.tracks.iter().filter(|t| t.kind == crate::sequence::TrackKind::Video).flat_map(|t| t.clips.iter());
+    let pictures =
+        || seq.seq.tracks.iter().filter(|t| t.kind == crate::sequence::TrackKind::Video).flat_map(|t| t.clips.iter());
     let grow_end = |out: &mut Clip, ms: u64| {
         out.out_ms += (ms as f64 * out.speed as f64).round() as u64;
     };
@@ -1127,7 +1173,7 @@ fn across_cuts(seq: SeqRef<'_>, c: &Clip) -> Clip {
                 let early = v.start_ms.saturating_sub(s0);
                 shift_start(&mut out, -(early as i64));
                 // over what it overlaps (all of the transition when there's room before it)
-                out.fade_in_ms = out.fade_in_ms.max(e0.saturating_sub(out.start_ms));
+                xfade.fade_in = Some((out.start_ms, e0.max(out.start_ms + 1)));
             }
         }
         // it's the clip before the cut
@@ -1135,13 +1181,14 @@ fn across_cuts(seq: SeqRef<'_>, c: &Clip) -> Clip {
             if off > 0 {
                 grow_end(&mut out, off as u64);
             } else if off < 0 {
-                out.out_ms = out.out_ms.saturating_sub(((-off) as f64 * out.speed as f64).round() as u64).max(out.in_ms + 1);
+                out.out_ms =
+                    out.out_ms.saturating_sub(((-off) as f64 * out.speed as f64).round() as u64).max(out.in_ms + 1);
             }
             if tn.sound.crossfade {
                 grow_end(&mut out, e0.saturating_sub(v.start_ms));
-                out.fade_out_ms = out.fade_out_ms.max(e0 - s0);
+                xfade.fade_out = Some((s0, e0.max(s0 + 1)));
             }
         }
     }
-    out
+    (out, xfade)
 }
