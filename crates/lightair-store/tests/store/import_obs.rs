@@ -27,8 +27,41 @@ fn scenes_inputs_and_order() {
     assert_eq!(cam.settings["device"], "cam-1");
     let bg = p.sources.values().find(|i| i.name == "Backdrop").unwrap();
     assert_eq!(bg.kind, "color_source_v3", "versioned id wins");
-    // The nested scene item in Break is skipped.
-    assert_eq!(p.scenes.iter().find(|s| s.name == "Break").unwrap().objects.len(), 1);
+}
+
+#[test]
+fn a_nested_scene_comes_in_as_a_scene_shown_inside_the_other() {
+    let (p, report) = imported();
+    let live = p.scenes.iter().find(|s| s.name == "Live").unwrap();
+    let brk = p.scenes.iter().find(|s| s.name == "Break").unwrap();
+    let objects: Vec<_> = brk.objects.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(objects, ["Backdrop", "Live"], "the nested scene item is kept, in order");
+    let shown = p.sources[&brk.objects[1].source.expect("a scene object shows a source")].clone();
+    assert_eq!(lightair_model::nested::scene_of(&shown), Some(live.id), "it shows the Live scene: {shown:?}");
+    assert!(!report.attention.iter().any(|s| s.contains("nested")), "nothing reported as dropped: {report:#?}");
+}
+
+#[test]
+fn a_group_comes_in_as_a_group_holding_its_items() {
+    let json = r#"{"name": "G", "scene_order": [{"name": "Main"}], "sources": [
+        {"id": "color_source", "versioned_id": "color_source_v3", "name": "Fill", "uuid": "c",
+         "settings": {"color": 4278190335, "width": 100, "height": 100}},
+        {"id": "group", "versioned_id": "group", "name": "Pair", "uuid": "grp", "settings": {"items": [
+          {"name": "Fill", "source_uuid": "c", "align": 5, "pos": {"x": 10, "y": 20}, "scale": {"x": 1, "y": 1}}
+        ]}},
+        {"id": "scene", "versioned_id": "scene", "name": "Main", "uuid": "main", "settings": {"items": [
+          {"name": "Pair", "source_uuid": "grp", "align": 5, "pos": {"x": 300, "y": 400}, "scale": {"x": 1, "y": 1}}
+        ]}}]}"#;
+    let mut doc = Document::new(Workspace::new("Mine"));
+    let (cmd, report) = import_obs_collection(json, doc.workspace()).unwrap();
+    doc.apply(&cmd).unwrap();
+    let main = doc.workspace().scenes.iter().find(|s| s.name == "Main").unwrap();
+    let group = main.objects.iter().find(|o| o.name == "Pair").expect("the group is an object");
+    assert!(group.source.is_none(), "a group holds items and shows no source itself");
+    assert_eq!(group.parent, None);
+    let fill = main.objects.iter().find(|o| o.name == "Fill").expect("its item comes in too");
+    assert_eq!(fill.parent, Some(group.id), "the item sits inside the group");
+    assert!(!report.attention.iter().any(|s| s.contains("skipped")), "{report:#?}");
 }
 
 #[test]
@@ -129,7 +162,7 @@ fn the_report_names_what_was_replaced_or_needs_a_look() {
     let (_, report) = imported();
     assert_eq!(report.replaced.len(), 1, "Dewy → Effects: {report:#?}");
     assert!(report.attention.iter().any(|s| s.contains("Background removal")), "{report:#?}");
-    assert!(report.attention.iter().any(|s| s.contains("nested")), "{report:#?}");
+    assert!(!report.attention.iter().any(|s| s.contains("nested") || s.contains("skipped")), "{report:#?}");
     assert!(report.attention.iter().any(|s| s.contains("Logo") && s.contains("estimated")), "{report:#?}");
 }
 

@@ -105,8 +105,10 @@ fn a_callback_over_its_budget_is_stopped_and_running_over_again_suspends_the_scr
     assert!(first.contains("too long"), "{first}");
     assert_eq!(s.state(), State::Running, "one overrun only stops that callback");
     assert!(s.command("spin").is_err());
-    assert!(matches!(s.state(), State::Suspended(_)), "a second overrun within a minute suspends it: {:?}", s.state());
+    // The script's thread answers a callback before it records the overrun; a later command is
+    // handled after that, so asking for one first makes the state below settled, not a race.
     assert!(s.command("ok").is_err(), "a suspended script runs nothing more");
+    assert!(matches!(s.state(), State::Suspended(_)), "a second overrun within a minute suspends it: {:?}", s.state());
 }
 
 #[test]
