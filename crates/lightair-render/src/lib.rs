@@ -43,6 +43,7 @@ pub mod motion_blur;
 pub mod multicam;
 pub mod native;
 pub mod pointer;
+pub mod reframe;
 #[cfg(feature = "export")]
 pub mod proxy;
 pub mod scene;

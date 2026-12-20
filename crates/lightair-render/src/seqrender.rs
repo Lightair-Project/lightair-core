@@ -990,6 +990,46 @@ impl SequenceRenderer {
         out
     }
 
+    /// Where a clip whose frame follows its subject is drawn at `t` (`placed`: its centre and
+    /// size as its transform puts them): the picture covering the frame, moved under it so the
+    /// subject is in view ([`crate::reframe`]). Its transform's scale, when larger, stays. A
+    /// take follows its pointer, its screen filling the frame.
+    fn reframed(
+        &self,
+        clip: &Clip,
+        media: Option<&Media>,
+        placed: ((f32, f32), (f32, f32)),
+        t: u64,
+    ) -> ((f32, f32), (f32, f32)) {
+        let (center, mut draw) = placed;
+        let (Some(r), Some(m)) = (clip.reframe.as_ref(), media) else { return placed };
+        let Some((at, screen)) = crate::reframe::follow_at(clip, m, clip.source_held(t)) else { return placed };
+        let frame = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        if screen {
+            // the pointer is on the take's screen: its card in the take's picture
+            let ((l, top, right, bottom), _) = self.take_card(m).unwrap_or_else(|| {
+                let aspect = if m.width > 0 && m.height > 0 { m.width as f32 / m.height as f32 } else { frame.0 / frame.1 };
+                let (x, y, bw, bh) = fit(aspect, 0.0, 0.0, frame.0, frame.1);
+                ((x / frame.0, y / frame.1, (frame.0 - x - bw) / frame.0, (frame.1 - y - bh) / frame.1), 0.0)
+            });
+            let (cw, ch) = ((1.0 - l - right).max(0.05), (1.0 - top - bottom).max(0.05));
+            let k = (1.0 / cw).max(1.0 / ch);
+            draw = (frame.0 * clip.transform.scale.max(k), frame.1 * clip.transform.scale.max(k));
+            // the screen's card is what must cover the frame, and the pointer's place is on it
+            let card_c = (center.0 + (l - right) / 2.0 * draw.0, center.1 + (top - bottom) / 2.0 * draw.1);
+            let card = (draw.0 * cw, draw.1 * ch);
+            let o = crate::reframe::offset(at, card_c, card, frame, 0.5);
+            return ((center.0 + o.0, center.1 + o.1), draw);
+        } else if m.width > 0 && m.height > 0 {
+            let aspect = m.width as f32 / m.height as f32;
+            let (_, _, bw, bh) = crate::compose::fit(aspect, 0.0, 0.0, frame.0, frame.1);
+            let k = clip.transform.scale.max(crate::reframe::cover(aspect, frame));
+            draw = (bw * k, bh * k);
+        }
+        let o = crate::reframe::offset(at, center, draw, frame, r.headroom);
+        ((center.0 + o.0, center.1 + o.1), draw)
+    }
+
     /// One clip as a layer at `t`, with its animations, shifted by a transition.
     fn layer_of(&mut self, clip: &Clip, t: u64, sh: Shift, out: &mut Vec<Pic>) {
         let track = self.seq.find(clip.id).map(|(i, _)| self.seq.tracks[i].clone());
@@ -1003,6 +1043,7 @@ impl SequenceRenderer {
         };
         let made = clip.content.as_ref().map(|_| size);
         let (center, draw) = self.placement(clip, media.as_ref(), made, t);
+        let (center, draw) = self.reframed(clip, media.as_ref(), (center, draw), t);
         // its animation and the transition's move, on top of where it is
         let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
         let m = clip.motion_at(t);

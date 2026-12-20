@@ -774,6 +774,10 @@ pub struct Clip {
     /// Camera shake taken out (a video clip): its settings, and the stretch studied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilise: Option<crate::stabilise::Stabilise>,
+    /// Its frame follows its subject (a canvas copied to another shape, docs/plans/auto-reframe.md):
+    /// the picture, filling the frame, moves under it so the subject stays in view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframe: Option<crate::reframe::Reframe>,
     /// What it is in a take: its camera or its screen (the layouts track arranges them; the
     /// camera never zooms with the zoom track). A studio_take's screen is its screen unsaid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1275,6 +1279,7 @@ impl Clip {
             words: Vec::new(),
             highlight: Default::default(),
             stabilise: None,
+            reframe: None,
             role: None,
             extra: Default::default(),
         }
@@ -3211,6 +3216,81 @@ impl Sequence {
     }
 }
 
+impl Sequence {
+    /// A clip's picture fitted whole in the frame, filling it, or filling it and following its
+    /// subject (its settings; its `analysed` is the caller's to keep).
+    pub fn reframe_clip(&mut self, media: &[Media], clip: Id, how: ReframeHow) {
+        let frame = (self.size.0 as f32, self.size.1 as f32);
+        let Some(c) = self.clip_mut(clip) else { return };
+        let picture = media_of(media, c.media).filter(|m| m.studio_take.is_none() && m.height > 0);
+        let fill = picture.map_or(1.0, |m| crate::reframe::cover(m.width as f32 / m.height as f32, frame));
+        match how {
+            ReframeHow::Fit => {
+                c.reframe = None;
+                c.transform.scale = 1.0;
+            }
+            ReframeHow::Fill => {
+                c.reframe = None;
+                c.transform.scale = fill;
+            }
+            ReframeHow::Follow(r) => {
+                c.reframe = Some(r);
+                c.transform.scale = c.transform.scale.max(fill);
+            }
+        }
+        c.transform.x = 0.0;
+        c.transform.y = 0.0;
+        c.keyframes.clear();
+        for p in ["x", "y", "scale"] {
+            c.anim.remove(p);
+        }
+    }
+
+    /// Bakes what a followed clip's frame does into position keys (every `step_ms`), so it can
+    /// be adjusted by hand; the clip follows no more. False when it isn't followed, isn't
+    /// studied, or follows a pointer (a take's screen).
+    pub fn bake_reframe(&mut self, media: &[Media], clip: Id, step_ms: u64) -> bool {
+        let frame = (self.size.0 as f32, self.size.1 as f32);
+        let Some(c) = self.clip(clip).cloned() else { return false };
+        let Some(r) = c.reframe else { return false };
+        let Some(m) = media_of(media, c.media).cloned() else { return false };
+        let Some(plan) = crate::reframe::plan_for(&c, &m) else { return false };
+        if plan.screen || m.height == 0 {
+            return false;
+        }
+        let aspect = m.width as f32 / m.height as f32;
+        let (_, _, bw, bh) = crate::compose::fit(aspect, 0.0, 0.0, frame.0, frame.1);
+        let scale = c.transform.scale.max(crate::reframe::cover(aspect, frame));
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for (src, at) in plan.sample(c.in_ms, c.out_ms, step_ms) {
+            let ms = c.rel_of(src.saturating_sub(c.in_ms) as f64).round() as u64;
+            let o = crate::reframe::offset(
+                at,
+                (frame.0 / 2.0 + c.transform.x, frame.1 / 2.0 + c.transform.y),
+                (bw * scale, bh * scale),
+                frame,
+                r.headroom,
+            );
+            xs.push(crate::keys::Key::new(ms, c.transform.x + o.0));
+            ys.push(crate::keys::Key::new(ms, c.transform.y + o.1));
+        }
+        let Some(c) = self.clip_mut(clip) else { return false };
+        c.reframe = None;
+        c.transform.scale = scale;
+        c.anim.insert("x".into(), xs);
+        c.anim.insert("y".into(), ys);
+        true
+    }
+}
+
+/// How [`Sequence::reframe_clip`] places a picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReframeHow {
+    Fit,
+    Fill,
+    Follow(crate::reframe::Reframe),
+}
+
 /// The project format's version: 2 has canvases (a project's media shared by its canvases,
 /// each with its own sequence); 3 has web compositions, variables and bindings.
 pub const PROJECT_VERSION: u32 = 3;
@@ -3543,6 +3623,32 @@ impl Project {
         let id = c.id;
         self.canvases.insert(at + 1, c);
         Some(id)
+    }
+
+    /// As [`Project::copy_canvas`] at another shape, each picture's frame following its subject
+    /// (`reframe`: the clips' pictures fill the new frame, and are studied afterwards: their
+    /// `analysed` is empty until then). The ids of the clips that follow come back with the
+    /// canvas's.
+    pub fn copy_canvas_following(
+        &mut self,
+        from: Id,
+        size: (u32, u32),
+        reframe: crate::reframe::Reframe,
+        name: Option<&str>,
+    ) -> Option<(Id, Vec<Id>)> {
+        let id = self.copy_canvas(from, size, Refit::Fill, name)?;
+        let media = self.media.clone();
+        let c = self.canvas_mut(id)?;
+        let mut followed = Vec::new();
+        for t in c.sequence.tracks.iter_mut().filter(|t| t.kind == TrackKind::Video) {
+            for clip in &mut t.clips {
+                if crate::reframe::followable(clip, media_of(&media, clip.media)) {
+                    clip.reframe = Some(reframe);
+                    followed.push(clip.id);
+                }
+            }
+        }
+        Some((id, followed))
     }
 
     /// Renames a canvas (an empty name is refused).
