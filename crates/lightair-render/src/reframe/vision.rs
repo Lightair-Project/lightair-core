@@ -342,7 +342,7 @@ pub fn foreground_instances(rgba: &[u8], width: usize, height: usize) -> Vec<(Ve
         return Vec::new();
     };
     let mut bgra = vec![0u8; width * height * 4];
-    for (d, s) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+    for (d, s) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
     }
     let mut pb: *mut CVBuffer = std::ptr::null_mut();
