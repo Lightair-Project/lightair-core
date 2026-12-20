@@ -2,11 +2,18 @@
 //! export's, the loudness meter's and the captions'), as samples for any stretch of time. Each
 //! sounding clip's piece of its sources (run through its chain, voice clean-up and effects, in
 //! place of the source when that's been made), sped with its pitch kept, shaped by its volume
-//! keys and fades (straight between milliseconds, so they move sample by sample), through its
-//! track's fader and pan, placed where it starts to the sample; the parts summed as they are
-//! (nothing scaled by how many play at once, so nothing jumps when one ends); music turned down
-//! under the voices by the ducking curve; the master fader; and, for an export, brought to a
-//! loudness with a limiter holding its peaks ([`Mix::normalize_to`], [`crate::sound::out`]).
+//! keys and fades (straight between milliseconds, so they move sample by sample), placed where it
+//! starts to the sample; the parts summed per track as they are (nothing scaled by how many play
+//! at once, so nothing jumps when one ends), music turned down under the voices by the ducking
+//! curve; then each track through its strip as Live's mixer runs one (trim and polarity, mono,
+//! its effects on the whole track, fader and pan: [`Stage`]); the master fader; and, for an
+//! export, brought to a loudness with a limiter holding its peaks ([`Mix::normalize_to`],
+//! [`crate::sound::out`]).
+//!
+//! A track's effects run on a stream: they keep their state from one render to the next when the
+//! renders follow on (the player, an export), and start fresh a second before when a render
+//! jumps (a seek), so a compressor, a reverb or a plugin hears the track as one piece, as it does
+//! live. A track with no effects is worked out sample by sample, the same for any stretch.
 //!
 //! Ducking is a gain curve worked out ahead of time ([`crate::duck`]): the music goes down by
 //! the sequence's amount from the attack before each stretch of speech (so it's down when the
@@ -220,13 +227,8 @@ struct PartSpec {
     feed: FeedSpec,
     clip: Clip,
     ducked: bool,
-    /// Its track, the track's fader (a factor) and its pan (left and right gains).
+    /// Its track (its strip: [`TrackSpec`]).
     track: Id,
-    gain: f32,
-    pan: (f32, f32),
-    /// The track's trim (a factor, negative: polarity inverted) and mono, when its source hasn't
-    /// been run through them already ([`sound::Chain`]).
-    front: Option<(f32, bool)>,
     /// A sound inside a composition: the composition's clip, whose volume and fades it plays
     /// under (`clip` is the sound placed in that clip's time).
     outer: Option<Clip>,
@@ -244,6 +246,8 @@ enum FeedSpec {
 pub struct Recipe {
     rate: u32,
     parts: Vec<PartSpec>,
+    /// Each sounding track's strip, in the sequence's order.
+    tracks: Vec<TrackSpec>,
     duck: Option<crate::duck::DuckCurve>,
     master: f32,
     /// The takes' click sounds ([`crate::clicks`]), placed on the timeline.
@@ -259,22 +263,23 @@ impl Recipe {
     /// As [`Recipe::of`], `depth` compounds deep (a compound in itself goes no deeper than 8).
     fn of_at(seq: SeqRef<'_>, rate: u32, depth: u8) -> Option<Recipe> {
         let mut parts = Vec::new();
+        let mut tracks: Vec<TrackSpec> = Vec::new();
         for (t, c) in sound::sounding(seq) {
             let c: &Clip = &c;
             // (its track's sound held back by its sync offset)
             let mut clip = c.clone();
             clip.start_ms += t.sync();
-            let front = (t.trim() != 1.0 || t.mono).then(|| (t.trim(), t.mono));
-            let spec = |feed| PartSpec {
-                feed,
-                clip: clip.clone(),
-                ducked: c.duck,
-                track: t.id,
-                gain: t.gain(),
-                pan: t.balance(),
-                front,
-                outer: None,
-            };
+            if !tracks.iter().any(|s: &TrackSpec| s.id == t.id) {
+                tracks.push(TrackSpec {
+                    id: t.id,
+                    trim: t.trim(),
+                    mono: t.mono,
+                    gain: t.gain(),
+                    pan: t.balance(),
+                    effects: t.audio_effects.iter().filter(|e| e.on).cloned().collect(),
+                });
+            }
+            let spec = |feed| PartSpec { feed, clip: clip.clone(), ducked: c.duck, track: t.id, outer: None };
             // a compound clip: its compound's own mix, read as a source
             if let Some(id) = c.compound {
                 if let Some(r) = seq.nested(id).filter(|_| depth < 8).and_then(|n| Self::of_at(n, rate, depth + 1)) {
@@ -289,15 +294,15 @@ impl Recipe {
                 }
                 continue;
             }
-            for (source, made) in sound::sound_files_made(seq, t, c) {
-                let part = spec(FeedSpec::File(source));
-                parts.push(if made { PartSpec { front: None, ..part } } else { part });
+            for source in sound::sound_files(seq, t, c) {
+                parts.push(spec(FeedSpec::File(source)));
             }
         }
         let clicks = if depth == 0 { crate::clicks::clicks_of(seq) } else { Vec::new() };
         (!parts.is_empty() || !clicks.is_empty()).then(|| Recipe {
             rate,
             parts,
+            tracks,
             clicks,
             duck: crate::duck::curve(seq),
             master: 10f32.powf(seq.master_db.clamp(-96.0, 24.0) / 20.0),
@@ -317,6 +322,8 @@ pub struct TrackLevel {
 pub struct Mix {
     rate: u32,
     parts: Vec<Part>,
+    /// Each sounding track's strip, and its parts.
+    stages: Vec<Stage>,
     /// What the ducked clips are turned down by while someone speaks (`None`: nothing ducks).
     duck: Option<crate::duck::DuckCurve>,
     /// The master fader (a factor).
@@ -350,7 +357,15 @@ impl Mix {
             };
             parts.push(Part { feed, spec, aligned: Mutex::new(Vec::new()) });
         }
-        Ok(Mix { rate: r.rate, parts, duck: r.duck, master: r.master, clicks: r.clicks, normalize: None })
+        let stages = r
+            .tracks
+            .into_iter()
+            .map(|spec| {
+                let of: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.spec.track == spec.id).map(|(i, _)| i).collect();
+                Stage::new(spec, of, r.rate)
+            })
+            .collect();
+        Ok(Mix { rate: r.rate, parts, stages, duck: r.duck, master: r.master, clicks: r.clicks, normalize: None })
     }
 
     /// The mix `recipe` makes, the one the last caller asked for when it's the same (else made
@@ -458,50 +473,50 @@ impl Mix {
     /// The mix (after the master fader, before normalising) from frame `first`, `frames` long,
     /// and each track's level when asked.
     fn mixed(&self, first: f64, frames: usize, levels: Option<&mut Vec<TrackLevel>>) -> Vec<f32> {
-        let mut voices = vec![0f32; frames * CHANNELS];
-        let mut music = vec![0f32; frames * CHANNELS];
-        let ducking = self.duck.is_some();
-        let mut tracks: Vec<(Id, Vec<f32>)> = Vec::new();
-        for p in &self.parts {
-            // music ducks while someone speaks; without a curve, everything is one plain mix
-            let into = if p.spec.ducked && ducking { &mut music } else { &mut voices };
-            if levels.is_none() {
-                self.add(p, first, into);
-                continue;
-            }
-            let mut own = vec![0f32; frames * CHANNELS];
-            self.add(p, first, &mut own);
-            for (o, v) in into.iter_mut().zip(&own) {
-                *o += v;
-            }
-            match tracks.iter_mut().find(|(id, _)| *id == p.spec.track) {
-                Some((_, sum)) => sum.iter_mut().zip(&own).for_each(|(s, v)| *s += v),
-                None => tracks.push((p.spec.track, own)),
-            }
-        }
-        if ducking {
-            self.duck(first, &mut music);
-            for (v, m) in voices.iter_mut().zip(&music) {
-                *v += m;
-            }
-        }
-        if !self.clicks.is_empty() {
-            crate::clicks::add(&self.clicks, self.rate, first, &mut voices);
-        }
-        if self.master != 1.0 {
-            voices.iter_mut().for_each(|v| *v *= self.master);
-        }
-        if let Some(levels) = levels {
-            levels.extend(tracks.into_iter().map(|(track, sum)| {
+        let mut out = vec![0f32; frames * CHANNELS];
+        let mut tracks: Vec<TrackLevel> = Vec::new();
+        for st in &self.stages {
+            let sum = st.render(first, frames, |from, n| self.track_sum(st, from, n));
+            if levels.is_some() {
                 let peak = sum
                     .as_chunks::<CHANNELS>()
                     .0
                     .iter()
                     .fold((0f32, 0f32), |(l, r), f| (l.max(f[0].abs()), r.max(f[1].abs())));
-                TrackLevel { track, peak }
-            }));
+                tracks.push(TrackLevel { track: st.spec.id, peak });
+            }
+            for (o, v) in out.iter_mut().zip(&sum) {
+                *o += v;
+            }
         }
-        voices
+        if !self.clicks.is_empty() {
+            crate::clicks::add(&self.clicks, self.rate, first, &mut out);
+        }
+        if self.master != 1.0 {
+            out.iter_mut().for_each(|v| *v *= self.master);
+        }
+        if let Some(levels) = levels {
+            levels.extend(tracks);
+        }
+        out
+    }
+
+    /// A track's parts summed from frame `first`, `n` long, before its strip: music turned down
+    /// under the voices (when the sequence ducks).
+    fn track_sum(&self, st: &Stage, first: f64, n: usize) -> Vec<f32> {
+        let mut sum = vec![0f32; n * CHANNELS];
+        for &i in &st.parts {
+            let p = &self.parts[i];
+            if p.spec.ducked && self.duck.is_some() {
+                let mut own = vec![0f32; n * CHANNELS];
+                self.add(p, first, &mut own);
+                self.duck(first, &mut own);
+                sum.iter_mut().zip(&own).for_each(|(s, v)| *s += v);
+            } else {
+                self.add(p, first, &mut sum);
+            }
+        }
+        sum
     }
 
     /// The mix brought to a loudness: turned up or down, then (when its peaks need it) through the
@@ -560,7 +575,7 @@ impl Mix {
                 g_now = gain_at(t_ms);
                 g_next = gain_at((t_ms + 1).min(end));
             }
-            let gain = (g_now + (g_next - g_now) * (t - t_ms as f64) as f32) * p.spec.gain;
+            let gain = g_now + (g_next - g_now) * (t - t_ms as f64) as f32;
             if gain == 0.0 {
                 continue;
             }
@@ -571,16 +586,8 @@ impl Mix {
             } else {
                 stretched(&view, source_at - base, u, g0, &starts, rate)
             };
-            // its track's trim, polarity and mono (when its source hasn't had them)
-            let (l, r) = match p.spec.front {
-                Some((trim, mono)) => {
-                    let (l, r) = if mono { lightair_audio::strip::mono(l, r) } else { (l, r) };
-                    (l * trim, r * trim)
-                }
-                None => (l, r),
-            };
-            out[i * 2] += l * gain * p.spec.pan.0;
-            out[i * 2 + 1] += r * gain * p.spec.pan.1;
+            out[i * 2] += l * gain;
+            out[i * 2 + 1] += r * gain;
         }
     }
 
@@ -709,6 +716,131 @@ impl Mix {
             m[0] *= g;
             m[1] *= g;
         }
+    }
+}
+
+/// A track's strip in the mix, as Live's mixer has one: trim (a factor, negative: polarity
+/// inverted), mono, its effects in order, its fader (a factor) and its pan (left and right gains).
+#[derive(Debug, Clone, PartialEq)]
+struct TrackSpec {
+    id: Id,
+    trim: f32,
+    mono: bool,
+    gain: f32,
+    pan: (f32, f32),
+    effects: Vec<crate::sequence::ClipEffect>,
+}
+
+/// How far before a jump a track's effects start, so they've settled where it lands (a second:
+/// a compressor's release, a delay's echoes, most of a room's reverb).
+const SETTLE_S: f64 = 1.0;
+
+/// A track's strip, running: its effects' params, and their state between renders.
+struct Stage {
+    spec: TrackSpec,
+    /// Its parts (indexes into the mix's).
+    parts: Vec<usize>,
+    params: Vec<lightair_audio::dsp::Params>,
+    rate: u32,
+    run: Mutex<Option<Run>>,
+}
+
+/// A track's effects as they've run: the processors, how far the track's sound has been fed to
+/// them (frame), and what they've made that hasn't been asked for yet, from frame `ready_from`.
+struct Run {
+    chain: Vec<Box<dyn lightair_audio::dsp::Processor>>,
+    fed: f64,
+    ready_from: f64,
+    ready: std::collections::VecDeque<f32>,
+}
+
+impl Stage {
+    fn new(spec: TrackSpec, parts: Vec<usize>, rate: u32) -> Stage {
+        let params = spec
+            .effects
+            .iter()
+            .filter_map(|e| {
+                if e.kind == crate::plugin_host::KIND {
+                    let plugin = crate::plugin_host::load(&e.settings, rate);
+                    return Some(lightair_audio::dsp::Params::Plugin(lightair_audio::dsp::PluginParams { plugin }));
+                }
+                sound::effect_params(e)
+            })
+            .collect();
+        Stage { spec, parts, params, rate, run: Mutex::new(None) }
+    }
+
+    /// Trim (and polarity) and mono, before the effects.
+    fn front(&self, buf: &mut [f32]) {
+        let (trim, mono) = (self.spec.trim, self.spec.mono);
+        if trim == 1.0 && !mono {
+            return;
+        }
+        for f in buf.as_chunks_mut::<CHANNELS>().0 {
+            let (l, r) = if mono { lightair_audio::strip::mono(f[0], f[1]) } else { (f[0], f[1]) };
+            (f[0], f[1]) = (l * trim, r * trim);
+        }
+    }
+
+    /// Fader and pan, after the effects.
+    fn back(&self, buf: &mut [f32]) {
+        let (g, (pl, pr)) = (self.spec.gain, self.spec.pan);
+        if g == 1.0 && pl == 1.0 && pr == 1.0 {
+            return;
+        }
+        for f in buf.as_chunks_mut::<CHANNELS>().0 {
+            f[0] *= g * pl;
+            f[1] *= g * pr;
+        }
+    }
+
+    /// The track through its strip from frame `first`, `frames` long; `sum` gives its parts
+    /// summed for any stretch.
+    fn render(&self, first: f64, frames: usize, sum: impl Fn(f64, usize) -> Vec<f32>) -> Vec<f32> {
+        if self.params.is_empty() {
+            let mut b = sum(first, frames);
+            self.front(&mut b);
+            self.back(&mut b);
+            return b;
+        }
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        // a render that doesn't follow the last one: the effects start fresh, a little before
+        if run.as_ref().is_none_or(|r| (r.ready_from - first).abs() > 1e-6) {
+            let chain: Vec<Box<dyn lightair_audio::dsp::Processor>> =
+                self.params.iter().map(|p| p.make(self.rate as f32)).collect();
+            let latency: usize = chain.iter().map(|p| p.latency()).sum();
+            let fed = (first - SETTLE_S * self.rate as f64).max(0.0).floor();
+            *run = Some(Run { chain, fed, ready_from: fed - latency as f64, ready: Default::default() });
+        }
+        let r = run.as_mut().expect("made above");
+        let ctx = lightair_audio::dsp::Ctx { sample_rate: self.rate as f32, key: None };
+        let want = first + frames as f64;
+        let (mut l, mut rr) = (vec![0f32; lightair_audio::MAX_BLOCK], vec![0f32; lightair_audio::MAX_BLOCK]);
+        while r.ready_from + (r.ready.len() / CHANNELS) as f64 + 1e-6 < want {
+            let n = lightair_audio::MAX_BLOCK;
+            let mut block = sum(r.fed, n);
+            self.front(&mut block);
+            for (i, f) in block.as_chunks::<CHANNELS>().0.iter().enumerate() {
+                (l[i], rr[i]) = (f[0], f[1]);
+            }
+            for p in &mut r.chain {
+                p.process(&mut l[..n], &mut rr[..n], &ctx);
+            }
+            for i in 0..n {
+                r.ready.push_back(l[i]);
+                r.ready.push_back(rr[i]);
+            }
+            r.fed += n as f64;
+        }
+        // what came before `first` (the settling, the effects' latency) isn't heard
+        let skip = ((first - r.ready_from).round().max(0.0) as usize).min(r.ready.len() / CHANNELS);
+        r.ready.drain(..skip * CHANNELS);
+        r.ready_from += skip as f64;
+        let mut out: Vec<f32> = r.ready.drain(..(frames * CHANNELS).min(r.ready.len())).collect();
+        out.resize(frames * CHANNELS, 0.0);
+        r.ready_from = first + frames as f64;
+        self.back(&mut out);
+        out
     }
 }
 

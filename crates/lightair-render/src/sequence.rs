@@ -1545,8 +1545,9 @@ pub struct Track {
     /// Soloed: while any track is, only soloed tracks sound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub solo: bool,
-    /// Effects on its clips' sound (after each clip's own), from the audio engine's catalog.
-    /// Made offline per clip source, so a compressor or limiter here sees each clip alone.
+    /// Effects on its sound, from the audio engine's catalog or plugins: run in the mix on the
+    /// whole track after its trim and mono, before its fader and pan, as Live's strip runs them
+    /// (`crate::mix`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_effects: Vec<ClipEffect>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.

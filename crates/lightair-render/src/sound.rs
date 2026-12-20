@@ -245,32 +245,21 @@ pub fn effect_params(e: &ClipEffect) -> Option<Params> {
     })
 }
 
-/// What's done to a clip's sound before it's mixed, offline: its track's trim, polarity and mono
-/// (as Live's strip does them, before its effects), its voice clean-up, then its own effects,
-/// then its track's (those switched on, of the kinds in [`SOUND_EFFECTS`]).
+/// What's done to a clip's sound before it's mixed, offline: its voice clean-up, then its own
+/// effects (those switched on, of the kinds in [`SOUND_EFFECTS`]). Its track's trim, polarity,
+/// mono, effects, fader and pan run in the mix, on the whole track, as Live's strip runs them
+/// (`crate::mix`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chain {
     pub voice: Option<VoiceClean>,
     pub effects: Vec<ClipEffect>,
-    /// The track's trim as a factor (negative: polarity inverted) and mono. Only run here when
-    /// there's a voice clean-up or an effect to run after them; otherwise the mix does them.
-    pub trim: f32,
-    pub mono: bool,
 }
 
 impl Chain {
-    pub fn of(track: &Track, c: &Clip) -> Chain {
+    pub fn of(_track: &Track, c: &Clip) -> Chain {
         Chain {
             voice: c.voice,
-            effects: c
-                .audio_effects
-                .iter()
-                .chain(&track.audio_effects)
-                .filter(|e| e.on && effect_params(e).is_some())
-                .cloned()
-                .collect(),
-            trim: track.trim(),
-            mono: track.mono,
+            effects: c.audio_effects.iter().filter(|e| e.on && effect_params(e).is_some()).cloned().collect(),
         }
     }
 
@@ -320,10 +309,6 @@ impl Chain {
             e.kind.hash(h);
             serde_json::to_string(&e.settings).unwrap_or_default().hash(h);
         }
-        if self.trim != 1.0 || self.mono {
-            self.trim.to_bits().hash(h);
-            self.mono.hash(h);
-        }
     }
 }
 
@@ -346,13 +331,6 @@ pub fn processed_path(file: &Path, track: Option<u32>, chain: &Chain) -> PathBuf
 pub fn process_track(file: &Path, track: Option<u32>, chain: &Chain, out: &Path) -> Result<(), MediaError> {
     use lightair_audio::dsp::Ctx;
     let mut audio = decode_track(file, track, RATE, 2)?;
-    // the track's trim (and polarity) and mono, before anything else (as Live's strip)
-    if chain.trim != 1.0 || chain.mono {
-        for f in audio.as_chunks_mut::<2>().0 {
-            let (l, r) = if chain.mono { lightair_audio::strip::mono(f[0], f[1]) } else { (f[0], f[1]) };
-            (f[0], f[1]) = (l * chain.trim, r * chain.trim);
-        }
-    }
     if chain.isolates() {
         isolate_voice(&mut audio)?;
     }
@@ -450,12 +428,6 @@ pub fn sources(seq: SeqRef<'_>, c: &Clip, video_track: bool) -> Vec<Source> {
 /// What a clip's sound is played from: its sources, each run through its chain in place of it
 /// once that's been made (as it is until then).
 pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip) -> Vec<Source> {
-    sound_files_made(seq, t, c).into_iter().map(|(s, _)| s).collect()
-}
-
-/// As [`sound_files`], each with whether it's the one run through its chain (so it has its
-/// track's trim, polarity and mono already).
-pub(crate) fn sound_files_made(seq: SeqRef<'_>, t: &Track, c: &Clip) -> Vec<(Source, bool)> {
     let files = sources(seq, c, t.kind == TrackKind::Video);
     let chain = Chain::of(t, c);
     files
@@ -464,10 +436,10 @@ pub(crate) fn sound_files_made(seq: SeqRef<'_>, t: &Track, c: &Clip) -> Vec<(Sou
             if !chain.is_empty() {
                 let made = processed_path(&f, s, &chain);
                 if made.is_file() {
-                    return ((made, None), true);
+                    return (made, None);
                 }
             }
-            ((f, s), false)
+            (f, s)
         })
         .collect()
 }

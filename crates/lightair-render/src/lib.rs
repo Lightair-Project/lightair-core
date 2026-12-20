@@ -39,6 +39,7 @@ pub mod loudness;
 pub mod mask;
 pub mod matte;
 pub mod loupe_glass;
+pub mod plugin_host;
 pub mod media;
 pub mod media_facts;
 mod mip;
