@@ -38,6 +38,7 @@ pub mod keys;
 pub mod loudness;
 pub mod mask;
 pub mod matte;
+pub mod loupe_glass;
 pub mod media;
 pub mod media_facts;
 mod mip;

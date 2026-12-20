@@ -190,6 +190,19 @@ impl Placed {
     }
 }
 
+/// Where a loupe's lens is drawn this frame (output pixels).
+struct Lens {
+    centre: (f32, f32),
+    /// Its half size now (it grows in and out) and at its full size.
+    half: (f32, f32),
+    window: (f32, f32),
+    /// Its corner radius (the circle's: its half width).
+    radius: f32,
+    /// How many times it magnifies.
+    m: f32,
+    circle: bool,
+}
+
 /// A take clip a loupe's pointers were made for: its medium, place, in, out and speed.
 type LoupeKey = (Id, u64, u64, u64, u32);
 
@@ -298,6 +311,9 @@ pub struct SequenceRenderer {
     canvas: Option<(Vec<crate::edit::Zoom>, crate::zoom::Camera)>,
     /// The takes' pointers for the loupes, with the clips they were made for.
     loupe_pointers: Option<(Vec<LoupeKey>, Vec<TakePointer>)>,
+    /// A loupe's own drawing: the frame again through its m× camera, at its window's size
+    /// (read back for its glass), with that size.
+    lens: Option<(Compositor, (u32, u32))>,
     /// The layouts (a hash of them) the takes' pointers were placed for.
     pointers_for: u64,
     /// Previews drawn into IOSurfaces for the window (macOS), not read back.
@@ -403,6 +419,7 @@ impl SequenceRenderer {
             placed: Vec::new(),
             canvas: None,
             loupe_pointers: None,
+            lens: None,
             pointers_for: 0,
             zero_copy: false,
             scope_link: None,
@@ -1104,25 +1121,20 @@ impl SequenceRenderer {
         self.canvas.as_ref().map(|(_, c)| c.at(t))
     }
 
-    /// The loupes on the zoom track at `t` as layers over the frame: each magnifies a shape of
-    /// the frame drawn so far (what the zoom track shows) about where it looks, growing out of
-    /// that spot at its start and shrinking back into it at its end. `view` is the canvas camera
-    /// at `t` (the loupe's place is carried through it).
-    fn loupe_pics(&mut self, t: u64, view: Option<crate::zoom::View>) -> Vec<Pic> {
+    /// The loupe on the zoom track at `t`: its soft shadow (a picture over the frame) and where
+    /// its lens is. It grows out of where it looks at its start and shrinks back into it at its
+    /// end. `view` is the canvas camera at `t` (the loupe's place is carried through it).
+    fn loupe_at(&mut self, t: u64, view: Option<crate::zoom::View>) -> Option<(Pic, Lens)> {
         if self.seq.zooms_hidden || !self.seq.zooms.iter().any(|z| z.loupe.is_some()) {
-            return Vec::new();
+            return None;
         }
-        let Some(z) = self.seq.zooms.iter().find(|z| z.loupe.is_some() && z.start_ms <= t && t < z.end_ms).copied()
-        else {
-            return Vec::new();
-        };
+        let z = self.seq.zooms.iter().find(|z| z.loupe.is_some() && z.start_ms <= t && t < z.end_ms).copied()?;
         let loupe = z.loupe.unwrap_or_default();
         // where it looks, as fractions of the frame
-        let at = match z.focus {
+        let (fx, fy) = match z.focus {
             crate::edit::Focus::Point { x, y } => Some((x, y)),
             crate::edit::Focus::Pointer => self.loupe_pointer(t),
-        };
-        let Some((fx, fy)) = at else { return Vec::new() };
+        }?;
         let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
         let (cx, cy) = match view.filter(|v| v.scale > 1.0001) {
             Some(v) => {
@@ -1133,27 +1145,38 @@ impl SequenceRenderer {
         };
         let grow = crate::zoom::loupe_grow(&z, t);
         if grow <= 0.001 {
-            return Vec::new();
+            return None;
         }
-        let m = z.scale.max(1.0);
-        let h = loupe.size.clamp(0.1, 0.5) * oh * grow;
-        let (hw, hh) = if loupe.circle { (h / 2.0, h / 2.0) } else { (h * 0.675, h / 2.0) };
-        let radius_of = |hw: f32, hh: f32| if loupe.circle { hw } else { hh * 0.45 };
-        let blank = |filter: crate::sequence::Filter, opacity: f32, uv: (f32, f32, f32, f32), centre, draw, cut| Pic {
+        let full = loupe.size.clamp(0.1, 0.5) * oh;
+        let half_of = |h: f32| if loupe.circle { (h / 2.0, h / 2.0) } else { (h * 0.675, h / 2.0) };
+        let (hw, hh) = half_of(full * grow);
+        let radius = if loupe.circle { hw } else { hh * 0.45 };
+        // its soft shadow: the frame darkened under a larger, feathered shape, a little below
+        let spread = (oh * 0.014).max(3.0);
+        let (sx, sy) = (cx, cy + oh * 0.01);
+        let (shw, shh) = (hw + spread, hh + spread);
+        let shadow = Pic {
             picture: Picture::Rgba(Vec::new()),
             size: self.out,
-            center: centre,
-            draw,
+            center: (sx, sy),
+            draw: (2.0 * shw, 2.0 * shh),
             rotation: 0.0,
-            opacity,
+            opacity: 0.6 * grow.min(1.0),
             premultiplied: false,
-            filter,
+            filter: crate::sequence::Filter { brightness: -0.6, ..Default::default() },
             masks: Vec::new(),
             effects: Vec::new(),
             time: 0.0,
-            uv,
+            uv: ((sx - shw) / ow, (sy - shh) / oh, 2.0 * shw / ow, 2.0 * shh / oh),
             turn: 0.0,
-            cut: Some(cut),
+            cut: Some(crate::compose::Cut {
+                centre: (sx, sy),
+                half: (shw, shh),
+                radius: radius + spread,
+                feather: spread * 1.8,
+                border: 0.0,
+                border_color: [0.0; 4],
+            }),
             blend: Default::default(),
             key: None,
             mask: None,
@@ -1164,44 +1187,58 @@ impl SequenceRenderer {
             grade: None,
             curves: None,
         };
-        let mut out = Vec::new();
-        // its soft shadow: the frame darkened under a larger, feathered shape, a little below
-        let spread = (oh * 0.012).max(3.0);
-        let (sx, sy) = (cx, cy + oh * 0.008);
-        let (shw, shh) = (hw + spread, hh + spread);
-        out.push(blank(
-            crate::sequence::Filter { brightness: -0.55, ..Default::default() },
-            0.55 * grow.min(1.0),
-            ((sx - shw) / ow, (sy - shh) / oh, 2.0 * shw / ow, 2.0 * shh / oh),
-            (sx, sy),
-            (2.0 * shw, 2.0 * shh),
-            crate::compose::Cut {
-                centre: (sx, sy),
-                half: (shw, shh),
-                radius: if loupe.circle { shw.min(shh) } else { radius_of(hw, hh) + spread },
-                feather: spread * 1.6,
-                border: 0.0,
-                border_color: [0.0; 4],
-            },
-        ));
-        // the loupe: the part of the frame m times smaller, drawn up to its size, its ring white
-        let (qw, qh) = (hw / m, hh / m);
-        out.push(blank(
-            Default::default(),
-            1.0,
-            ((cx - qw) / ow, (cy - qh) / oh, 2.0 * qw / ow, 2.0 * qh / oh),
-            (cx, cy),
-            (2.0 * hw, 2.0 * hh),
-            crate::compose::Cut {
+        Some((
+            shadow,
+            Lens {
                 centre: (cx, cy),
-                half: (qw, qh),
-                radius: radius_of(qw, qh),
-                feather: 1.0 / m,
-                border: 2.5 * (oh / 1080.0).max(0.5) / m,
-                border_color: [1.0, 1.0, 1.0, 1.0],
+                half: (hw, hh),
+                window: half_of(full),
+                radius,
+                m: z.scale.max(1.0),
+                circle: loupe.circle,
             },
-        ));
-        out
+        ))
+    }
+
+    /// The loupe's lens as a picture: `frame` (what's under it drawn again through its m×
+    /// camera, at the window's size: every layer from its own pixels, so text stays sharp)
+    /// through glass: the picture bends in at the rim with a touch of colour fringe, the rim
+    /// shaded inside and lit at its top left.
+    fn lens_pic(&self, lens: &Lens, frame: &[u8], window: (u32, u32)) -> Pic {
+        let (w, h) = ((lens.half.0 * 2.0).ceil().max(2.0) as u32, (lens.half.1 * 2.0).ceil().max(2.0) as u32);
+        let glass = crate::loupe_glass::glass(frame, window, (w, h), lens.radius / lens.half.0.max(1.0), lens.circle);
+        Pic {
+            picture: Picture::Rgba(glass),
+            size: (w, h),
+            center: lens.centre,
+            draw: (w as f32, h as f32),
+            rotation: 0.0,
+            opacity: 1.0,
+            premultiplied: false,
+            filter: Default::default(),
+            masks: Vec::new(),
+            effects: Vec::new(),
+            time: 0.0,
+            uv: (0.0, 0.0, 1.0, 1.0),
+            turn: 0.0,
+            cut: Some(crate::compose::Cut {
+                centre: (w as f32 / 2.0, h as f32 / 2.0),
+                half: (w as f32 / 2.0, h as f32 / 2.0),
+                radius: if lens.circle { w as f32 / 2.0 } else { lens.radius },
+                feather: 1.2,
+                border: 1.5 * (self.out.1 as f32 / 1080.0).max(0.5),
+                border_color: [1.0, 1.0, 1.0, 0.7],
+            }),
+            blend: Default::default(),
+            key: None,
+            mask: None,
+            matte: None,
+            unpremultiply: false,
+            tilt: (0.0, 0.0),
+            adjust: false,
+            grade: None,
+            curves: None,
+        }
     }
 
     /// Where the take under `t` has its pointer, as fractions of the frame (before the zoom
@@ -2276,45 +2313,40 @@ impl SequenceRenderer {
                 p.size = (p.size.0 * v.scale, p.size.1 * v.scale);
             }
         }
-        // loupes: magnified shapes over the frame as drawn so far (after the zoom track)
+        // the loupe: its shadow over the frame, then its lens (the frame drawn again through its
+        // camera, never through the shadow)
         let view = self.canvas_view(t);
-        let loupes = self.loupe_pics(t, view);
-        pics.extend(loupes);
-        let layers: Vec<Layer> = pics
-            .iter()
-            .map(|p| Layer {
-                pixels: match &p.picture {
-                    _ if p.adjust => Pixels::Backdrop,
-                    Picture::Rgba(b) => Pixels::Rgba(b),
-                    #[cfg(any(target_os = "macos", target_os = "ios"))]
-                    Picture::Buffer(b) => Pixels::Buffer(b),
-                    Picture::Texture(t) => Pixels::Texture(t),
-                },
-                size: p.size,
-                center: p.center,
-                draw: p.draw,
-                rotation: p.rotation,
-                opacity: p.opacity,
-                premultiplied: p.premultiplied,
-                filter: p.filter,
-                masks: &p.masks,
-                effects: &p.effects,
-                time: p.time,
-                uv: p.uv,
-                uv_turn: p.turn,
-                cut: p.cut,
-                tilt: p.tilt,
-                keep: None,
-                bounds: None,
-                blend: p.blend,
-                key: p.key,
-                mask: p.mask.and_then(|id| self.mask_images.get(&id)),
-                cam_bg: p.matte.as_ref().and_then(|(id, look)| self.mask_images.get(id).map(|m| (m, look))),
-                unpremultiply: p.unpremultiply,
-                grade: p.grade.as_ref(),
-                curves: p.curves.and_then(|id| self.curve_tables.get(&id)),
-            })
-            .collect();
+        let loupe = self.loupe_at(t, view);
+        let lens = match &loupe {
+            Some((_, lens)) => {
+                // the window drawn: the lens at its full size, with room for the rim's bend
+                let window = ((lens.window.0 * 2.8).ceil() as u32, (lens.window.1 * 2.8).ceil() as u32);
+                let mut comp = self.lens.take().filter(|(_, size)| *size == window);
+                if comp.is_none() {
+                    comp = Compositor::new(window, Look::default()).ok().map(|c| (c, window));
+                }
+                let ((cx, cy), m) = (lens.centre, lens.m);
+                let (ox, oy) = (cx - window.0 as f32 / 2.0, cy - window.1 as f32 / 2.0);
+                let frame = comp.as_mut().map(|(c, _)| {
+                    let moved: Vec<Layer> = pics
+                        .iter()
+                        .map(|p| {
+                            let mut l = layer_of(p, &self.mask_images, &self.curve_tables);
+                            l.center = (cx + (l.center.0 - cx) * m - ox, cy + (l.center.1 - cy) * m - oy);
+                            l.draw = (l.draw.0 * m, l.draw.1 * m);
+                            l
+                        })
+                        .collect();
+                    c.layers(&moved)
+                });
+                self.lens = comp;
+                frame.filter(|f| f.len() >= (window.0 * window.1 * 4) as usize).map(|f| self.lens_pic(lens, &f, window))
+            }
+            None => None,
+        };
+        pics.extend(loupe.map(|(shadow, _)| shadow));
+        pics.extend(lens);
+        let layers: Vec<Layer> = pics.iter().map(|p| layer_of(p, &self.mask_images, &self.curve_tables)).collect();
         let samples = window
             .and_then(|w| self.blur_samples(t, w, &pics, &before, &cameras, filled, &animated))
             .unwrap_or_default();
@@ -2459,6 +2491,46 @@ impl SequenceRenderer {
 }
 
 pub use crate::sound::sound_to;
+
+/// A picture as the compositor draws it (its mask and curves from the renderer's tables).
+fn layer_of<'a>(
+    p: &'a Pic,
+    masks: &'a HashMap<u64, crate::mask::MaskImage>,
+    curves: &'a HashMap<u64, crate::grade::CurveTable>,
+) -> Layer<'a> {
+    Layer {
+        pixels: match &p.picture {
+            _ if p.adjust => Pixels::Backdrop,
+            Picture::Rgba(b) => Pixels::Rgba(b),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Picture::Buffer(b) => Pixels::Buffer(b),
+            Picture::Texture(t) => Pixels::Texture(t),
+        },
+        size: p.size,
+        center: p.center,
+        draw: p.draw,
+        rotation: p.rotation,
+        opacity: p.opacity,
+        premultiplied: p.premultiplied,
+        filter: p.filter,
+        masks: &p.masks,
+        effects: &p.effects,
+        time: p.time,
+        uv: p.uv,
+        uv_turn: p.turn,
+        cut: p.cut,
+        tilt: p.tilt,
+        keep: None,
+        bounds: None,
+        blend: p.blend,
+        key: p.key,
+        mask: p.mask.and_then(|id| masks.get(&id)),
+        cam_bg: p.matte.as_ref().and_then(|(id, look)| masks.get(id).map(|m| (m, look))),
+        unpremultiply: p.unpremultiply,
+        grade: p.grade.as_ref(),
+        curves: p.curves.and_then(|id| curves.get(&id)),
+    }
+}
 
 #[cfg(test)]
 mod tests {
