@@ -53,8 +53,6 @@ pub struct Log {
     /// The program's level in each second (dB of its mean power; [`FLOOR_DB`] for silence).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loudness: Vec<f32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub markers: Vec<Mark>,
 }
 
 impl Log {
@@ -173,7 +171,7 @@ pub struct Sources<'a> {
     /// The recording's words (its time).
     pub words: &'a [Word],
     pub keywords: &'a [String],
-    /// Markers known from elsewhere (the Library's), besides the log's.
+    /// The recording's markers (its Library item's: renamed and removed ones as they are now).
     pub markers: &'a [Mark],
 }
 
@@ -190,13 +188,7 @@ pub fn peaks(src: &Sources) -> Vec<Peak> {
         out.extend(loud_peaks(level));
     }
     out.extend(keyword_peaks(src.words, src.keywords));
-    let mut marks: Vec<&Mark> = src.log.map(|l| l.markers.iter().collect()).unwrap_or_default();
-    for m in src.markers {
-        if !marks.iter().any(|k| k.at_ms.abs_diff(m.at_ms) < 1_000) {
-            marks.push(m);
-        }
-    }
-    out.extend(marks.into_iter().map(|m| Peak {
+    out.extend(src.markers.iter().map(|m| Peak {
         at_ms: m.at_ms,
         strength: 0.85,
         kind: Kind::Marker,
