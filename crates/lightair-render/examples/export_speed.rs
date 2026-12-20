@@ -47,7 +47,7 @@ fn main() {
         if let Some(c) = s.clip_mut(b) {
             c.in_ms = half;
             c.out_ms = len;
-            c.transition = Some(Transition { kind: TransitionKind::Crossfade, duration_ms: 1000 });
+            c.transition = Some(Transition::new(TransitionKind::Crossfade, 1000));
             c.effects.push(ClipEffect::new("fx.vignette", Default::default()));
         }
         s.place_content(Content::Text(TextStyle::title("Lightair export speed")), 0, len);

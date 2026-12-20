@@ -2180,19 +2180,22 @@ impl SequenceRenderer {
             {
                 continue;
             }
-            // a transition across a cut: half in the clip before it, half in the clip after
+            // a transition across a cut, over its stretch there (centred on the cut, or ending or
+            // starting at it)
+            let through = |tn: &crate::sequence::Transition, cut: u64| {
+                let (s, e) = tn.window(cut);
+                (t >= s && t < e).then(|| (t - s) as f32 / (e - s).max(1) as f32)
+            };
             let across = match (c.transition, i.checked_sub(1).map(|p| &clips[p])) {
-                (Some(tn), Some(prev)) if prev.end_ms() == c.start_ms && t < c.start_ms + tn.duration_ms / 2 => Some((
-                    prev.clone(),
-                    c.clone(),
-                    0.5 + (t - c.start_ms) as f32 / tn.duration_ms.max(1) as f32,
-                    tn.kind,
-                )),
+                (Some(tn), Some(prev)) if prev.end_ms() == c.start_ms && through(&tn, c.start_ms).is_some() => {
+                    through(&tn, c.start_ms).map(|k| (prev.clone(), c.clone(), k, tn))
+                }
                 _ => clips.get(i + 1).and_then(|n| {
                     let tn = n.transition?;
-                    (n.start_ms == c.end_ms() && t + tn.duration_ms / 2 >= c.end_ms()).then(|| {
-                        (c.clone(), n.clone(), 0.5 - (c.end_ms() - t) as f32 / tn.duration_ms.max(1) as f32, tn.kind)
-                    })
+                    if n.start_ms != c.end_ms() {
+                        return None;
+                    }
+                    through(&tn, n.start_ms).map(|k| (c.clone(), n.clone(), k, tn))
                 }),
             };
             let moves = across.is_none()
@@ -2204,9 +2207,14 @@ impl SequenceRenderer {
                 && c.reframe.is_none();
             match across {
                 None => self.layer_of(c, t, Shift::default(), &mut pics),
-                Some((a, b, k, kind)) => {
+                Some((a, b, k, tn)) => {
+                    let kind = tn.kind;
                     let k = k.clamp(0.0, 1.0);
-                    let e = k * k * (3.0 - 2.0 * k);
+                    // its ease (the kind's own: straight for a dissolve, smooth for a move)
+                    let (k, e) = match tn.ease.apply(k) {
+                        Some(x) => (x, x),
+                        None => (k, k * k * (3.0 - 2.0 * k)),
+                    };
                     let d = Shift::default();
                     let (sa, sb) = match kind {
                         TransitionKind::Crossfade => (d, faded(k)),

@@ -521,9 +521,10 @@ pub struct ShapeStyle {
 }
 
 /// How a clip arrives from the clip before it on its track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionKind {
+    #[default]
     Crossfade,
     DipToBlack,
     Slide,
@@ -560,10 +561,127 @@ impl TransitionKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Transition {
     pub kind: TransitionKind,
     pub duration_ms: u64,
+    /// Where it sits over the cut.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub align: TransitionAlign,
+    /// How it moves through its length.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub ease: TransitionEase,
+    /// The colour a dip goes through (0xRRGGBB; `None`: the kind's own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u32>,
+    /// What the sound does across it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sound: TransitionSound,
+    /// A medium it plays or reads (a stinger's video, a luma matte, a composition).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Id>,
+    /// Where a stinger hides the cut (ms into it).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut_ms: u64,
+}
+
+/// Where a transition sits over its cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionAlign {
+    /// Half before the cut, half after.
+    #[default]
+    Centred,
+    /// Ending at the cut.
+    Before,
+    /// Starting at the cut.
+    After,
+}
+
+/// How a transition moves through its length.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionEase {
+    /// Each kind's own.
+    #[default]
+    Auto,
+    Linear,
+    In,
+    Out,
+    InOut,
+    /// A curve bent as a volume key's segment is (-1..1, [`bend_curve`]).
+    Bend(f32),
+}
+
+impl TransitionEase {
+    /// `p` (0..1) through the ease; `None` for [`TransitionEase::Auto`] (the kind's own).
+    pub fn apply(self, p: f32) -> Option<f32> {
+        let p = p.clamp(0.0, 1.0);
+        Some(match self {
+            TransitionEase::Auto => return None,
+            TransitionEase::Linear => p,
+            TransitionEase::In => p * p * p,
+            TransitionEase::Out => 1.0 - (1.0 - p).powi(3),
+            TransitionEase::InOut => p * p * (3.0 - 2.0 * p),
+            TransitionEase::Bend(b) => bend_curve(p, b),
+        })
+    }
+}
+
+/// What the sound does across a transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitionSound {
+    /// The sounds either side cross-fade over the transition's length.
+    #[serde(default = "yes")]
+    pub crossfade: bool,
+    /// The next clip's sound leads the picture (a J cut, negative) or the clip before's sound
+    /// runs on past it (an L cut, positive), in ms.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub offset_ms: i64,
+    /// A sound played over it, centred on it (a medium of the project).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whoosh: Option<Id>,
+}
+
+impl Default for TransitionSound {
+    fn default() -> Self {
+        TransitionSound { crossfade: true, offset_ms: 0, whoosh: None }
+    }
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+impl Transition {
+    pub fn new(kind: TransitionKind, duration_ms: u64) -> Transition {
+        Transition { kind, duration_ms, ..Transition::default() }
+    }
+
+    /// The stretch it plays over around a cut at `cut` (timeline ms).
+    pub fn window(&self, cut: u64) -> (u64, u64) {
+        let d = self.duration_ms;
+        match self.align {
+            TransitionAlign::Centred => (cut.saturating_sub(d / 2), cut + d - d / 2),
+            TransitionAlign::Before => (cut.saturating_sub(d), cut),
+            TransitionAlign::After => (cut, cut + d),
+        }
+    }
+
+    /// The longest it can be between clips `before` and `after` long (ms): never past either's
+    /// end.
+    pub fn longest(&self, before: u64, after: u64) -> u64 {
+        match self.align {
+            TransitionAlign::Centred => 2 * before.min(after),
+            TransitionAlign::Before => before,
+            TransitionAlign::After => after,
+        }
+        .max(100)
+    }
 }
 
 /// Colour and look adjustments; zero (and 1 for contrast and saturation) is none.

@@ -217,7 +217,7 @@ pub fn make(dir: &Path) -> Result<(), String> {
     for (i, (_, kind)) in TransitionKind::ALL.iter().enumerate() {
         let mut s = one(sunset, 2_000, |_| {});
         let mut b = Clip::new(day.id, 2_000, 2_000);
-        b.transition = Some(Transition { kind: *kind, duration_ms: 1_000 });
+        b.transition = Some(Transition::new(*kind, 1_000));
         s.tracks[0].clips.push(b);
         for f in 0..FRAMES {
             let t = 1_500 + ((f as f32 + 0.5) / FRAMES as f32 * 1_000.0) as u64;
