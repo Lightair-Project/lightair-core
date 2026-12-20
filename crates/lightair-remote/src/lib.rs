@@ -21,18 +21,22 @@ pub mod identity;
 pub mod mcp;
 pub mod mdns;
 mod obs;
+pub mod osc;
 pub mod pairing;
 mod preview;
 mod rpc;
 pub mod secure;
 pub mod transfer;
+pub mod tsl;
 mod ws;
 
 pub use camera::{CameraChannel, CameraHost};
 pub use identity::Identity;
+pub use osc::Osc;
 pub use pairing::{DesktopInfo, Device, DeviceRequest, Pairing, Scope};
 pub use secure::{SECURE_PORT, SecureConfig, SecureListener};
 pub use transfer::{FileSpec, Finished, Transfer, Transfers};
+pub use tsl::Tsl;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
