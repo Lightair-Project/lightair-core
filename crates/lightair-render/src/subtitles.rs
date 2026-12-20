@@ -97,6 +97,72 @@ pub fn vtt(cues: &[Cue]) -> String {
     s
 }
 
+/// The cues of an SRT or WebVTT file. The timing line `start --> end` (`,` or `.` before the
+/// milliseconds, `mm:ss.mmm` allowed) opens each cue; its text is the lines under it with basic
+/// tags (`<i>`, `<v Name>`) and the common entities taken out, on one line. WEBVTT headers, NOTE,
+/// STYLE and REGION blocks, and cues with no text or no length, are skipped.
+pub fn parse(text: &str) -> Vec<Cue> {
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let mut cues = Vec::new();
+    for block in text.split("\n\n") {
+        let lines: Vec<&str> = block.lines().collect();
+        let Some(at) = lines.iter().position(|l| l.contains("-->")) else { continue };
+        // a header, note, style or region block never has a timing line of its own
+        let Some((a, b)) = lines[at].split_once("-->") else { continue };
+        let (Some(start), Some(end)) = (caption_time(a), caption_time(b.split_whitespace().next().unwrap_or("")))
+        else {
+            continue;
+        };
+        let words =
+            lines[at + 1..].iter().map(|l| caption_text(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+        if words.is_empty() || end <= start {
+            continue;
+        }
+        cues.push(Cue { start_ms: start, end_ms: end, text: words });
+    }
+    cues
+}
+
+/// `hh:mm:ss,mmm`, `hh:mm:ss.mmm`, or `mm:ss.mmm`, in milliseconds.
+fn caption_time(t: &str) -> Option<u64> {
+    let t = t.trim();
+    let (clock, frac) = match t.rfind([',', '.']) {
+        Some(i) => (&t[..i], &t[i + 1..]),
+        None => (t, "0"),
+    };
+    let mut ms = 0u64;
+    let parts: Vec<&str> = clock.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    for p in &parts {
+        ms = ms * 60 + p.parse::<u64>().ok()?;
+    }
+    // the fraction is read as thousandths: "5" is 500 ms, "500" is 500 ms
+    let digits: String = frac.chars().take(3).collect();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let frac: u64 = format!("{digits:0<3}").parse().ok()?;
+    Some(ms * 1000 + frac)
+}
+
+/// A cue's line as shown: the tags taken out, the entities read, the spaces tidied.
+fn caption_text(line: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in line.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Cues in `format`.
 pub fn write(cues: &[Cue], format: SubtitleFile) -> String {
     match format {
