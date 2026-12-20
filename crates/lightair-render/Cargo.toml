@@ -35,6 +35,7 @@ lightair-model.workspace = true
 lightair-isolate.workspace = true
 lightair-audio.workspace = true
 lightair-store.workspace = true
+lightair-platform = { path = "../lightair-platform" }
 lightair-fonts.workspace = true
 lightair-media.workspace = true
 serde.workspace = true

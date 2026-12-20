@@ -2311,6 +2311,7 @@ dependencies = [
  "lightair-isolate",
  "lightair-media",
  "lightair-model",
+ "lightair-platform",
  "lightair-render",
  "lightair-store",
  "lightair-svtav1",

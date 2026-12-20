@@ -38,6 +38,51 @@ pub mod modifiers {
     pub const COMMAND: u16 = 8;
 }
 
+/// A key's name on a keycap, from the platform's key code: macOS virtual key codes, Windows
+/// virtual keys. `None` for a key with no cap (a modifier alone, media keys). Shared by the
+/// keycaps drawn over takes and the live canvas, and the Input overlay widget.
+pub fn key_label(code: u16) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    let name = match code {
+        0 => "A", 1 => "S", 2 => "D", 3 => "F", 4 => "H", 5 => "G", 6 => "Z", 7 => "X", 8 => "C", 9 => "V",
+        11 => "B", 12 => "Q", 13 => "W", 14 => "E", 15 => "R", 16 => "Y", 17 => "T", 18 => "1", 19 => "2",
+        20 => "3", 21 => "4", 22 => "6", 23 => "5", 24 => "=", 25 => "9", 26 => "7", 27 => "-", 28 => "8",
+        29 => "0", 30 => "]", 31 => "O", 32 => "U", 33 => "[", 34 => "I", 35 => "P", 36 => "Return", 37 => "L",
+        38 => "J", 39 => "'", 40 => "K", 41 => ";", 42 => "\\", 43 => ",", 44 => "/", 45 => "N", 46 => "M",
+        47 => ".", 48 => "Tab", 49 => "Space", 50 => "`", 51 => "⌫", 53 => "Esc", 76 => "Enter", 96 => "F5",
+        97 => "F6", 98 => "F7", 99 => "F3", 100 => "F8", 101 => "F9", 103 => "F11", 105 => "F13", 107 => "F14",
+        109 => "F10", 111 => "F12", 113 => "F15", 115 => "Home", 116 => "PgUp", 117 => "⌦", 118 => "F4",
+        119 => "End", 120 => "F2", 121 => "PgDn", 122 => "F1", 123 => "←", 124 => "→", 125 => "↓", 126 => "↑",
+        _ => return None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let name = match code {
+        0x08 => "⌫", 0x09 => "Tab", 0x0D => "Enter", 0x1B => "Esc", 0x20 => "Space", 0x21 => "PgUp", 0x22 => "PgDn",
+        0x23 => "End", 0x24 => "Home", 0x25 => "←", 0x26 => "↑", 0x27 => "→", 0x28 => "↓", 0x2E => "⌦",
+        0x30 => "0", 0x31 => "1", 0x32 => "2", 0x33 => "3", 0x34 => "4", 0x35 => "5", 0x36 => "6", 0x37 => "7",
+        0x38 => "8", 0x39 => "9", 0x41 => "A", 0x42 => "B", 0x43 => "C", 0x44 => "D", 0x45 => "E", 0x46 => "F",
+        0x47 => "G", 0x48 => "H", 0x49 => "I", 0x4A => "J", 0x4B => "K", 0x4C => "L", 0x4D => "M", 0x4E => "N",
+        0x4F => "O", 0x50 => "P", 0x51 => "Q", 0x52 => "R", 0x53 => "S", 0x54 => "T", 0x55 => "U", 0x56 => "V",
+        0x57 => "W", 0x58 => "X", 0x59 => "Y", 0x5A => "Z", 0x70 => "F1", 0x71 => "F2", 0x72 => "F3", 0x73 => "F4",
+        0x74 => "F5", 0x75 => "F6", 0x76 => "F7", 0x77 => "F8", 0x78 => "F9", 0x79 => "F10", 0x7A => "F11",
+        0x7B => "F12", 0xBA => ";", 0xBB => "=", 0xBC => ",", 0xBD => "-", 0xBE => ".", 0xBF => "/", 0xC0 => "`",
+        0xDB => "[", 0xDC => "\\", 0xDD => "]", 0xDE => "'",
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// The modifiers held, as keycaps: ⌃ ⌥ ⇧ ⌘ on macOS, Ctrl Win Alt Shift elsewhere.
+pub fn modifier_labels(m: u16) -> Vec<&'static str> {
+    use modifiers::{ALT, COMMAND, CONTROL, SHIFT};
+    let order: [(u16, &str); 4] = if cfg!(target_os = "macos") {
+        [(CONTROL, "⌃"), (ALT, "⌥"), (SHIFT, "⇧"), (COMMAND, "⌘")]
+    } else {
+        [(CONTROL, "Ctrl"), (COMMAND, "Win"), (ALT, "Alt"), (SHIFT, "Shift")]
+    };
+    order.into_iter().filter(|&(bit, _)| m & bit != 0).map(|(_, cap)| cap).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
     Move {
