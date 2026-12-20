@@ -782,6 +782,10 @@ pub struct Clip {
     /// camera never zooms with the zoom track). A studio_take's screen is its screen unsaid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TakeRole>,
+    /// Markers on this clip (at times of its medium: they go with it when it moves, trims,
+    /// splits or is copied).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<ClipMarker>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1281,8 +1285,14 @@ impl Clip {
             stabilise: None,
             reframe: None,
             role: None,
+            markers: Vec::new(),
             extra: Default::default(),
         }
+    }
+
+    /// Where one of its markers is on the timeline (`None`: trimmed out of what it plays).
+    pub fn marker_time(&self, m: &ClipMarker) -> Option<u64> {
+        (m.at_ms >= self.in_ms && m.at_ms < self.out_ms).then(|| self.start_ms + self.rel_of((m.at_ms - self.in_ms) as f64).round() as u64)
     }
 
     /// Its volume at timeline time `t` (its volume keys, straight between, or its volume).
@@ -1507,6 +1517,9 @@ pub struct Sequence {
     /// Its in and out marks (timeline ms): what "export between in and out" exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<(u64, u64)>,
+    /// What dragging snaps to.
+    #[serde(default, skip_serializing_if = "SnapSet::is_default")]
+    pub snap_to: SnapSet,
     /// The zoom track (timeline time, in order, not overlapping): each zoom magnifies the whole
     /// canvas (every layer, as the frame is composed) around where it looks: a region (a point and
     /// its scale, fractions of the frame) or the pointer of the take under it.
@@ -1581,17 +1594,87 @@ pub struct Marker {
     /// 0: a point.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub len_ms: u64,
+    /// What it's for (free text, as many lines as wanted).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 impl Marker {
     /// A point marker at `at_ms`, unnamed.
     pub fn at(at_ms: u64) -> Marker {
-        Marker { at_ms, name: String::new(), colour: None, len_ms: 0 }
+        Marker { at_ms, name: String::new(), colour: None, len_ms: 0, note: String::new() }
     }
 
     pub fn end_ms(&self) -> u64 {
         self.at_ms + self.len_ms
     }
+}
+
+/// A marker that belongs to a clip: at a time of its medium (so it moves, trims, splits and
+/// copies with the clip), named and coloured like a timeline [`Marker`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipMarker {
+    /// Where, on the clip's medium (ms).
+    pub at_ms: u64,
+    /// 0: a point (source ms).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub len_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// 0xRRGGBB; `None`: the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+impl ClipMarker {
+    pub fn at(at_ms: u64) -> ClipMarker {
+        ClipMarker { at_ms, len_ms: 0, name: String::new(), colour: None, note: String::new() }
+    }
+}
+
+/// What dragging snaps to (the timeline's Snap menu); all on by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapSet {
+    #[serde(default = "yes")]
+    pub clip_edges: bool,
+    #[serde(default = "yes")]
+    pub markers: bool,
+    #[serde(default = "yes")]
+    pub in_out: bool,
+    #[serde(default = "yes")]
+    pub playhead: bool,
+}
+
+impl Default for SnapSet {
+    fn default() -> Self {
+        SnapSet { clip_edges: true, markers: true, in_out: true, playhead: true }
+    }
+}
+
+impl SnapSet {
+    pub fn is_default(&self) -> bool {
+        *self == SnapSet::default()
+    }
+}
+
+/// What a snap point is (named in the chip shown while dragging).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapKind {
+    ClipEdge,
+    /// A marker (its name, empty if none) or a marker's end.
+    Marker(String),
+    In,
+    Out,
+    Playhead,
+}
+
+/// A time something snaps to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapPoint {
+    pub at: u64,
+    pub kind: SnapKind,
 }
 
 /// A sequence's fill behind its pictures, drawn under every track.
@@ -1972,6 +2055,7 @@ impl Sequence {
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             markers: Vec::new(),
             range: None,
+            snap_to: SnapSet::default(),
             zooms: Vec::new(),
             zooms_hidden: false,
             layouts: Vec::new(),
@@ -2549,6 +2633,43 @@ impl Sequence {
         v.push(0);
         v.sort();
         v.dedup();
+        v
+    }
+
+    /// The times a drag may snap to under `set` (clip edges and the start; markers and their
+    /// ends, clip markers too; the in and out marks; the playhead `at`), nearest first by the
+    /// caller. `except` leaves one clip's own edges out.
+    pub fn snap_targets(&self, except: Option<Id>, set: SnapSet, playhead: u64) -> Vec<SnapPoint> {
+        let mut v = Vec::new();
+        if set.clip_edges {
+            v.push(SnapPoint { at: 0, kind: SnapKind::ClipEdge });
+            for c in self.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| Some(c.id) != except) {
+                v.push(SnapPoint { at: c.start_ms, kind: SnapKind::ClipEdge });
+                v.push(SnapPoint { at: c.end_ms(), kind: SnapKind::ClipEdge });
+            }
+        }
+        if set.markers {
+            for m in &self.markers {
+                v.push(SnapPoint { at: m.at_ms, kind: SnapKind::Marker(m.name.clone()) });
+                if m.len_ms > 0 {
+                    v.push(SnapPoint { at: m.end_ms(), kind: SnapKind::Marker(m.name.clone()) });
+                }
+            }
+            for c in self.tracks.iter().flat_map(|t| t.clips.iter()) {
+                for m in &c.markers {
+                    if let Some(at) = c.marker_time(m) {
+                        v.push(SnapPoint { at, kind: SnapKind::Marker(m.name.clone()) });
+                    }
+                }
+            }
+        }
+        if let (true, Some((a, b))) = (set.in_out, self.range) {
+            v.push(SnapPoint { at: a, kind: SnapKind::In });
+            v.push(SnapPoint { at: b, kind: SnapKind::Out });
+        }
+        if set.playhead {
+            v.push(SnapPoint { at: playhead, kind: SnapKind::Playhead });
+        }
         v
     }
 
