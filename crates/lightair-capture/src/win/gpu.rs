@@ -360,6 +360,8 @@ pub(crate) fn dxgi_of(format: PixelFormat) -> DXGI_FORMAT {
         PixelFormat::Bgra => DXGI_FORMAT_B8G8R8A8_UNORM,
         PixelFormat::Nv12Video | PixelFormat::Nv12Full => DXGI_FORMAT_NV12,
         PixelFormat::RgbaF16 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        // (macOS only: not asked for here)
+        PixelFormat::HdrYcc444 => DXGI_FORMAT_R16G16B16A16_FLOAT,
     }
 }
 

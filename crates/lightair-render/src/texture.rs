@@ -24,7 +24,8 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
-    kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_4444AYpCbCr16,
+    kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_4444AYpCbCr16,
 };
 use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
 
@@ -67,6 +68,10 @@ fn layout(cv: u32) -> Option<(Kind, &'static [(MTLPixelFormat, wgpu::TextureForm
         {
             (Kind::Biplanar { depth: 10, container: 16, sub: (2, 1) }, P16)
         }
+        // (a macOS screen captured in HDR)
+        x if x == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange => {
+            (Kind::Biplanar { depth: 10, container: 16, sub: (1, 1) }, P16)
+        }
         x if x == kCVPixelFormatType_32BGRA => {
             (Kind::Rgba8 { bgra: true }, &[(MTLPixelFormat::RGBA8Uint, F::Rgba8Uint)])
         }
@@ -80,6 +85,7 @@ fn full_range(cv: u32) -> bool {
     cv == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         || cv == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
         || cv == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+        || cv == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
 }
 
 /// A Metal texture over one plane of an IOSurface, as a wgpu texture.

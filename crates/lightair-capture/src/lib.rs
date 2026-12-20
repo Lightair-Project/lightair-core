@@ -72,8 +72,12 @@ pub enum PixelFormat {
     /// canvas. Windows: scRGB (1.0 is 80 nits) from Desktop Duplication of an HDR display, or a
     /// Windows Graphics Capture asked for it. macOS: a screen captured in HDR
     /// (ScreenCaptureKit's local display dynamic range, extended linear sRGB: 1.0 is SDR white;
-    /// the pixel buffer is tagged with the linear transfer).
+    /// the pixel buffer is tagged with the linear transfer). Asked of a macOS 15 screen capture,
+    /// it comes as [`PixelFormat::HdrYcc444`].
     RgbaF16,
+    /// 10-bit 4:4:4 Y'CbCr, two planes, full range (`xf44`): a macOS screen captured in HDR
+    /// (ScreenCaptureKit's HDR stream: PQ in Display P3, the pixel buffer tagged so).
+    HdrYcc444,
 }
 
 impl PixelFormat {
@@ -84,12 +88,13 @@ impl PixelFormat {
             PixelFormat::Nv12Video => u32::from_be_bytes(*b"420v"),
             PixelFormat::Nv12Full => u32::from_be_bytes(*b"420f"),
             PixelFormat::RgbaF16 => u32::from_be_bytes(*b"RGhA"),
+            PixelFormat::HdrYcc444 => u32::from_be_bytes(*b"xf44"),
         }
     }
 
     /// The format with this Core Video four-character code, if it's one of these.
     pub fn from_fourcc(code: u32) -> Option<PixelFormat> {
-        [PixelFormat::Bgra, PixelFormat::Nv12Video, PixelFormat::Nv12Full, PixelFormat::RgbaF16]
+        [PixelFormat::Bgra, PixelFormat::Nv12Video, PixelFormat::Nv12Full, PixelFormat::RgbaF16, PixelFormat::HdrYcc444]
             .into_iter()
             .find(|f| f.fourcc() == code)
     }
