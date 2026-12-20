@@ -602,6 +602,11 @@ pub struct ScreenZoomPointer {
     pub clicks: i64,
     /// The keys pressed, drawn over the screen (off by default).
     pub keys: crate::keycaps::Keycaps,
+    /// A take keeps its camera's background blur or removal, so the Editor can change it (on by
+    /// default); off records the camera as it is.
+    pub camera_background: bool,
+    /// A sound at each click, kept with the take (off by default).
+    pub click_sound: crate::click_sound::ClickSound,
 }
 
 impl ScreenZoomPointer {
@@ -630,6 +635,8 @@ impl Default for ScreenZoomPointer {
             pointer_color: Colour::from_obs(0xFFFF_9000),
             clicks: 2,
             keys: Default::default(),
+            camera_background: true,
+            click_sound: Default::default(),
         }
     }
 }

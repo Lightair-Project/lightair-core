@@ -16,6 +16,7 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod clicks;
 pub mod compose;
 pub mod convert;
 pub mod duck;

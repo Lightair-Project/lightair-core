@@ -660,6 +660,7 @@ fn a_takes_zooms_from_the_zoom_track_show() {
         scale: 3.0,
         focus: Focus::Point { x: 0.5, y: 0.5 },
         auto: false,
+        loupe: None,
     }]);
     r.set(seq.view()).unwrap();
     let zoomed = r.frame(2_500);
@@ -711,7 +712,7 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
     assert!(beside[0] > 150 && beside[1] < 100, "red beside the square: {beside:?}");
     // a region on the left half, 2x: the video and the square both magnified
     seq.zooms =
-        vec![Zoom { start_ms: 0, end_ms: 3_000, scale: 2.0, focus: Focus::Point { x: 0.25, y: 0.5 }, auto: false }];
+        vec![Zoom { start_ms: 0, end_ms: 3_000, scale: 2.0, focus: Focus::Point { x: 0.25, y: 0.5 }, auto: false, loupe: None }];
     r.set(seq.view()).unwrap();
     let zoomed = r.frame(2_500);
     let right = px(&zoomed, w, 600, 90);
@@ -741,7 +742,7 @@ fn a_takes_own_zooms_move_onto_the_zoom_track() {
     )
     .unwrap();
     let mut m = Media::studio_take_parts(&folder).into_iter().next().expect("the screen");
-    m.zooms = Some(vec![Zoom { start_ms: 1_000, end_ms: 2_000, scale: 2.0, focus: Focus::Pointer, auto: true }]);
+    m.zooms = Some(vec![Zoom { start_ms: 1_000, end_ms: 2_000, scale: 2.0, focus: Focus::Pointer, auto: true, loupe: None }]);
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
     let id = seq.add_media(m);

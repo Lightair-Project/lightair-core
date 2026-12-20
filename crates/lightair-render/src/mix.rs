@@ -243,6 +243,8 @@ pub struct Recipe {
     parts: Vec<PartSpec>,
     duck: Option<crate::duck::DuckCurve>,
     master: f32,
+    /// The takes' click sounds ([`crate::clicks`]), placed on the timeline.
+    clicks: Vec<crate::clicks::Click>,
 }
 
 impl Recipe {
@@ -283,9 +285,11 @@ impl Recipe {
                 parts.push(spec(FeedSpec::File(source)));
             }
         }
-        (!parts.is_empty()).then(|| Recipe {
+        let clicks = if depth == 0 { crate::clicks::clicks_of(seq) } else { Vec::new() };
+        (!parts.is_empty() || !clicks.is_empty()).then(|| Recipe {
             rate,
             parts,
+            clicks,
             duck: crate::duck::curve(seq),
             master: 10f32.powf(seq.master_db.clamp(-96.0, 24.0) / 20.0),
         })
@@ -308,6 +312,7 @@ pub struct Mix {
     duck: Option<crate::duck::DuckCurve>,
     /// The master fader (a factor).
     master: f32,
+    clicks: Vec<crate::clicks::Click>,
     normalize: Option<Normalize>,
 }
 
@@ -336,7 +341,7 @@ impl Mix {
             };
             parts.push(Part { feed, spec, aligned: Mutex::new(Vec::new()) });
         }
-        Ok(Mix { rate: r.rate, parts, duck: r.duck, master: r.master, normalize: None })
+        Ok(Mix { rate: r.rate, parts, duck: r.duck, master: r.master, clicks: r.clicks, normalize: None })
     }
 
     /// The mix `recipe` makes, the one the last caller asked for when it's the same (else made
@@ -470,6 +475,9 @@ impl Mix {
             for (v, m) in voices.iter_mut().zip(&music) {
                 *v += m;
             }
+        }
+        if !self.clicks.is_empty() {
+            crate::clicks::add(&self.clicks, self.rate, first, &mut voices);
         }
         if self.master != 1.0 {
             voices.iter_mut().for_each(|v| *v *= self.master);

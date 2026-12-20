@@ -87,6 +87,7 @@ pub fn auto(log: &Log, duration_ms: u64) -> Vec<Zoom> {
             scale: DEFAULT_SCALE,
             focus: if spread > SPREAD { Focus::Pointer } else { Focus::Point { x: cx, y: cy } },
             auto: true,
+            loupe: None,
         };
         match zooms.last_mut() {
             Some(prev) if zoom.start_ms <= prev.end_ms + MERGE_MS => {
@@ -102,6 +103,20 @@ pub fn auto(log: &Log, duration_ms: u64) -> Vec<Zoom> {
     zooms.retain(|z| z.end_ms > z.start_ms);
     zooms
 }
+
+/// How far a loupe has grown at source or timeline time `t` (0 not there .. 1 full size): it
+/// grows out of where it looks over [`LOUPE_GROW_MS`] at its start and shrinks back the same way.
+pub fn loupe_grow(z: &Zoom, t: u64) -> f32 {
+    if t < z.start_ms || t >= z.end_ms {
+        return 0.0;
+    }
+    let ramp = (LOUPE_GROW_MS as f32).min((z.end_ms - z.start_ms) as f32 / 2.0).max(1.0);
+    let k = ((t - z.start_ms) as f32 / ramp).min(((z.end_ms - t) as f32 / ramp).max(0.0)).clamp(0.0, 1.0);
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// How long a loupe takes to grow out and to shrink back (ms).
+pub const LOUPE_GROW_MS: u64 = 320;
 
 /// The camera at one moment: the screen magnified `scale` times around (`x`, `y`) (fractions
 /// of the screen).
@@ -172,7 +187,7 @@ impl Camera {
         let (mut vs, mut vx, mut vy) = (0.0f32, 0.0f32, 0.0f32);
         for i in 0..n {
             let t = (i as f64 / HZ * 1000.0) as u64;
-            let zoom = zooms.iter().find(|z| z.start_ms <= t && t < z.end_ms);
+            let zoom = zooms.iter().find(|z| z.loupe.is_none() && z.start_ms <= t && t < z.end_ms);
             let (ts, tx, ty) = match zoom {
                 Some(z) => {
                     let (fx, fy) = match z.focus {
@@ -252,7 +267,7 @@ mod tests {
     #[test]
     fn the_camera_settles_in_a_zoom_and_comes_back_deterministically() {
         let zooms =
-            [Zoom { start_ms: 1_000, end_ms: 4_000, scale: 2.0, focus: Focus::Point { x: 0.9, y: 0.1 }, auto: true }];
+            [Zoom { start_ms: 1_000, end_ms: 4_000, scale: 2.0, focus: Focus::Point { x: 0.9, y: 0.1 }, auto: true, loupe: None }];
         let cam = Camera::build(&zooms, 8_000, |_| None);
         let mid = cam.at(3_500);
         assert!((mid.scale - 2.0).abs() < 0.02, "{mid:?}");

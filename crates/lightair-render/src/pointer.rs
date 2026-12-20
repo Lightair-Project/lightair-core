@@ -19,11 +19,15 @@ pub struct Track {
     keys: Vec<u64>,
     idle_hide: bool,
     hide_typing: bool,
+    /// Stretches (source ms) where the pointer and its clicks are hidden by choice.
+    hidden: Vec<(u64, u64)>,
 }
 
 /// Still this long (ms) and the pointer starts to fade, over [`FADE_MS`].
 const IDLE_MS: u64 = 2_000;
 const FADE_MS: u64 = 300;
+/// The pointer comes back over this long (ms) after a stretch hidden by choice.
+const HIDE_FADE_MS: u64 = 160;
 /// A key held the pointer away for this long after it (ms).
 const TYPING_MS: u64 = 1_200;
 
@@ -115,7 +119,33 @@ impl Track {
             state = Some((nx, ny, nvx, nvy));
             samples.push((nx, ny, nvx));
         }
-        Track { samples, shapes, clicks, moved, keys, idle_hide: settings.idle_hide, hide_typing: settings.hide_typing }
+        Track { samples, shapes, clicks, moved, keys, idle_hide: settings.idle_hide, hide_typing: settings.hide_typing, hidden: Vec::new() }
+    }
+
+    /// The pointer hidden for these stretches (source ms): gone from each one's start, back
+    /// shortly after its end. It is still followed by zooms and loupes (its position stays).
+    pub fn with_hidden(mut self, ranges: &[(u64, u64)]) -> Track {
+        self.hidden = ranges.iter().copied().filter(|r| r.1 > r.0).collect();
+        self
+    }
+
+    /// Whether `t_ms` is inside a stretch hidden by choice.
+    pub fn hidden_at(&self, t_ms: u64) -> bool {
+        self.hidden.iter().any(|&(a, b)| a <= t_ms && t_ms < b)
+    }
+
+    /// 1 shown .. 0 hidden through the stretches hidden by choice, quickly eased at the edges.
+    fn chosen_opacity(&self, t_ms: u64) -> f32 {
+        let mut o = 1.0f32;
+        for &(a, b) in &self.hidden {
+            if t_ms >= a && t_ms < b {
+                return 0.0;
+            }
+            if t_ms >= b && t_ms < b + HIDE_FADE_MS {
+                o = o.min((t_ms - b) as f32 / HIDE_FADE_MS as f32);
+            }
+        }
+        o
     }
 
     /// The pointer at source time `t_ms` (`None` before it's known). `screen_w_px`: the screen's
@@ -128,7 +158,7 @@ impl Track {
         }
         let shape = self.shapes.iter().rev().find(|(t, _)| *t <= t_ms).map_or(0, |s| s.1);
         let tilt = (vx * screen_w_px * 0.012).clamp(-14.0, 14.0);
-        Some(PointerDraw { x, y, shape, opacity: self.opacity_at(t_ms), tilt })
+        Some(PointerDraw { x, y, shape, opacity: self.opacity_at(t_ms) * self.chosen_opacity(t_ms), tilt })
     }
 
     /// Where the pointer is at source time `t_ms`, to a fraction of a millisecond, between the
@@ -171,11 +201,37 @@ impl Track {
         o
     }
 
+    /// The stretches (source ms) the pointer is hidden by its own rules, While typing and Hide
+    /// when idle (not those hidden by choice): where it's mostly faded away.
+    pub fn auto_hidden(&self, duration_ms: u64) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut t = 0;
+        let mut open: Option<u64> = None;
+        while t <= duration_ms {
+            let gone = self.samples.get((t as f64 / 1000.0 * HZ) as usize).is_some_and(|s| !s.0.is_nan())
+                && self.opacity_at(t) < 0.5;
+            match (gone, open) {
+                (true, None) => open = Some(t),
+                (false, Some(a)) => {
+                    out.push((a, t));
+                    open = None;
+                }
+                _ => {}
+            }
+            t += 50;
+        }
+        if let Some(a) = open {
+            out.push((a, duration_ms));
+        }
+        out.retain(|r| r.1 - r.0 >= 200);
+        out
+    }
+
     /// Clicks to draw at `t_ms`: where, and how far along their effect (0..1).
     pub fn clicks_at(&self, t_ms: u64) -> Vec<(f32, f32, f32)> {
         self.clicks
             .iter()
-            .filter(|(t, ..)| *t <= t_ms && t_ms < t + CLICK_MS)
+            .filter(|(t, ..)| *t <= t_ms && t_ms < t + CLICK_MS && !self.hidden_at(*t) && !self.hidden_at(t_ms))
             .map(|&(t, x, y)| (x, y, (t_ms - t) as f32 / CLICK_MS as f32))
             .collect()
     }

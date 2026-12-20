@@ -87,7 +87,8 @@ impl Renderer {
     pub fn new(source: Source, edit: &Edit) -> Result<Renderer, MediaError> {
         let probe = media::probe(&source.video)?;
         let log = source.log.as_ref().and_then(|p| Log::read(p).ok());
-        let pointer = log.as_ref().map(|l| Track::build_with(l, probe.duration_ms, &edit.pointer));
+        let pointer =
+            log.as_ref().map(|l| Track::build_with(l, probe.duration_ms, &edit.pointer).with_hidden(&edit.pointer_hidden));
         let keys = Self::keys_of(log.as_ref(), edit);
         let mut compositor = Compositor::new(edit.size, edit.look).map_err(MediaError::Failed)?;
         Self::set_picture(&mut compositor, edit);

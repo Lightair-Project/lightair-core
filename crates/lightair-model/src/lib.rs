@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod clipboard;
 pub mod colour;
+pub mod click_sound;
 pub mod command;
 pub mod command_list;
 pub mod diff;
@@ -15,6 +16,7 @@ pub mod nested;
 pub mod screen_layouts;
 pub mod templates;
 
+pub use click_sound::{ClickKind, ClickSound};
 pub use clipboard::{Clip, SceneAsset};
 pub use colour::Colour;
 pub use command::{Command, CommandError};

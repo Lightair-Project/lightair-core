@@ -38,6 +38,32 @@ pub struct Zoom {
     /// Made by the automatic zoom (re-made when it runs again); `false` once the user edits it.
     #[serde(default)]
     pub auto: bool,
+    /// A loupe: magnifies a shape around where it looks (`scale` is the magnification) instead
+    /// of zooming the whole frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loupe: Option<Loupe>,
+}
+
+/// A loupe's shape and size.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Loupe {
+    /// A circle; else a rounded box.
+    pub circle: bool,
+    /// Its height as a share of the frame's (0.1–0.5).
+    pub size: f32,
+}
+
+impl Default for Loupe {
+    fn default() -> Self {
+        Loupe { circle: true, size: 0.28 }
+    }
+}
+
+impl Zoom {
+    /// A new zoom of the whole frame.
+    pub fn new(start_ms: u64, end_ms: u64, scale: f32, focus: Focus) -> Zoom {
+        Zoom { start_ms, end_ms, scale, focus, auto: false, loupe: None }
+    }
 }
 
 /// An area hidden for a while (passwords, keys, messages): `x`, `y`, `w`, `h` as fractions of
@@ -370,6 +396,13 @@ pub struct Edit {
     pub keys: lightair_model::Keycaps,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys_hidden: Vec<(u64, u64)>,
+    /// The stretches of the take (source ms) where the pointer, its clicks and click sounds are
+    /// hidden (the pointer is still followed by zooms).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointer_hidden: Vec<(u64, u64)>,
+    /// A sound at each click, mixed from the take's click log when it plays or exports.
+    #[serde(default)]
+    pub click_sound: lightair_model::ClickSound,
     /// The result's size (width, height).
     pub size: (u32, u32),
 }
@@ -388,6 +421,8 @@ impl Edit {
             picture: None,
             keys: Default::default(),
             keys_hidden: Vec::new(),
+            pointer_hidden: Vec::new(),
+            click_sound: Default::default(),
             size: (1920, 1080),
         }
     }

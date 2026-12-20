@@ -182,6 +182,9 @@ impl Placed {
 }
 
 /// A take's pointer on the timeline (for zooms that follow it): where its clip is, its source
+/// A take clip a loupe's pointers were made for: its medium, place, in, out and speed.
+type LoupeKey = (Id, u64, u64, u64, u32);
+
 /// time there, its pointer track, and where its screen is in the frame (fractions).
 struct TakePointer {
     from: u64,
@@ -259,6 +262,8 @@ pub struct SequenceRenderer {
     /// Previews drawn into IOSurfaces for the window (macOS), not read back.
     zero_copy: bool,
     /// The viewer's scopes and false colour, run on a preview's frames.
+    /// The takes' pointers for the loupes, with the clips they were made for.
+    loupe_pointers: Option<(Vec<LoupeKey>, Vec<TakePointer>)>,
     scope_link: Option<crate::scopes::ScopeLink>,
     /// Windows: the composition visual previews are presented into (`IDCompositionVisual*`).
     #[cfg(windows)]
@@ -337,6 +342,7 @@ impl SequenceRenderer {
             scope_link: None,
             #[cfg(windows)]
             visual: 0,
+            loupe_pointers: None,
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             layer: 0,
         })
@@ -572,6 +578,7 @@ impl SequenceRenderer {
 
     /// A studio_take's card in its picture (its rounded, shadowed edge, as fractions cut from
     /// the left, top, right and bottom) and its corners (a fraction of the card's short side);
+        self.loupe_pointers = None;
     /// `None` for other media, or a take with no space around its screen.
     fn take_card(&self, m: &Media) -> Option<((f32, f32, f32, f32), f32)> {
         let folder = m.studio_take.as_ref()?;
@@ -954,6 +961,124 @@ impl SequenceRenderer {
     /// its screen is in the frame.
     fn take_pointers(&self) -> Vec<TakePointer> {
         let main = self.seq.main_track();
+    /// The loupes on the zoom track at `t` as layers over the frame: each magnifies a shape of
+    /// the frame drawn so far (what the zoom track shows) about where it looks, growing out of
+    /// that spot at its start and shrinking back into it at its end. `view` is the canvas camera
+    /// at `t` (the loupe's place is carried through it).
+    fn loupe_pics(&mut self, t: u64, view: Option<crate::zoom::View>) -> Vec<Pic> {
+        if self.seq.zooms_hidden || !self.seq.zooms.iter().any(|z| z.loupe.is_some()) {
+            return Vec::new();
+        }
+        let Some(z) = self.seq.zooms.iter().find(|z| z.loupe.is_some() && z.start_ms <= t && t < z.end_ms).copied()
+        else {
+            return Vec::new();
+        };
+        let loupe = z.loupe.unwrap_or_default();
+        // where it looks, as fractions of the frame
+        let at = match z.focus {
+            crate::edit::Focus::Point { x, y } => Some((x, y)),
+            crate::edit::Focus::Pointer => self.loupe_pointer(t),
+        };
+        let Some((fx, fy)) = at else { return Vec::new() };
+        let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
+        let (cx, cy) = match view.filter(|v| v.scale > 1.0001) {
+            Some(v) => {
+                let (rx, ry, _, _) = v.rect();
+                ((fx - rx) * v.scale * ow, (fy - ry) * v.scale * oh)
+            }
+            None => (fx * ow, fy * oh),
+        };
+        let grow = crate::zoom::loupe_grow(&z, t);
+        if grow <= 0.001 {
+            return Vec::new();
+        }
+        let m = z.scale.max(1.0);
+        let h = loupe.size.clamp(0.1, 0.5) * oh * grow;
+        let (hw, hh) = if loupe.circle { (h / 2.0, h / 2.0) } else { (h * 0.675, h / 2.0) };
+        let radius_of = |hw: f32, hh: f32| if loupe.circle { hw } else { hh * 0.45 };
+        let blank = |filter: crate::sequence::Filter, opacity: f32, uv: (f32, f32, f32, f32), centre, draw, cut| Pic {
+            picture: Picture::Rgba(Vec::new()),
+            size: self.out,
+            center: centre,
+            draw,
+            rotation: 0.0,
+            opacity,
+            premultiplied: false,
+            filter,
+            masks: Vec::new(),
+            effects: Vec::new(),
+            time: 0.0,
+            uv,
+            turn: 0.0,
+            cut: Some(cut),
+            blend: Default::default(),
+            key: None,
+            mask: None,
+            unpremultiply: true,
+            tilt: (0.0, 0.0),
+            adjust: true,
+            grade: None,
+            curves: None,
+        };
+        let mut out = Vec::new();
+        // its soft shadow: the frame darkened under a larger, feathered shape, a little below
+        let spread = (oh * 0.012).max(3.0);
+        let (sx, sy) = (cx, cy + oh * 0.008);
+        let (shw, shh) = (hw + spread, hh + spread);
+        out.push(blank(
+            crate::sequence::Filter { brightness: -0.55, ..Default::default() },
+            0.55 * grow.min(1.0),
+            ((sx - shw) / ow, (sy - shh) / oh, 2.0 * shw / ow, 2.0 * shh / oh),
+            (sx, sy),
+            (2.0 * shw, 2.0 * shh),
+            crate::compose::Cut {
+                centre: (sx, sy),
+                half: (shw, shh),
+                radius: if loupe.circle { shw.min(shh) } else { radius_of(hw, hh) + spread },
+                feather: spread * 1.6,
+                border: 0.0,
+                border_color: [0.0; 4],
+            },
+        ));
+        // the loupe: the part of the frame m times smaller, drawn up to its size, its ring white
+        let (qw, qh) = (hw / m, hh / m);
+        out.push(blank(
+            Default::default(),
+            1.0,
+            ((cx - qw) / ow, (cy - qh) / oh, 2.0 * qw / ow, 2.0 * qh / oh),
+            (cx, cy),
+            (2.0 * hw, 2.0 * hh),
+            crate::compose::Cut {
+                centre: (cx, cy),
+                half: (qw, qh),
+                radius: radius_of(qw, qh),
+                feather: 1.0 / m,
+                border: 2.5 * (oh / 1080.0).max(0.5) / m,
+                border_color: [1.0, 1.0, 1.0, 1.0],
+            },
+        ));
+        out
+    }
+
+    /// Where the take under `t` has its pointer, as fractions of the frame (before the zoom
+    /// camera): the pointers are made once for the clips that are there.
+    fn loupe_pointer(&mut self, t: u64) -> Option<(f32, f32)> {
+        let key: Vec<LoupeKey> = self
+            .seq
+            .tracks
+            .iter()
+            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
+            .flat_map(|tr| &tr.clips)
+            .filter(|c| c.content.is_none() && media_of(&self.media, c.media).is_some_and(|m| m.studio_take.is_some()))
+            .map(|c| (c.media, c.start_ms, c.in_ms, c.out_ms, c.speed.to_bits()))
+            .collect();
+        if self.loupe_pointers.as_ref().is_none_or(|(k, _)| *k != key) {
+            let made = self.take_pointers();
+            self.loupe_pointers = Some((key, made));
+        }
+        self.loupe_pointers.as_ref()?.1.iter().find(|p| p.from <= t && t < p.to).and_then(|p| p.at(t))
+    }
+
         let order: Vec<usize> =
             main.into_iter().chain((0..self.seq.tracks.len()).filter(|i| Some(*i) != main)).collect();
         let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
@@ -1895,6 +2020,10 @@ impl SequenceRenderer {
 }
 
 impl SequenceRenderer {
+        // loupes: magnified shapes over the frame as drawn so far (after the zoom track)
+        let view = self.canvas_view(t);
+        let loupes = self.loupe_pics(t, view);
+        pics.extend(loupes);
     /// Renders `from_ms..to_ms` of the sequence into `out` as `settings` say. `progress(fraction)`
     /// returns false to stop. Where it went (PNG frames: their folder).
     ///

@@ -40,7 +40,7 @@ fn main() {
 
     let mut edit = Edit::new(8_000);
     edit.zooms =
-        vec![Zoom { start_ms: 1_000, end_ms: 7_000, scale: 2.0, focus: Focus::Point { x: 0.7, y: 0.6 }, auto: false }];
+        vec![Zoom { start_ms: 1_000, end_ms: 7_000, scale: 2.0, focus: Focus::Point { x: 0.7, y: 0.6 }, auto: false, loupe: None }];
     edit.look.backdrop = 0;
     edit.look.padding = 0.05;
     for (name, on) in [("off", false), ("on", true)] {
