@@ -209,9 +209,20 @@ const FLAG_GAMUT: u32 = 2;
 const FLAG_ALPHA: u32 = 4;
 const FLAG_DITHER: u32 = 8;
 const FLAG_SWAP_RB: u32 = 16;
+const FLAG_EXTENDED: u32 = 32;
+
+/// What a picture is converted for when it's drawn into an HDR canvas: HDR content kept (not
+/// tone-mapped onto SDR) up to the canvas's peak, `white_nits` being the canvas's 1.0, SDR
+/// content as it is; values past SDR white and colours outside BT.709 (negative) kept, written
+/// sRGB-encoded with the curve mirrored, for a 16-bit float texture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrTarget {
+    pub white_nits: f32,
+    pub peak_nits: f32,
+}
 
 /// The convert pass's uniforms (the layout of `Params` in convert.wgsl).
-fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool) -> Vec<u8> {
+fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool, hdr: Option<HdrTarget>) -> Vec<u8> {
     let c = spec.colour.or_default_for(planes.size.0, planes.size.1);
     let m = ycbcr_matrix(c.matrix);
     let (depth, shift, kind, sub, mut flags) = match planes.kind {
@@ -235,6 +246,9 @@ fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool) -> Vec<u
     if dither {
         flags |= FLAG_DITHER;
     }
+    if hdr.is_some() {
+        flags |= FLAG_EXTENDED;
+    }
     let g = gamut.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     // where chroma sample 0 sits, in luma pixels
     let site_x = if sub.0 == 2 && spec.siting == Siting::Center { 1.0 } else { 0.5 };
@@ -242,10 +256,15 @@ fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool) -> Vec<u
     let transfer = match c.transfer {
         16 => 1u32,
         18 => 2,
+        // linear light, 1.0 being SDR white (a 16-bit float capture of an HDR display)
+        8 => 3,
         _ => 0,
     };
     let peak = if spec.peak_nits > 0.0 { spec.peak_nits } else { 1000.0 };
-    let f: [f32; 40] = [
+    // SDR white: the canvas's for an HDR canvas, else BT.2408's
+    let white = hdr.map_or(SDR_WHITE_NITS, |h| h.white_nits.max(1.0));
+    let canvas_peak = hdr.map_or(0.0, |h| h.peak_nits.max(h.white_nits) / h.white_nits.max(1.0));
+    let f: [f32; 44] = [
         m[0][0],
         m[0][1],
         m[0][2],
@@ -284,16 +303,21 @@ fn params(planes: &Planes, spec: &Spec, linear_out: bool, dither: bool) -> Vec<u
         0.0,
         // the peak in SDR-white units (HLG's peak is its reference display's), SDR white in nits,
         // HLG's system gamma, HLG's display peak
-        (if transfer == 2 { 1000.0 } else { peak }) / SDR_WHITE_NITS,
-        SDR_WHITE_NITS,
+        (if transfer == 2 { 1000.0 } else { peak }) / white,
+        white,
         1.2,
         1000.0,
+        // an HDR canvas's peak in SDR-white units
+        canvas_peak,
+        0.0,
+        0.0,
+        0.0,
     ];
     // planes sampled as normalised values (Direct3D's decoded pictures): the scale back to codes
     let scale = planes.textures.first().map_or(0, |t| norm_scale(t.format()));
     let ayuv = matches!(planes.kind, Kind::Packed444 { ayuv: true, .. }) as u32;
     let u: [u32; 8] = [kind, shift as u32, transfer, flags, spec.turns as u32 % 4, spec.flip as u32, ayuv, scale];
-    let mut out = Vec::with_capacity(192);
+    let mut out = Vec::with_capacity(208);
     for v in f {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -560,6 +584,7 @@ impl Converter {
         pass.draw(0..3, 0..1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resample_pass(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -568,12 +593,13 @@ impl Converter {
         axis: u32,
         last: bool,
         dither: bool,
+        extended: bool,
     ) {
         let mut bytes = Vec::with_capacity(32);
         for v in [from.width() as f32, from.height() as f32, to.width() as f32, to.height() as f32] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        for v in [axis, last as u32, dither as u32, 0] {
+        for v in [axis, last as u32, dither as u32, extended as u32] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         let ub = self.uniform(&bytes);
@@ -596,6 +622,7 @@ impl Converter {
         spec: &Spec,
         format: wgpu::TextureFormat,
         reuse: Option<&wgpu::Texture>,
+        hdr: Option<HdrTarget>,
     ) -> Option<wgpu::Texture> {
         let (w, h) = planes.size;
         if w == 0 || h == 0 {
@@ -613,7 +640,10 @@ impl Converter {
         };
         let scale = out != turned;
         let first = if scale { self.scratch(turned, 0) } else { final_tex.clone() };
-        let ub = self.uniform(&params(planes, spec, scale, dither && !scale));
+        // (an HDR canvas's pictures only into float)
+        let hdr = hdr.filter(|_| !dither);
+        let ub = self.uniform(&params(planes, spec, scale, dither && !scale, hdr));
+        let ext = hdr.is_some();
         let views: Vec<wgpu::TextureView> = planes
             .textures
             .iter()
@@ -654,11 +684,11 @@ impl Converter {
             match (across, down) {
                 (true, true) => {
                     let mid = self.scratch((out.0, turned.1), 1);
-                    self.resample_pass(&mut enc, &first, &mid, 0, false, false);
-                    self.resample_pass(&mut enc, &mid, &final_tex, 1, true, dither);
+                    self.resample_pass(&mut enc, &first, &mid, 0, false, false, ext);
+                    self.resample_pass(&mut enc, &mid, &final_tex, 1, true, dither, ext);
                 }
-                (true, false) => self.resample_pass(&mut enc, &first, &final_tex, 0, true, dither),
-                _ => self.resample_pass(&mut enc, &first, &final_tex, 1, true, dither),
+                (true, false) => self.resample_pass(&mut enc, &first, &final_tex, 0, true, dither, ext),
+                _ => self.resample_pass(&mut enc, &first, &final_tex, 1, true, dither, ext),
             }
         }
         self.queue.submit([enc.finish()]);
@@ -678,6 +708,20 @@ pub fn convert(
     format: wgpu::TextureFormat,
     reuse: Option<&wgpu::Texture>,
 ) -> Option<wgpu::Texture> {
+    convert_for(device, queue, planes, spec, format, reuse, None)
+}
+
+/// [`convert`], for an HDR canvas when `hdr` says so (a float `format` only: an 8-bit one ignores
+/// it).
+pub fn convert_for(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    planes: &Planes,
+    spec: &Spec,
+    format: wgpu::TextureFormat,
+    reuse: Option<&wgpu::Texture>,
+    hdr: Option<HdrTarget>,
+) -> Option<wgpu::Texture> {
     let mut all = CONVERTERS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match all.iter().position(|c| &c.device == device) {
         Some(i) => i,
@@ -686,7 +730,7 @@ pub fn convert(
             all.len() - 1
         }
     };
-    all[i].convert(planes, spec, format, reuse)
+    all[i].convert(planes, spec, format, reuse, hdr)
 }
 
 fn plane_texture(

@@ -4,7 +4,8 @@
 struct Rs {
     // source width and height; destination width and height
     size: vec4<f32>,
-    // axis (0 across, 1 down), last pass (encode, un-premultiply), dither, 0
+    // axis (0 across, 1 down), last pass (encode, un-premultiply), dither, extended (an HDR
+    // canvas's: past 1 and below 0 kept)
     mode: vec4<u32>,
 };
 
@@ -59,13 +60,21 @@ fn resample(o: Out) -> @location(0) vec4<f32> {
         weights = weights + wgt;
     }
     var c = sum / max(weights, 1e-6);
+    let extended = r.mode.w != 0u;
     // the kernel's lobes can go past what's there
-    c = vec4<f32>(max(c.rgb, vec3<f32>(0.0)), clamp(c.a, 0.0, 1.0));
-    c = vec4<f32>(min(c.rgb, vec3<f32>(c.a)), c.a);
+    if extended {
+        c = vec4<f32>(c.rgb, clamp(c.a, 0.0, 1.0));
+    } else {
+        c = vec4<f32>(max(c.rgb, vec3<f32>(0.0)), clamp(c.a, 0.0, 1.0));
+        c = vec4<f32>(min(c.rgb, vec3<f32>(c.a)), c.a);
+    }
     if r.mode.y == 0u {
         return c;
     }
     var rgb = select(vec3<f32>(0.0), c.rgb / c.a, c.a > 0.0);
+    if extended {
+        return vec4<f32>(srgb_encode_extended(rgb), c.a);
+    }
     var out = srgb_encode(min(rgb, vec3<f32>(1.0)));
     if r.mode.z != 0u {
         out = out + vec3<f32>(bayer(o.pos.xy) / 255.0);

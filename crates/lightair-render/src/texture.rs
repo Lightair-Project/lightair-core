@@ -140,6 +140,55 @@ fn plane_texture(
     })
 }
 
+/// The colour a pixel buffer's attachments say (H.273 code points; unspecified where they say
+/// nothing), and its HDR peak in nits (MaxCLL, else the mastering display's maximum luminance).
+fn attached(buffer: &CVPixelBuffer) -> (lightair_media::Colour, Option<f32>) {
+    use objc2_core_foundation::{CFData, CFString};
+    use objc2_core_video::{
+        CVColorPrimariesGetIntegerCodePointForString, CVTransferFunctionGetIntegerCodePointForString,
+        CVYCbCrMatrixGetIntegerCodePointForString, kCVImageBufferColorPrimariesKey,
+        kCVImageBufferContentLightLevelInfoKey, kCVImageBufferMasteringDisplayColorVolumeKey,
+        kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrixKey,
+    };
+    let code = |key: &CFString, f: extern "C-unwind" fn(Option<&CFString>) -> std::ffi::c_int| -> u8 {
+        // SAFETY: a null attachment mode is allowed
+        let value = unsafe { buffer.attachment(key, std::ptr::null_mut()) };
+        value
+            .and_then(|v| v.downcast::<CFString>().ok())
+            .and_then(|s| u8::try_from(f(Some(&s))).ok())
+            .filter(|&n| n != 0)
+            .unwrap_or(2)
+    };
+    let data = |key: &CFString| -> Option<Vec<u8>> {
+        // SAFETY: as above
+        let value = unsafe { buffer.attachment(key, std::ptr::null_mut()) }?;
+        Some(value.downcast::<CFData>().ok()?.to_vec())
+    };
+    // SAFETY: the keys are CoreVideo's constants
+    let colour = unsafe {
+        lightair_media::Colour {
+            primaries: code(kCVImageBufferColorPrimariesKey, CVColorPrimariesGetIntegerCodePointForString),
+            transfer: code(kCVImageBufferTransferFunctionKey, CVTransferFunctionGetIntegerCodePointForString),
+            matrix: code(kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetIntegerCodePointForString),
+            full_range: false,
+        }
+    };
+    // the content light level: MaxCLL then MaxFALL, big-endian 16-bit, in nits
+    // SAFETY: CoreVideo's constant
+    let cll = data(unsafe { kCVImageBufferContentLightLevelInfoKey })
+        .filter(|d| d.len() >= 4)
+        .map(|d| u16::from_be_bytes([d[0], d[1]]) as f32)
+        .filter(|&n| n >= 100.0);
+    // the mastering display: its primaries and white point (16 bytes), then its maximum and
+    // minimum luminance, big-endian 32-bit in 0.0001 nits
+    // SAFETY: CoreVideo's constant
+    let mastering = data(unsafe { kCVImageBufferMasteringDisplayColorVolumeKey })
+        .filter(|d| d.len() >= 24)
+        .map(|d| u32::from_be_bytes([d[16], d[17], d[18], d[19]]) as f32 / 10_000.0)
+        .filter(|&n| n >= 100.0);
+    (colour, cll.or(mastering).map(|n| n.min(10_000.0)))
+}
+
 impl PixelBuffer {
     /// Takes over a `CVPixelBufferRef` and the one reference its caller gave up (a platform's
     /// decoder hands frames across as raw pointers). `None` for a null pointer, or a buffer that
@@ -184,13 +233,21 @@ impl PixelBuffer {
                 .is_none_or(|s| s.turns % 4 == 0 && !s.flip && s.shown(self.coded_size()) == self.coded_size())
     }
 
-    /// How it's converted.
+    /// How it's converted: its own spec, else the colour and HDR peak its attachments say (a
+    /// decoder's or a capture's tags), else BT.709 at its format's range.
     pub fn spec(&self) -> Spec {
         let coded = self.coded_size();
         self.spec.unwrap_or_else(|| {
-            let colour = lightair_media::Colour { full_range: full_range(self.cv_format()), ..Default::default() };
-            Spec::new(colour, coded)
+            let (colour, peak) = attached(&self.buffer);
+            let colour = lightair_media::Colour { full_range: full_range(self.cv_format()), ..colour };
+            Spec { peak_nits: peak.unwrap_or(1000.0), ..Spec::new(colour, coded) }
         })
+    }
+
+    /// The HDR peak its attachments say, in nits: the content light level's MaxCLL, else the
+    /// mastering display's maximum luminance; `None` when neither says.
+    pub fn peak_nits(&self) -> Option<f32> {
+        attached(&self.buffer).1
     }
 
     /// A texture over the same memory (BGRA shown as it is, Metal only; `None` otherwise or on
@@ -243,10 +300,23 @@ impl PixelBuffer {
         format: wgpu::TextureFormat,
         reuse: Option<&wgpu::Texture>,
     ) -> Option<wgpu::Texture> {
+        self.converted_for(device, queue, format, reuse, None)
+    }
+
+    /// [`PixelBuffer::converted`], for an HDR canvas when `hdr` says so
+    /// ([`crate::convert::HdrTarget`]).
+    pub fn converted_for(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        reuse: Option<&wgpu::Texture>,
+        hdr: Option<crate::convert::HdrTarget>,
+    ) -> Option<wgpu::Texture> {
         let planes = self.planes(device)?;
         let mut spec = self.spec();
         spec.out = Some(self.size());
-        crate::convert::convert(device, queue, &planes, &spec, format, reuse)
+        crate::convert::convert_for(device, queue, &planes, &spec, format, reuse, hdr)
     }
 
     /// Its pixels as RGBA bytes at [`PixelBuffer::size`], for what reads frames on the CPU

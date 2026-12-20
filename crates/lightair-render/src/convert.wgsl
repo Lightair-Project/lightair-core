@@ -26,7 +26,10 @@ struct Params {
     site: vec4<f32>,
     // HDR: the content's peak in SDR-white units; SDR white in nits; HLG's system gamma; HLG's peak nits
     tone: vec4<f32>,
-    // kind, bits to drop from each sample, transfer (0 SDR, 1 PQ, 2 HLG), flags
+    // for an HDR canvas (EXTENDED): its peak in SDR-white units, 0, 0, 0
+    canvas: vec4<f32>,
+    // kind, bits to drop from each sample, transfer (0 SDR, 1 PQ, 2 HLG, 3 linear with SDR white
+    // at 1), flags
     mode: vec4<u32>,
     // quarter turns clockwise, mirrored, 0, 0
     turn: vec4<u32>,
@@ -38,6 +41,8 @@ const GAMUT: u32 = 2u;        // convert the primaries to BT.709
 const ALPHA: u32 = 4u;        // the picture has alpha
 const DITHER: u32 = 8u;       // the target is 8-bit
 const SWAP_RB: u32 = 16u;     // BGRA in an RGBA texture
+const EXTENDED: u32 = 32u;    // for an HDR canvas: HDR kept (not tone-mapped onto SDR), values past
+                              // SDR white and outside BT.709 kept, sRGB-encoded mirrored
 
 // kinds
 const K_RGBA_F: u32 = 0u;     // R'G'B'A, float
@@ -128,7 +133,10 @@ fn to_linear(rgb: vec3<f32>) -> vec3<f32> {
         return srgb_decode(rgb);
     }
     var nits: vec3<f32>;
-    if t == 1u {
+    if t == 3u {
+        // linear light, SDR white at 1, in the canvas's terms
+        nits = rgb * p.tone.y;
+    } else if t == 1u {
         nits = pq_eotf(rgb);
     } else {
         // the BT.2100 reference display's OOTF at its peak
@@ -138,9 +146,36 @@ fn to_linear(rgb: vec3<f32>) -> vec3<f32> {
     }
     // to SDR white, then extended Reinhard on luminance: the content's peak lands on white
     let l = max(nits / p.tone.y, vec3<f32>(0.0));
+    if t == 3u {
+        // an HDR canvas: linear light as it is (colours outside the primaries kept); an SDR
+        // one: what's past SDR white clipped, as an SDR capture of the screen shows it
+        if (p.mode.w & EXTENDED) != 0u {
+            return nits / p.tone.y;
+        }
+        return min(l, vec3<f32>(1.0));
+    }
     let y = dot(l, BT2020_Y);
     if y <= 0.0 {
         return vec3<f32>(0.0);
+    }
+    if (p.mode.w & EXTENDED) != 0u {
+        // an HDR canvas: kept as it is up to the canvas's peak; content brighter than that
+        // rolls off from three quarters of it (extended Reinhard past the knee, its own peak
+        // landing on the canvas's)
+        let cp = p.canvas.x;
+        let k = 0.75 * cp;
+        if y <= k {
+            return l;
+        }
+        if p.tone.x <= cp {
+            // (content that says it's no brighter than the canvas: anything past the canvas's
+            // peak anyway held there)
+            return l * (min(y, cp) / y);
+        }
+        let x = (y - k) / (cp - k);
+        let wk = (p.tone.x - k) / (cp - k);
+        let r = min(x * (1.0 + x / (wk * wk)) / (1.0 + x), 1.0);
+        return l * ((k + (cp - k) * r) / y);
     }
     let w = p.tone.x;
     let yd = y * (1.0 + y / (w * w)) / (1.0 + y);
@@ -224,9 +259,16 @@ fn convert(o: Out) -> @location(0) vec4<f32> {
         }
         return vec4<f32>(out, a);
     }
-    let lin = max(gamut(to_linear(rgb)), vec3<f32>(0.0));
+    let extended = (p.mode.w & EXTENDED) != 0u;
+    var lin = gamut(to_linear(rgb));
+    if !extended {
+        lin = max(lin, vec3<f32>(0.0));
+    }
     if linear_out {
         return vec4<f32>(lin * a, a);
+    }
+    if extended {
+        return vec4<f32>(srgb_encode_extended(lin), a);
     }
     var out = srgb_encode(min(lin, vec3<f32>(1.0)));
     if (p.mode.w & DITHER) != 0u {

@@ -635,6 +635,9 @@ pub struct Compositor {
     /// An HDR compositor ([`Compositor::new_hdr`]): linear light in a 16-bit float target,
     /// pictures' values past SDR's range kept.
     extended: bool,
+    /// An HDR compositor's SDR white and peak in nits: what decoded and captured pictures are
+    /// converted for ([`Compositor::set_hdr_levels`]).
+    hdr_levels: (f32, f32),
     /// BGRA frames asked for where the GPU can't draw BGRA: drawn RGBA, swapped on read-back.
     swap: bool,
     /// The last frame was for a layer or visual that gave no texture to draw into: it wasn't
@@ -907,6 +910,13 @@ impl Compositor {
         self.extended
     }
 
+    /// An HDR compositor's SDR white (its 1.0) and the peak it's mastered for, in nits: HDR
+    /// pictures (PQ, HLG, a linear HDR capture) are drawn at their brightness against that
+    /// white, those brighter than the peak rolled off to it (203 and 1000 until set).
+    pub fn set_hdr_levels(&mut self, white_nits: f32, peak_nits: f32) {
+        self.hdr_levels = (white_nits.max(1.0), peak_nits.max(white_nits));
+    }
+
     fn new_in(size: (u32, u32), look: Look, bgra: bool, linear: bool, float: bool) -> Result<Compositor, String> {
         let (device, queue) = gpu()?;
         // BGRA where the GPU draws and reads it back; OpenGL ES (which says it can, then reads
@@ -1097,6 +1107,7 @@ impl Compositor {
             missed: false,
             linear,
             extended: linear && float,
+            hdr_levels: (203.0, 1000.0),
             swap,
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             out_format,
@@ -1403,7 +1414,12 @@ impl Compositor {
                     // on the GPU into the slot's own 16-bit float texture, the buffer kept until
                     // the GPU has read it
                     let reuse = self.converted.get(&i);
-                    match b.converted(&self.device, &self.queue, wgpu::TextureFormat::Rgba16Float, reuse) {
+                    // (an HDR compositor's: kept HDR, past SDR white)
+                    let hdr = self.extended.then_some(crate::convert::HdrTarget {
+                        white_nits: self.hdr_levels.0,
+                        peak_nits: self.hdr_levels.1,
+                    });
+                    match b.converted_for(&self.device, &self.queue, wgpu::TextureFormat::Rgba16Float, reuse, hdr) {
                         Some(t) => {
                             let size = (t.width(), t.height());
                             self.converted.insert(i, t.clone());

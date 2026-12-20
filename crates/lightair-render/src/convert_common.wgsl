@@ -25,6 +25,12 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(a, vec3<f32>(1.0 / 2.4)) - 0.055, a * 12.92, a <= vec3<f32>(0.0031308));
 }
 
+// srgb_encode for extended values: past 1 kept, the curve mirrored below 0 (an HDR canvas's
+// pictures, convert.rs's `HdrTarget`)
+fn srgb_encode_extended(c: vec3<f32>) -> vec3<f32> {
+    return sign(c) * srgb_encode(abs(c));
+}
+
 fn bayer(pos: vec2<f32>) -> f32 {
     let x = u32(pos.x) & 3u;
     let y = u32(pos.y) & 3u;
