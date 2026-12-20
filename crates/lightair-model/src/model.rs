@@ -607,6 +607,10 @@ pub struct ScreenZoomPointer {
     pub camera_background: bool,
     /// A sound at each click, kept with the take (off by default).
     pub click_sound: crate::click_sound::ClickSound,
+    /// How often a take records the scene's screens, frames a second (0: the canvas's rate). The
+    /// screen captures run at it while it's set, so a take starts at it (120 needs a 120 Hz
+    /// display). Cameras record at their own rate.
+    pub record_fps: u32,
 }
 
 impl ScreenZoomPointer {
@@ -637,6 +641,7 @@ impl Default for ScreenZoomPointer {
             keys: Default::default(),
             camera_background: true,
             click_sound: Default::default(),
+            record_fps: 0,
         }
     }
 }
