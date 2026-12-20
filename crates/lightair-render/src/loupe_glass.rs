@@ -1,6 +1,6 @@
 //! A loupe's glass (docs/plans/screen-studio-leftovers.md, the loupe): the magnified picture
-//! under it bends in towards the rim as a thick lens does, with a touch of colour fringe there,
-//! the rim shaded inside and lit along its top left; inside, a shade brighter than the frame.
+//! under it bends in towards the rim as a thick lens does, with a touch of colour fringe there;
+//! inside, a shade brighter than the frame. No light or shade drawn on the glass itself.
 //! Worked out on the lens's own small picture (a few hundred pixels a side), on the CPU.
 
 /// The lens `size` (w, h) seen through glass, from `frame` (`window` pixels, RGBA, centred on
@@ -33,15 +33,9 @@ pub fn glass(frame: &[u8], window: (u32, u32), size: (u32, u32), corner: f32, ci
             let mid = sample(frame, fw, fh, at(bend));
             let blue = sample(frame, fw, fh, at(bend * (1.0 - fringe)))[2];
             let mut c = [red, mid[1], blue];
-            // a shade brighter than the frame; the rim shaded inside
-            let shade = 1.04 * (1.0 - 0.3 * smooth(0.86, 1.0, r));
-            // lit along its top left
-            let len = (dx * dx + dy * dy).sqrt().max(1e-4);
-            let facing = ((-0.6 * dx - 0.8 * dy) / len).max(0.0);
-            let light = facing.powi(6) * smooth(0.8, 0.97, r) * 0.45;
+            // a shade brighter than the frame (no lighting on the glass: owner, 21 Dec)
             for v in &mut c {
-                let lit = (*v / 255.0 * shade).min(1.0);
-                *v = (lit + (1.0 - lit) * light) * 255.0;
+                *v = (*v * 1.04).min(255.0);
             }
             out[i] = c[0].round().clamp(0.0, 255.0) as u8;
             out[i + 1] = c[1].round().clamp(0.0, 255.0) as u8;

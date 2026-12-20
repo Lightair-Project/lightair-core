@@ -1202,8 +1202,7 @@ impl SequenceRenderer {
 
     /// The loupe's lens as a picture: `frame` (what's under it drawn again through its m×
     /// camera, at the window's size: every layer from its own pixels, so text stays sharp)
-    /// through glass: the picture bends in at the rim with a touch of colour fringe, the rim
-    /// shaded inside and lit at its top left.
+    /// through glass: the picture bends in at the rim with a touch of colour fringe.
     fn lens_pic(&self, lens: &Lens, frame: &[u8], window: (u32, u32)) -> Pic {
         let (w, h) = ((lens.half.0 * 2.0).ceil().max(2.0) as u32, (lens.half.1 * 2.0).ceil().max(2.0) as u32);
         let glass = crate::loupe_glass::glass(frame, window, (w, h), lens.radius / lens.half.0.max(1.0), lens.circle);
