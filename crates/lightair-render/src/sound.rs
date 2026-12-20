@@ -125,6 +125,7 @@ pub const SOUND_EFFECTS: &[&str] = &[
     "audio.reverb",
     "audio.delay",
     "audio.pitch",
+    "audio.ducker",
 ];
 
 /// An effect's settings as the audio engine's (its kind's defaults where a setting is missing);
@@ -141,6 +142,19 @@ pub fn effect_params(e: &ClipEffect) -> Option<Params> {
     let num = |k: &str, d: f32| s.get(k).and_then(|v| v.as_f64()).map_or(d, |v| v as f32);
     let flag = |k: &str, d: bool| s.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
     Some(match e.kind.as_str() {
+        // turned down while another track is heard: its key comes from that track, in the mix
+        // (`crate::mix`), as Live's strip keys it
+        "audio.ducker" => Params::Ducker(DuckerParams {
+            source: s
+                .get("source")
+                .and_then(|v| serde_json::from_value::<lightair_model::Id>(v.clone()).ok())
+                .map_or(0, |id| id.0.as_u128()),
+            amount_db: num("amount_db", 12.0),
+            threshold_db: num("threshold_db", -40.0),
+            attack_ms: num("attack_ms", 30.0),
+            hold_ms: num("hold_ms", 300.0),
+            release_ms: num("release_ms", 600.0),
+        }),
         "audio.voice" => Params::Voice(VoiceParams {
             amount: num("amount", 0.5).clamp(0.0, 1.0),
             podcast: num("character", 0.0) >= 0.5 || flag("podcast", false),

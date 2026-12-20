@@ -342,6 +342,12 @@ impl Mix {
 
     /// The mix a recipe makes.
     pub fn of_recipe(r: Recipe) -> Result<Mix, MediaError> {
+        Self::made(r, false)
+    }
+
+    /// The mix a recipe makes; `played`: it's the player's (its plugins' instances are the ones
+    /// their windows show).
+    fn made(r: Recipe, played: bool) -> Result<Mix, MediaError> {
         let mut parts = Vec::with_capacity(r.parts.len());
         for spec in r.parts {
             let feed = match &spec.feed {
@@ -357,14 +363,18 @@ impl Mix {
             };
             parts.push(Part { feed, spec, aligned: Mutex::new(Vec::new()) });
         }
-        let stages = r
+        let mut stages: Vec<Stage> = r
             .tracks
             .into_iter()
             .map(|spec| {
                 let of: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.spec.track == spec.id).map(|(i, _)| i).collect();
-                Stage::new(spec, of, r.rate)
+                Stage::new(spec, of, r.rate, played)
             })
             .collect();
+        let ids: Vec<Id> = stages.iter().map(|s| s.spec.id).collect();
+        for s in &mut stages {
+            s.find_keys(&ids);
+        }
         Ok(Mix { rate: r.rate, parts, stages, duck: r.duck, master: r.master, clicks: r.clicks, normalize: None })
     }
 
@@ -380,7 +390,7 @@ impl Mix {
             return Ok(m.clone());
         }
         // (the one before is let go after: the sources both read stay read)
-        let mix = Arc::new(Self::of_recipe(recipe.clone())?);
+        let mix = Arc::new(Self::made(recipe.clone(), true)?);
         *last = Some((recipe, mix.clone()));
         Ok(mix)
     }
@@ -475,8 +485,17 @@ impl Mix {
     fn mixed(&self, first: f64, frames: usize, levels: Option<&mut Vec<TrackLevel>>) -> Vec<f32> {
         let mut out = vec![0f32; frames * CHANNELS];
         let mut tracks: Vec<TrackLevel> = Vec::new();
+        // a keyed effect's key: its key track through that track's strip (with a state of its
+        // own, following the keyed track's stretch), mono after its fader; a key track's own keys
+        // aren't followed further
+        let none: KeyOf = &|_, _, _, _| None;
+        let key = |src: usize, run: &mut Option<Run>, from: f64, n: usize| -> Option<Vec<f32>> {
+            let s = self.stages.get(src)?;
+            let out = s.render_with(run, from, n, |f, m| self.track_sum(s, f, m), none);
+            Some(out.as_chunks::<CHANNELS>().0.iter().map(|f| (f[0] + f[1]) * 0.5).collect())
+        };
         for st in &self.stages {
-            let sum = st.render(first, frames, |from, n| self.track_sum(st, from, n));
+            let sum = st.render(first, frames, |from, n| self.track_sum(st, from, n), &key);
             if levels.is_some() {
                 let peak = sum
                     .as_chunks::<CHANNELS>()
@@ -741,33 +760,51 @@ struct Stage {
     /// Its parts (indexes into the mix's).
     parts: Vec<usize>,
     params: Vec<lightair_audio::dsp::Params>,
+    /// For each effect keyed by another track (a ducker), that track's stage (index into the
+    /// mix's).
+    keys: Vec<Option<usize>>,
     rate: u32,
     run: Mutex<Option<Run>>,
 }
 
 /// A track's effects as they've run: the processors, how far the track's sound has been fed to
-/// them (frame), and what they've made that hasn't been asked for yet, from frame `ready_from`.
+/// them (frame), what they've made that hasn't been asked for yet (from frame `ready_from`), and
+/// for each keyed effect its key track's strip running alongside (its own state, so the key
+/// follows the same stretch).
 struct Run {
     chain: Vec<Box<dyn lightair_audio::dsp::Processor>>,
     fed: f64,
     ready_from: f64,
     ready: std::collections::VecDeque<f32>,
+    key_runs: Vec<Option<Run>>,
 }
 
+/// A keyed effect's key for a stretch: the key track's stage (index), its own running state, the
+/// first frame and how many; mono, after the key track's fader (as Live keys it).
+type KeyOf<'a> = &'a dyn Fn(usize, &mut Option<Run>, f64, usize) -> Option<Vec<f32>>;
+
 impl Stage {
-    fn new(spec: TrackSpec, parts: Vec<usize>, rate: u32) -> Stage {
-        let params = spec
+    fn new(spec: TrackSpec, parts: Vec<usize>, rate: u32, played: bool) -> Stage {
+        let params: Vec<lightair_audio::dsp::Params> = spec
             .effects
             .iter()
             .filter_map(|e| {
                 if e.kind == crate::plugin_host::KIND {
-                    let plugin = crate::plugin_host::load(&e.settings, rate);
+                    let plugin = crate::plugin_host::load(e.id, &e.settings, rate, played);
                     return Some(lightair_audio::dsp::Params::Plugin(lightair_audio::dsp::PluginParams { plugin }));
                 }
                 sound::effect_params(e)
             })
             .collect();
-        Stage { spec, parts, params, rate, run: Mutex::new(None) }
+        let keys = vec![None; params.len()];
+        Stage { spec, parts, params, keys, rate, run: Mutex::new(None) }
+    }
+
+    /// Ties each keyed effect to its key track's stage, once every track's is made.
+    fn find_keys(&mut self, ids: &[Id]) {
+        for (k, p) in self.keys.iter_mut().zip(&self.params) {
+            *k = p.sidechain().and_then(|src| ids.iter().position(|id| id.0.as_u128() == src && *id != self.spec.id));
+        }
     }
 
     /// Trim (and polarity) and mono, before the effects.
@@ -794,9 +831,9 @@ impl Stage {
         }
     }
 
-    /// The track through its strip from frame `first`, `frames` long; `sum` gives its parts
-    /// summed for any stretch.
-    fn render(&self, first: f64, frames: usize, sum: impl Fn(f64, usize) -> Vec<f32>) -> Vec<f32> {
+    /// The track through its strip from frame `first`, `frames` long, with its own state; `sum`
+    /// gives its parts summed for any stretch, `key` a keyed effect's key.
+    fn render(&self, first: f64, frames: usize, sum: impl Fn(f64, usize) -> Vec<f32>, key: KeyOf) -> Vec<f32> {
         if self.params.is_empty() {
             let mut b = sum(first, frames);
             self.front(&mut b);
@@ -804,41 +841,61 @@ impl Stage {
             return b;
         }
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        self.render_with(&mut run, first, frames, sum, key)
+    }
+
+    /// As [`Stage::render`], with the state given (a keyed effect's key track runs with one of
+    /// its own).
+    fn render_with(
+        &self,
+        run: &mut Option<Run>,
+        first: f64,
+        frames: usize,
+        sum: impl Fn(f64, usize) -> Vec<f32>,
+        key: KeyOf,
+    ) -> Vec<f32> {
+        if self.params.is_empty() {
+            let mut b = sum(first, frames);
+            self.front(&mut b);
+            self.back(&mut b);
+            return b;
+        }
         // a render that doesn't follow the last one: the effects start fresh, a little before
         if run.as_ref().is_none_or(|r| (r.ready_from - first).abs() > 1e-6) {
             let chain: Vec<Box<dyn lightair_audio::dsp::Processor>> =
                 self.params.iter().map(|p| p.make(self.rate as f32)).collect();
             let latency: usize = chain.iter().map(|p| p.latency()).sum();
             let fed = (first - SETTLE_S * self.rate as f64).max(0.0).floor();
-            *run = Some(Run { chain, fed, ready_from: fed - latency as f64, ready: Default::default() });
+            let key_runs = (0..chain.len()).map(|_| None).collect();
+            *run = Some(Run { chain, fed, ready_from: fed - latency as f64, ready: Default::default(), key_runs });
         }
-        let r = run.as_mut().expect("made above");
-        let ctx = lightair_audio::dsp::Ctx { sample_rate: self.rate as f32, key: None };
+        let Run { chain, fed, ready_from, ready, key_runs } = run.as_mut().expect("made above");
         let want = first + frames as f64;
         let (mut l, mut rr) = (vec![0f32; lightair_audio::MAX_BLOCK], vec![0f32; lightair_audio::MAX_BLOCK]);
-        while r.ready_from + (r.ready.len() / CHANNELS) as f64 + 1e-6 < want {
+        while *ready_from + (ready.len() / CHANNELS) as f64 + 1e-6 < want {
             let n = lightair_audio::MAX_BLOCK;
-            let mut block = sum(r.fed, n);
+            let mut block = sum(*fed, n);
             self.front(&mut block);
             for (i, f) in block.as_chunks::<CHANNELS>().0.iter().enumerate() {
                 (l[i], rr[i]) = (f[0], f[1]);
             }
-            for p in &mut r.chain {
+            for (j, p) in chain.iter_mut().enumerate() {
+                let k = self.keys[j].and_then(|src| key(src, &mut key_runs[j], *fed, n));
+                let ctx = lightair_audio::dsp::Ctx { sample_rate: self.rate as f32, key: k.as_deref() };
                 p.process(&mut l[..n], &mut rr[..n], &ctx);
             }
             for i in 0..n {
-                r.ready.push_back(l[i]);
-                r.ready.push_back(rr[i]);
+                ready.push_back(l[i]);
+                ready.push_back(rr[i]);
             }
-            r.fed += n as f64;
+            *fed += n as f64;
         }
         // what came before `first` (the settling, the effects' latency) isn't heard
-        let skip = ((first - r.ready_from).round().max(0.0) as usize).min(r.ready.len() / CHANNELS);
-        r.ready.drain(..skip * CHANNELS);
-        r.ready_from += skip as f64;
-        let mut out: Vec<f32> = r.ready.drain(..(frames * CHANNELS).min(r.ready.len())).collect();
+        let skip = ((first - *ready_from).round().max(0.0) as usize).min(ready.len() / CHANNELS);
+        ready.drain(..skip * CHANNELS);
+        let mut out: Vec<f32> = ready.drain(..(frames * CHANNELS).min(ready.len())).collect();
         out.resize(frames * CHANNELS, 0.0);
-        r.ready_from = first + frames as f64;
+        *ready_from = first + frames as f64;
         self.back(&mut out);
         out
     }
