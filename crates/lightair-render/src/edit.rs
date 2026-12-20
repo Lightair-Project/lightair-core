@@ -107,8 +107,8 @@ impl Default for Pointer {
 /// screen, so a take looks as it was recorded until a backdrop and padding are chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Look {
-    /// A backdrop gradient (`compose::BACKDROPS`), or none (-1): nothing drawn behind the
-    /// screen (what's under the screen's layer shows, else black).
+    /// Older takes' backdrop: one of [`crate::sequence::Background::SCREEN`] by number, or none
+    /// (-1). Read into [`Edit::backdrop`] ([`Edit::backdrop_now`]); new takes leave it at -1.
     pub backdrop: i64,
     /// Space around the screen, as a fraction of the result's height.
     pub padding: f32,
@@ -386,10 +386,14 @@ pub struct Edit {
     pub look: Look,
     #[serde(default)]
     pub zoom_feel: ZoomFeel,
-    /// A picture (a wallpaper, or the person's own) behind the screen in place of the backdrop's
-    /// gradient: its file's path.
+    /// Older takes' picture behind the screen (its file's path): read into [`Edit::backdrop`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
+    /// What's behind the screen: a colour, a gradient or a picture, as a canvas's background is
+    /// (one model and one set of gradients for both); `None`: nothing (what's under the take
+    /// shows, else black).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop: Option<crate::sequence::Background>,
     /// The keys pressed, drawn over the screen (docs/plans/keycaps.md), and the stretches of the
     /// take (source ms) where none are shown.
     #[serde(default)]
@@ -419,12 +423,31 @@ impl Edit {
             look: Look::default(),
             zoom_feel: ZoomFeel::default(),
             picture: None,
+            backdrop: None,
             keys: Default::default(),
             keys_hidden: Vec::new(),
             pointer_hidden: Vec::new(),
             click_sound: Default::default(),
             size: (1920, 1080),
         }
+    }
+
+    /// What's behind the screen: its backdrop, or an older take's picture or numbered backdrop.
+    pub fn backdrop_now(&self) -> Option<crate::sequence::Background> {
+        if let Some(b) = &self.backdrop {
+            return Some(b.clone());
+        }
+        if let Some(p) = &self.picture {
+            return Some(crate::sequence::Background::Picture { path: p.clone() });
+        }
+        crate::sequence::Background::of_screen_backdrop(self.look.backdrop)
+    }
+
+    /// The backdrop set (the older fields cleared, so they never come back).
+    pub fn set_backdrop(&mut self, backdrop: Option<crate::sequence::Background>) {
+        self.backdrop = backdrop;
+        self.picture = None;
+        self.look.backdrop = -1;
     }
 
     pub fn load(path: &std::path::Path) -> std::io::Result<Edit> {

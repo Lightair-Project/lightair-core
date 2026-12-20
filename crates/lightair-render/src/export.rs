@@ -117,14 +117,15 @@ impl Renderer {
         Some(crate::keycaps::Track::build(&crate::keycaps::events_of(log), &edit.keys, &edit.keys_hidden))
     }
 
-    /// The backdrop's picture (if the edit has one and it opens): read to cover the result, at
-    /// most as wide as 2560.
+    /// The backdrop (a colour, a gradient or a picture: the edit's background) drawn once to
+    /// cover the result, at most 2560 wide, and given to the compositor to draw behind the
+    /// screen.
     fn set_picture(compositor: &mut Compositor, edit: &Edit) {
-        let Some(path) = edit.picture.as_deref().map(std::path::Path::new) else { return };
-        let Ok(c) = media::contents(path) else { return };
-        let k = (2560.0 / c.width.max(1) as f32).min(1.0);
-        let size = (((c.width as f32 * k) as u32).max(2) & !1, ((c.height as f32 * k) as u32).max(2) & !1);
-        if let Ok(rgba) = media::frame_at(path, 0, size) {
+        let Some(bg) = edit.backdrop_now() else { return };
+        let (w, h) = (edit.size.0.max(2) as f32, edit.size.1.max(2) as f32);
+        let k = (2560.0 / w.max(h)).min(1.0);
+        let size = (((w * k) as u32).max(2), ((h * k) as u32).max(2));
+        if let Some(rgba) = bg.raster(size.0, size.1) {
             compositor.set_wallpaper(Some((&rgba, size)));
         }
     }

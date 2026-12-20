@@ -258,6 +258,8 @@ pub struct SequenceRenderer {
     frames: HashMap<u64, std::sync::Arc<crate::frames::Drawn>>,
     /// The background's gradient drawn: what, at what size, its RGBA.
     backdrop: Option<(crate::sequence::Gradient, (u32, u32), Vec<u8>)>,
+    /// The background's picture read: its file, at what size, its RGBA.
+    picture_backdrop: Option<(String, (u32, u32), Vec<u8>)>,
     /// The most a preview's frames are (`None`: the sequence's size), and the size they are.
     preview: Option<(u32, u32)>,
     out: (u32, u32),
@@ -369,6 +371,7 @@ impl SequenceRenderer {
             take_looks: Default::default(),
             made: Default::default(),
             backdrop: None,
+            picture_backdrop: None,
             frames: HashMap::new(),
             preview,
             out,
@@ -1007,6 +1010,20 @@ impl SequenceRenderer {
                     self.backdrop = Some((g, size, px));
                 }
                 let px = self.backdrop.as_ref().map(|(_, _, px)| px.clone()).unwrap_or_default();
+                vec![full(Picture::Rgba(px), size)]
+            }
+            Some(Background::Picture { path }) => {
+                // read once at most 1920 wide or tall, covering the frame, kept while it stays
+                let k = (1920.0 / w.max(h).max(1.0)).min(1.0);
+                let size = (((w * k).round() as u32).max(2), ((h * k).round() as u32).max(2));
+                if self.picture_backdrop.as_ref().is_none_or(|(p, s, _)| p != path || *s != size) {
+                    let px = Background::Picture { path: path.clone() }.raster(size.0, size.1).unwrap_or_default();
+                    self.picture_backdrop = Some((path.clone(), size, px));
+                }
+                let px = self.picture_backdrop.as_ref().map(|(_, _, px)| px.clone()).unwrap_or_default();
+                if px.is_empty() {
+                    return vec![];
+                }
                 vec![full(Picture::Rgba(px), size)]
             }
             Some(Background::Blur { amount, dim }) => {

@@ -1768,6 +1768,9 @@ pub enum Background {
     Backdrop { name: String },
     /// A gradient, its values kept in the project (a preset picked, or one of the person's own).
     Gradient { gradient: Gradient },
+    /// A picture (an image file: a wallpaper, or the person's own), covering the frame, cut to
+    /// fit.
+    Picture { path: String },
 }
 
 /// A built-in gradient: its name, its group in the picker, and what it is.
@@ -1834,10 +1837,58 @@ impl Background {
         rad("Rose", &[(0.0, 0xFFD6E0), (1.0, 0xE46A8E)]),
         rad("Teal light", &[(0.0, 0x2DD4BF), (1.0, 0x064E4A)]),
         rad("Ember", &[(0.0, 0xFF8A3D), (1.0, 0x3A0D02)]),
+        // a screen recording's backdrops (a take's, and the Studio's backdrop source)
+        lin("Twilight", "Screen", 125.0, &[(0.0, 0x1E1B4B), (0.5, 0x6D28D9), (1.0, 0xF472B6)]),
+        lin("Tide", "Screen", 210.0, &[(0.0, 0x0B3B5C), (0.5, 0x1D7FA8), (1.0, 0x7DD3C0)]),
+        lin("Sunset", "Screen", 150.0, &[(0.0, 0x3B0A0A), (0.5, 0xB4361C), (1.0, 0xF6A04D)]),
+        lin("Meadow", "Screen", 240.0, &[(0.0, 0x0F3D3A), (0.5, 0x2F9E7A), (1.0, 0xC8F2D8)]),
+        lin("Slate", "Screen", 180.0, &[(0.0, 0x111214), (0.5, 0x2A2D33), (1.0, 0x4A4F59)]),
+        lin("Sand", "Screen", 110.0, &[(0.0, 0x8A6A4A), (0.5, 0xD8BC94), (1.0, 0xF3E6D0)]),
     ];
 
+    /// A screen recording's backdrops, in the order older takes and the Studio's backdrop
+    /// source number them (a take's `Look::backdrop`, the source's `preset`).
+    pub const SCREEN: [&str; 6] = ["Twilight", "Tide", "Sunset", "Meadow", "Slate", "Sand"];
+
+    /// The screen backdrop an older take or the Studio's backdrop source numbers `i` (none
+    /// below 0).
+    pub fn of_screen_backdrop(i: i64) -> Option<Background> {
+        let name = Self::SCREEN.get(usize::try_from(i).ok()?.min(Self::SCREEN.len() - 1))?;
+        Self::of_preset(name)
+    }
+
+    /// What it draws at `w`×`h`, RGBA: a colour, a gradient, or a picture covering it, cut to
+    /// fit. `None` for the blur (it's made of the picture under it) or a picture that won't
+    /// open.
+    pub fn raster(&self, w: u32, h: u32) -> Option<Vec<u8>> {
+        let (w, h) = (w.max(1), h.max(1));
+        match self {
+            Background::Color { color } => {
+                Some([(color >> 16) as u8, (color >> 8) as u8, *color as u8, 255].repeat((w * h) as usize))
+            }
+            Background::Backdrop { .. } | Background::Gradient { .. } => Some(self.gradient()?.raster(w, h)),
+            Background::Picture { path } => {
+                let path = std::path::Path::new(path);
+                let c = crate::media::contents(path).ok()?;
+                let (pw, ph) = (c.width.max(1) as f32, c.height.max(1) as f32);
+                // read at the size that covers the frame, then the middle cut out
+                let k = (w as f32 / pw).max(h as f32 / ph);
+                let size = (((pw * k).ceil() as u32).max(w), ((ph * k).ceil() as u32).max(h));
+                let rgba = crate::media::frame_at(path, 0, size).ok()?;
+                let (x0, y0) = ((size.0 - w) / 2, (size.1 - h) / 2);
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    let s = (((y + y0) * size.0 + x0) * 4) as usize;
+                    out.extend_from_slice(rgba.get(s..s + (w * 4) as usize)?);
+                }
+                Some(out)
+            }
+            Background::Blur { .. } => None,
+        }
+    }
+
     /// The picker's groups, in order.
-    pub const GROUPS: &[&str] = &["Soft", "Deep", "Vivid", "Spotlight"];
+    pub const GROUPS: &[&str] = &["Soft", "Deep", "Vivid", "Spotlight", "Screen"];
 
     fn default_amount() -> f32 {
         0.6

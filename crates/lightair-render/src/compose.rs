@@ -11,16 +11,6 @@ use crate::edit::Look;
 use crate::shapes::{self, Bitmap, RES};
 use crate::zoom::View;
 
-/// The backdrops' colours (0xRRGGBB) and angle (degrees): the same list as the live source.
-pub const BACKDROPS: &[([u32; 3], f32)] = &[
-    ([0x1E1B4B, 0x6D28D9, 0xF472B6], 35.0),
-    ([0x0B3B5C, 0x1D7FA8, 0x7DD3C0], 120.0),
-    ([0x3B0A0A, 0xB4361C, 0xF6A04D], 60.0),
-    ([0x0F3D3A, 0x2F9E7A, 0xC8F2D8], 150.0),
-    ([0x111214, 0x2A2D33, 0x4A4F59], 90.0),
-    ([0x8A6A4A, 0xD8BC94, 0xF3E6D0], 20.0),
-];
-
 /// Floats in the shader's uniform block (`U`).
 const U_LEN: usize = 124;
 
@@ -713,7 +703,6 @@ pub struct Cut {
 
 /// Which texture a draw samples.
 enum Tex {
-    Blank,
     Screen,
     Wallpaper,
     Sprite(Sprite),
@@ -761,6 +750,9 @@ pub struct Compositor {
     sprites: HashMap<Sprite, (wgpu::Texture, (f32, f32))>,
     /// A picture drawn as the backdrop instead of its gradient (a wallpaper or the person's own).
     wallpaper: Option<(wgpu::Texture, (u32, u32))>,
+    /// The wallpaper is a numbered screen backdrop the look asked for (`Look::backdrop`), drawn
+    /// here because no picture was given: which one.
+    wallpaper_of: Option<i64>,
     /// Picture layers' textures, by position in the frame.
     slots: Vec<(wgpu::Texture, (u32, u32))>,
     /// macOS, iOS: the decoders' buffers drawn in the last frame (their memory is the slots'
@@ -1260,6 +1252,7 @@ impl Compositor {
             look,
             screen: None,
             wallpaper: None,
+            wallpaper_of: None,
             sprites: HashMap::new(),
             slots: Vec::new(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1345,6 +1338,7 @@ impl Compositor {
     /// A picture drawn behind the screen in place of the backdrop's gradient (`None`: the gradient
     /// again). RGBA, `size` pixels; it covers the result, cropped to fit.
     pub fn set_wallpaper(&mut self, picture: Option<(&[u8], (u32, u32))>) {
+        self.wallpaper_of = None;
         self.wallpaper = picture.map(|(rgba, size)| (Self::texture_of(&self.device, &self.queue, rgba, size), size));
     }
 
@@ -1371,6 +1365,15 @@ impl Compositor {
     /// samples, blended in as a running average, and the pointer as a streak of copies
     /// ([`crate::motion_blur`]). `None`: the frame as it always was.
     pub fn render_with_blur(&mut self, f: &Frame, blur: Option<&crate::motion_blur::Blur>) -> Vec<u8> {
+        // a look that numbers one of the screen backdrops (an older take's, a compositor made
+        // from a look alone) and no picture given: that backdrop, drawn once as the picture
+        if (self.wallpaper.is_none() || self.wallpaper_of.is_some()) && self.wallpaper_of != Some(self.look.backdrop) {
+            let wanted = self.look.backdrop;
+            let size = ((self.size.0 / 2).max(2), (self.size.1 / 2).max(2));
+            let raster = crate::sequence::Background::of_screen_backdrop(wanted).and_then(|b| b.raster(size.0, size.1));
+            self.wallpaper = raster.map(|rgba| (Self::texture_of(&self.device, &self.queue, &rgba, size), size));
+            self.wallpaper_of = Some(wanted);
+        }
         // the screen's texture, made again only when its size changes
         if self.screen.as_ref().is_none_or(|(_, s)| *s != f.screen_size) {
             let t = Self::texture_of(&self.device, &self.queue, f.screen, f.screen_size);
@@ -1388,8 +1391,6 @@ impl Compositor {
         let card_radius = if framed { card.2.min(card.3) * self.look.radius } else { 0.0 };
         // the picture's corners follow the card's, round the inset
         let radius = (card_radius - inset_px).max(0.0);
-        let (colours, angle) = BACKDROPS[(self.look.backdrop.max(0) as usize).min(BACKDROPS.len() - 1)];
-        let a = angle.to_radians();
         let base = |rect: [f32; 4]| {
             let mut u = [0f32; U_LEN];
             u[0..4].copy_from_slice(&[ow, oh, 0.0, 0.0]);
@@ -1408,14 +1409,12 @@ impl Compositor {
             back[8..12].copy_from_slice(&[(1.0 - cw) / 2.0, (1.0 - ch) / 2.0, cw, ch]);
             back[14] = 2.0;
         }
-        back[20..24].copy_from_slice(&rgb(colours[0]));
-        back[24..28].copy_from_slice(&rgb(colours[1]));
-        back[28..32].copy_from_slice(&rgb(colours[2]));
-        back[32..36].copy_from_slice(&[a.cos(), a.sin(), oh * 0.035, self.look.shadow]);
+        back[32..36].copy_from_slice(&[1.0, 0.0, oh * 0.035, self.look.shadow]);
         back[36..40].copy_from_slice(&[card.0, card.1, card.2, card.3]);
-        // no backdrop: nothing behind the screen (the frame as cleared)
-        if self.look.backdrop >= 0 || self.wallpaper.is_some() {
-            draws.push((back, if self.wallpaper.is_some() { Tex::Wallpaper } else { Tex::Blank }, None, None));
+        // the backdrop (the take's background, drawn as a picture: `set_wallpaper`); none:
+        // nothing behind the screen (the frame as cleared)
+        if self.wallpaper.is_some() {
+            draws.push((back, Tex::Wallpaper, None, None));
         }
         let (vx, vy, vw, vh) = f.view.rect();
         let mut screen = base([bx.0, bx.1, bx.2, bx.3]);
@@ -2343,7 +2342,6 @@ impl Compositor {
                     Tex::Wallpaper => self.wallpaper.as_ref().map_or(&self.blank, |(t, _)| t),
                     Tex::Slot(i) => self.slots.get(*i).map_or(&self.blank, |(t, _)| t),
                     Tex::Fx(i) => self.fx_out.get(*i).and_then(Option::as_ref).unwrap_or(&self.blank),
-                    Tex::Blank => &self.blank,
                     Tex::Accum => self.accum.as_ref().unwrap_or(&self.blank),
                     Tex::Backdrop => return None,
                 };
