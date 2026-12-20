@@ -54,6 +54,9 @@ pub(crate) struct Mips {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     chains: HashMap<usize, wgpu::Texture>,
     used: HashSet<usize>,
+    /// The pictures are the same as the last draw's (a motion-blurred frame's later samples):
+    /// chains already made are used again as they are.
+    held: bool,
 }
 
 impl Mips {
@@ -101,6 +104,7 @@ impl Mips {
             pipelines: HashMap::new(),
             chains: HashMap::new(),
             used: HashSet::new(),
+            held: false,
         }
     }
 
@@ -121,6 +125,12 @@ impl Mips {
         let fits = |t: &wgpu::Texture| {
             t.width() == w0 && t.height() == h0 && t.format() == format && t.mip_level_count() >= levels
         };
+        if self.held
+            && let Some(t) = self.chains.get(&key).filter(|t| fits(t))
+        {
+            self.used.insert(key);
+            return Some(t.clone());
+        }
         if !self.chains.get(&key).is_some_and(fits) {
             let t = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("mip chain"),
@@ -209,8 +219,17 @@ impl Mips {
         Some(chain)
     }
 
+    /// Whether the next draws show the same pictures as the last (their chains kept as made).
+    pub fn hold(&mut self, held: bool) {
+        self.held = held;
+    }
+
     /// The frame is drawn: the chains of layers that weren't in it go.
     pub fn end_frame(&mut self) {
+        // (one frame drawn several times: its chains stay until a frame of its own is drawn)
+        if self.held {
+            return;
+        }
         let used = std::mem::take(&mut self.used);
         self.chains.retain(|k, _| used.contains(k));
     }

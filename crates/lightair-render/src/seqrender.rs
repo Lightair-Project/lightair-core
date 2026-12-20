@@ -53,6 +53,12 @@ fn composition_size(m: &Media) -> (u32, u32) {
     if m.width > 0 && m.height > 0 { (m.width, m.height) } else { (1920, 1080) }
 }
 
+/// At most this many moments a motion-blurred frame of the zoom track or a clip's move is drawn
+/// at, about [`BLUR_STEP_PX`] apart (a whole frame's sharp edges show steps further apart than
+/// a take's screen does).
+const BLUR_SAMPLES: usize = 24;
+const BLUR_STEP_PX: f32 = 1.5;
+
 /// A layer, before it's handed to the compositor.
 struct Pic {
     picture: Picture,
@@ -232,6 +238,8 @@ pub struct SequenceRenderer {
     depth: u8,
     compositor: Compositor,
     fps: f64,
+    /// At most this many moments a motion-blurred frame is drawn at (0: no motion blur).
+    blur_samples: usize,
     /// Videos read in time order, by clip (one clip, one reader: two clips of a file at once).
     streams: HashMap<Id, Stream>,
     /// Stills, by medium: RGBA and size.
@@ -324,6 +332,7 @@ impl SequenceRenderer {
             depth: 0,
             compositor,
             fps: seq.fps.max(1.0),
+            blur_samples: BLUR_SAMPLES,
             streams: HashMap::new(),
             stills: HashMap::new(),
             takes: HashMap::new(),
@@ -346,6 +355,12 @@ impl SequenceRenderer {
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             layer: 0,
         })
+    }
+
+    /// At most how many moments a frame is drawn at for the zoom track's and clips' motion blur
+    /// (0 turns it off; 24 unless set): a player that can't keep up can ask for fewer.
+    pub fn set_motion_blur_samples(&mut self, most: usize) {
+        self.blur_samples = most;
     }
 
     /// Frames for a preview: at most `max`, and BGRA (as a window draws them); `None`: the
@@ -1665,7 +1680,7 @@ impl SequenceRenderer {
     /// The shutter's window around `t` when the canvas has motion blur on (the look of the
     /// studio_take under it says, as for the camera; at 180° without one), `None` when off.
     fn blur_window(&self, t: u64) -> Option<(f64, f64)> {
-        if self.fps <= 0.0 {
+        if self.fps <= 0.0 || self.blur_samples < 2 {
             return None;
         }
         let look = self
@@ -1688,6 +1703,20 @@ impl SequenceRenderer {
         ((c.0 + m.dx * fw, c.1 + m.dy * fh), (d.0 * m.scale, d.1 * m.scale), clip.transform_at(t).rotation + m.rotation)
     }
 
+    /// [`Self::clip_geom`] at a fraction of a millisecond (the samples across a shutter are less
+    /// than a millisecond apart: a fast move would otherwise step, its samples bunched).
+    fn clip_geom_f(&self, clip: &Clip, t: f64) -> crate::compose::Place {
+        let t = t.max(0.0);
+        let (lo, k) = (t.floor() as u64, (t - t.floor()) as f32);
+        let a = self.clip_geom(clip, lo);
+        if k <= 0.0 {
+            return a;
+        }
+        let b = self.clip_geom(clip, lo + 1);
+        let mix = |x: f32, y: f32| x + (y - x) * k;
+        ((mix(a.0.0, b.0.0), mix(a.0.1, b.0.1)), (mix(a.1.0, b.1.0), mix(a.1.1, b.1.1)), mix(a.2, b.2))
+    }
+
     /// The frame's pictures as they are at moments across the shutter, when the zoom track or a
     /// clip's keyframes move them enough to show: `before` their places at `t` without the zoom
     /// track's move. `None` while nothing moves (a frame at rest is drawn once, as ever).
@@ -1708,11 +1737,10 @@ impl SequenceRenderer {
         let rest: Vec<crate::compose::Place> =
             animated.iter().map(|(c, _)| self.clip_geom(c, t)).collect();
         let at = |ti: f64| -> Vec<crate::compose::Place> {
-            let tm = ti.max(0.0).round() as u64;
             let mut g: Vec<crate::compose::Place> =
                 before.iter().zip(pics).map(|(p, q)| (p.0, p.1, q.rotation)).collect();
             for ((clip, r), z) in animated.iter().zip(&rest) {
-                let n = self.clip_geom(clip, tm);
+                let n = self.clip_geom_f(clip, ti);
                 for i in r.clone().map(|i| i + filled) {
                     let Some(p) = g.get_mut(i) else { continue };
                     p.0 = (p.0.0 + (n.0.0 - z.0.0) * k, p.0.1 + (n.0.1 - z.0.1) * k);
@@ -1767,7 +1795,7 @@ impl SequenceRenderer {
                     .fold(0.0f32, f32::max)
             })
             .fold(0.0f32, f32::max);
-        let n = crate::motion_blur::sample_count(d, 8)?;
+        let n = crate::motion_blur::sample_count(d, BLUR_STEP_PX, self.blur_samples)?;
         Some((0..n).map(|i| at(a + (b - a) * (i as f64 + 0.5) / n as f64)).collect())
     }
 

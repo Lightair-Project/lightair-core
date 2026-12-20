@@ -64,10 +64,10 @@ pub fn window(shutter: Shutter, fps: f64, t_ms: f64) -> Option<(f64, f64)> {
     Some((t_ms - open / 2.0, t_ms + open / 2.0))
 }
 
-/// How many samples a move of `d` result pixels across the shutter wants, at most `max`
-/// (`None`: it moves too little to show).
-pub fn sample_count(d: f32, max: usize) -> Option<usize> {
-    (d >= MIN_PX).then(|| ((d / STEP_PX).ceil() as usize).clamp(2, max))
+/// How many samples a move of `d` result pixels across the shutter wants, about `step` pixels
+/// apart, at most `max` (`None`: it moves too little to show).
+pub fn sample_count(d: f32, step: f32, max: usize) -> Option<usize> {
+    (d >= MIN_PX).then(|| ((d / step.max(0.5)).ceil() as usize).clamp(2, max.max(2)))
 }
 
 /// The samples for the frame at `t_ms` (source time) `fps` frames a second, or `None` when

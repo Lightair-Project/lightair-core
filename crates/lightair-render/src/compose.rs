@@ -239,8 +239,15 @@ fn rounded_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
 fn fs(v: V) -> @location(0) vec4<f32> {
     let mode = u.mode.x;
     if (mode > 4.5) {
-        // a frame copied as it is (frames drawn apart for blend modes, put on the target)
-        return textureLoad(tex, vec2<i32>(v.pos.xy), 0) * u.mode.z;
+        // a frame copied as it is (frames drawn apart for blend modes, put on the target), times
+        // a weight; motion blur's samples are summed in linear light: y 1 takes an sRGB-encoded
+        // frame to linear light, 2 the sum back
+        var c = textureLoad(tex, vec2<i32>(v.pos.xy), 0);
+        if (u.mode.y > 0.5 && c.a > 0.0) {
+            let s = c.rgb / c.a;
+            c = vec4(select(to_srgb(s), to_linear(max(s, vec3(0.0))), u.mode.y < 1.5) * c.a, c.a);
+        }
+        return c * u.mode.z;
     }
     if (mode < 0.5) {
         // backdrop: a three-colour gradient, and the shadow under the screen
@@ -577,8 +584,10 @@ pub struct Compositor {
     pipeline_replace: wgpu::RenderPipeline,
     /// Where a frame with blend modes is drawn, and a copy of it a blended layer reads.
     work: Option<(wgpu::Texture, wgpu::Texture)>,
-    /// The running average of a motion-blurred frame's samples (made when first wanted).
+    /// The sum of a motion-blurred frame's samples, in 16-bit float (made when first wanted).
     accum: Option<wgpu::Texture>,
+    /// The shader adding its colour to what's there, into a 16-bit float texture (the samples).
+    pipeline_sum: wgpu::RenderPipeline,
     /// Layers' masks, by what they were drawn from.
     mask_tex: HashMap<u64, wgpu::Texture>,
     /// Layers' curve tables, by what they were made from.
@@ -1014,7 +1023,7 @@ impl Compositor {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make_pipeline = |blend: Option<wgpu::BlendState>| {
+        let make_pipeline_for = |format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lightair-render"),
                 layout: Some(&pipeline_layout),
@@ -1031,18 +1040,22 @@ impl Compositor {
                     module: &module,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: out_format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
+        let make_pipeline = |blend: Option<wgpu::BlendState>| make_pipeline_for(out_format, blend);
         let pipeline = make_pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let pipeline_replace = make_pipeline(None);
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline_sum =
+            make_pipeline_for(wgpu::TextureFormat::Rgba16Float, Some(wgpu::BlendState { color: add, alpha: add }));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -1076,6 +1089,7 @@ impl Compositor {
             pipeline_replace,
             work: None,
             accum: None,
+            pipeline_sum,
             mask_tex: HashMap::new(),
             curve_tex: HashMap::new(),
             layout,
@@ -1565,90 +1579,86 @@ impl Compositor {
         self.curve_tex.retain(|id, _| used.contains(id));
         let build = |at: Option<&[Place]>| -> Vec<Draw> {
             layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let (centre, drawn, turn) = at.and_then(|a| a.get(i).copied()).unwrap_or((l.center, l.draw, l.rotation));
-                let mut u = [0f32; U_LEN];
-                u[0..4].copy_from_slice(&[
-                    ow,
-                    oh,
-                    if self.linear { 1.0 } else { 0.0 },
-                    if self.extended { 1.0 } else { 0.0 },
-                ]);
-                u[4..8].copy_from_slice(&[
-                    centre.0 - drawn.0 / 2.0,
-                    centre.1 - drawn.1 / 2.0,
-                    drawn.0,
-                    drawn.1,
-                ]);
-                u[8..12].copy_from_slice(&[l.uv.0, l.uv.1, l.uv.2, l.uv.3]);
-                let mode = if l.premultiplied { 2.0 } else { 3.0 };
-                u[12..16].copy_from_slice(&[mode, l.uv_turn, l.opacity.clamp(0.0, 1.0), turn.to_radians()]);
-                u[16..20].copy_from_slice(&[centre.0, centre.1, 0.0, 0.0]);
-                let f = l.filter;
-                u[20..24].copy_from_slice(&[f.brightness, f.contrast, f.saturation, f.temperature]);
-                u[24..28].copy_from_slice(&[f.vignette, f.blur, 0.0, 0.0]);
-                if let Some(c) = l.cut {
-                    u[18..20].copy_from_slice(&[c.centre.0, c.centre.1]);
-                    u[28..32].copy_from_slice(&[1.0, c.radius, c.feather, c.border]);
-                    u[34..36].copy_from_slice(&[c.half.0, c.half.1]);
-                    u[36..40].copy_from_slice(&c.border_color);
-                }
-                u[32..34].copy_from_slice(&[l.tilt.0.to_radians(), l.tilt.1.to_radians()]);
-                let masks: Vec<_> = l.masks.iter().take(4).collect();
-                u[40..44].copy_from_slice(&[masks.len() as f32, (l.size.0 as f32 / 40.0).max(4.0), 0.0, 0.0]);
-                for (k, m) in masks.iter().enumerate() {
-                    u[44 + k * 4..48 + k * 4].copy_from_slice(&[m.0, m.1, m.2, m.3]);
-                }
-                if let Some((hw, hh)) = l.bounds {
-                    u[60..64].copy_from_slice(&[1.0, hw, hh, 0.0]);
-                }
-                // (after the masks: their info shares the offset's vector)
-                if let Some((nx, ny, offset)) = l.keep {
-                    u[26..28].copy_from_slice(&[nx, ny]);
-                    u[43] = offset;
-                }
-                u[64..66].copy_from_slice(&[l.blend.index() as f32, if l.mask.is_some() { 1.0 } else { 0.0 }]);
-                u[76] = if l.unpremultiply { 1.0 } else { 0.0 };
-                u[77..79].copy_from_slice(&[l.size.0 as f32, l.size.1 as f32]);
-                if let Some(g) = l.grade.filter(|_| !l.premultiplied) {
-                    u[80..83].copy_from_slice(&g.lift.channels());
-                    u[84..87].copy_from_slice(&g.gamma.channels());
-                    u[88..91].copy_from_slice(&g.gain.channels());
-                    u[92] = 1.0;
-                    u[94] = g.temperature;
-                    u[95] = g.tint;
-                    u[96..99].copy_from_slice(&g.offset.channels());
-                    u[99] = g.contrast;
-                }
-                if l.curves.is_some() && !l.premultiplied {
-                    u[93] = 1.0;
-                }
-                match l.key {
-                    Some(crate::sequence::Keyer::Chroma { color, similarity, smoothness, spill })
-                        if !l.premultiplied =>
-                    {
-                        let c = rgb(color);
-                        u[68..72].copy_from_slice(&[1.0, c[0], c[1], c[2]]);
-                        u[72..76].copy_from_slice(&[similarity, smoothness, spill, 0.0]);
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let (centre, drawn, turn) =
+                        at.and_then(|a| a.get(i).copied()).unwrap_or((l.center, l.draw, l.rotation));
+                    let mut u = [0f32; U_LEN];
+                    u[0..4].copy_from_slice(&[
+                        ow,
+                        oh,
+                        if self.linear { 1.0 } else { 0.0 },
+                        if self.extended { 1.0 } else { 0.0 },
+                    ]);
+                    u[4..8].copy_from_slice(&[centre.0 - drawn.0 / 2.0, centre.1 - drawn.1 / 2.0, drawn.0, drawn.1]);
+                    u[8..12].copy_from_slice(&[l.uv.0, l.uv.1, l.uv.2, l.uv.3]);
+                    let mode = if l.premultiplied { 2.0 } else { 3.0 };
+                    u[12..16].copy_from_slice(&[mode, l.uv_turn, l.opacity.clamp(0.0, 1.0), turn.to_radians()]);
+                    u[16..20].copy_from_slice(&[centre.0, centre.1, 0.0, 0.0]);
+                    let f = l.filter;
+                    u[20..24].copy_from_slice(&[f.brightness, f.contrast, f.saturation, f.temperature]);
+                    u[24..28].copy_from_slice(&[f.vignette, f.blur, 0.0, 0.0]);
+                    if let Some(c) = l.cut {
+                        u[18..20].copy_from_slice(&[c.centre.0, c.centre.1]);
+                        u[28..32].copy_from_slice(&[1.0, c.radius, c.feather, c.border]);
+                        u[34..36].copy_from_slice(&[c.half.0, c.half.1]);
+                        u[36..40].copy_from_slice(&c.border_color);
                     }
-                    Some(crate::sequence::Keyer::Luma { low, high, softness }) if !l.premultiplied => {
-                        u[68] = 2.0;
-                        u[72..76].copy_from_slice(&[low, high, softness, 0.0]);
+                    u[32..34].copy_from_slice(&[l.tilt.0.to_radians(), l.tilt.1.to_radians()]);
+                    let masks: Vec<_> = l.masks.iter().take(4).collect();
+                    u[40..44].copy_from_slice(&[masks.len() as f32, (l.size.0 as f32 / 40.0).max(4.0), 0.0, 0.0]);
+                    for (k, m) in masks.iter().enumerate() {
+                        u[44 + k * 4..48 + k * 4].copy_from_slice(&[m.0, m.1, m.2, m.3]);
                     }
-                    _ => {}
-                }
-                let tex = if matches!(l.pixels, Pixels::Backdrop) {
-                    Tex::Backdrop
-                } else if self.fx_out[i].is_some() {
-                    Tex::Fx(i)
-                } else {
-                    Tex::Slot(i)
-                };
-                (u, tex, l.mask.map(|m| m.id), l.curves.filter(|_| !l.premultiplied).map(|c| c.id))
-            })
-            .collect()
+                    if let Some((hw, hh)) = l.bounds {
+                        u[60..64].copy_from_slice(&[1.0, hw, hh, 0.0]);
+                    }
+                    // (after the masks: their info shares the offset's vector)
+                    if let Some((nx, ny, offset)) = l.keep {
+                        u[26..28].copy_from_slice(&[nx, ny]);
+                        u[43] = offset;
+                    }
+                    u[64..66].copy_from_slice(&[l.blend.index() as f32, if l.mask.is_some() { 1.0 } else { 0.0 }]);
+                    u[76] = if l.unpremultiply { 1.0 } else { 0.0 };
+                    u[77..79].copy_from_slice(&[l.size.0 as f32, l.size.1 as f32]);
+                    if let Some(g) = l.grade.filter(|_| !l.premultiplied) {
+                        u[80..83].copy_from_slice(&g.lift.channels());
+                        u[84..87].copy_from_slice(&g.gamma.channels());
+                        u[88..91].copy_from_slice(&g.gain.channels());
+                        u[92] = 1.0;
+                        u[94] = g.temperature;
+                        u[95] = g.tint;
+                        u[96..99].copy_from_slice(&g.offset.channels());
+                        u[99] = g.contrast;
+                    }
+                    if l.curves.is_some() && !l.premultiplied {
+                        u[93] = 1.0;
+                    }
+                    match l.key {
+                        Some(crate::sequence::Keyer::Chroma { color, similarity, smoothness, spill })
+                            if !l.premultiplied =>
+                        {
+                            let c = rgb(color);
+                            u[68..72].copy_from_slice(&[1.0, c[0], c[1], c[2]]);
+                            u[72..76].copy_from_slice(&[similarity, smoothness, spill, 0.0]);
+                        }
+                        Some(crate::sequence::Keyer::Luma { low, high, softness }) if !l.premultiplied => {
+                            u[68] = 2.0;
+                            u[72..76].copy_from_slice(&[low, high, softness, 0.0]);
+                        }
+                        _ => {}
+                    }
+                    let tex = if matches!(l.pixels, Pixels::Backdrop) {
+                        Tex::Backdrop
+                    } else if self.fx_out[i].is_some() {
+                        Tex::Fx(i)
+                    } else {
+                        Tex::Slot(i)
+                    };
+                    (u, tex, l.mask.map(|m| m.id), l.curves.filter(|_| !l.premultiplied).map(|c| c.id))
+                })
+                .collect()
         };
         if samples.len() < 2 {
             return self.draw(build(None));
@@ -1657,37 +1667,42 @@ impl Compositor {
         self.draw_averaged(sets)
     }
 
-    /// Each set of draws as a frame of its own, the frames averaged (a running average, each
-    /// blended over the ones before at 1/1, 1/2, 1/3 …) in a texture of the target's format, and
-    /// that put through the one draw that presents or reads back.
+    /// Each set of draws as a frame of its own, the frames averaged in linear light into a 16-bit
+    /// float texture (each added at 1/n there, so no rounding builds up and no banding shows), and
+    /// that put through the one draw that presents or reads back. The pictures don't change
+    /// between the sets, so their mip chains are made once.
     fn draw_averaged(&mut self, sets: Vec<Vec<Draw>>) -> Vec<u8> {
         let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
-        if self.accum.as_ref().is_none_or(|t| (t.width(), t.height(), t.format()) != (self.size.0, self.size.1, self.target.format())) {
+        if self.accum.as_ref().is_none_or(|t| (t.width(), t.height()) != self.size) {
             self.accum = Some(self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("blur average"),
+                label: Some("blur sum"),
                 size: wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: self.target.format(),
+                format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }));
         }
         let Some(accum) = self.accum.clone() else { return Vec::new() };
         let view = accum.create_view(&Default::default());
+        // a frame not held in linear light is taken there to be summed, and back after
+        let linear = self.linear;
+        let n = sets.len().max(1);
         let kept = std::mem::replace(&mut self.keep, true);
         // the decoder's buffers the samples read stay held until the last of them is drawn
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
         let held = std::mem::take(&mut self.held);
         for (k, set) in sets.into_iter().enumerate() {
             // the sample, into our own texture and kept there
+            self.mips.hold(k > 0);
             self.draw(set);
             let mut u = [0f32; U_LEN];
             u[0..4].copy_from_slice(&[ow, oh, 0.0, 0.0]);
             u[4..8].copy_from_slice(&[0.0, 0.0, ow, oh]);
             u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-            u[12..16].copy_from_slice(&[5.0, 0.0, 1.0 / (k + 1) as f32, 0.0]);
+            u[12..16].copy_from_slice(&[5.0, if linear { 0.0 } else { 1.0 }, 1.0 / n as f32, 0.0]);
             let group = self.bind(&u, &self.target, &self.blank, &self.blank, &self.blank);
             let mut encoder = self.device.create_command_encoder(&Default::default());
             {
@@ -1698,7 +1713,11 @@ impl Compositor {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: if k == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
+                            load: if k == 0 {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -1707,14 +1726,14 @@ impl Compositor {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                p.set_pipeline(&self.pipeline);
+                p.set_pipeline(&self.pipeline_sum);
                 p.set_bind_group(0, &group, &[]);
                 p.draw(0..6, 0..1);
             }
             self.queue.submit([encoder.finish()]);
         }
         self.keep = kept;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
             self.held = held;
         }
@@ -1722,8 +1741,11 @@ impl Compositor {
         u[0..4].copy_from_slice(&[ow, oh, 0.0, 0.0]);
         u[4..8].copy_from_slice(&[0.0, 0.0, ow, oh]);
         u[8..12].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-        u[12..16].copy_from_slice(&[5.0, 0.0, 1.0, 0.0]);
-        self.draw(vec![(u, Tex::Accum, None, None)])
+        u[12..16].copy_from_slice(&[5.0, if linear { 0.0 } else { 2.0 }, 1.0, 0.0]);
+        self.mips.hold(true);
+        let out = self.draw(vec![(u, Tex::Accum, None, None)]);
+        self.mips.hold(false);
+        out
     }
 
     /// macOS: frames go into an IOSurface from now on (see [`Compositor::surface_frame`]), not
