@@ -30,6 +30,50 @@ pub struct Transcript {
     pub words: Vec<Word>,
 }
 
+/// Who said each word of a medium's transcript, when a service that tells speakers apart
+/// transcribed it (docs/plans/editor-connections.md, 2): the speakers' names (renamed as the
+/// person likes), each word's speaker, and which speakers are the person themselves (only their
+/// own voice can be made to say a changed word). Kept with the medium, beside its transcript
+/// (`Media::extra["speakers"]`), and dropped when it's transcribed again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Speakers {
+    /// Who transcribed it ("elevenlabs", "groq", "openai"; none: this computer).
+    #[serde(default)]
+    pub by: String,
+    pub names: Vec<String>,
+    /// Each word's speaker (its place in `names`), in the transcript's order.
+    pub of_word: Vec<u8>,
+    /// The speakers who are the person themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub me: Vec<u8>,
+}
+
+impl Speakers {
+    const KEY: &'static str = "speakers";
+
+    /// A medium's speakers, if a service told them apart.
+    pub fn of(m: &crate::sequence::Media) -> Option<Speakers> {
+        m.extra.get(Self::KEY).and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    /// Keeps (or, with `None`, drops) a medium's speakers.
+    pub fn set(m: &mut crate::sequence::Media, s: Option<Speakers>) {
+        match s.and_then(|s| serde_json::to_value(s).ok()) {
+            Some(v) => {
+                m.extra.insert(Self::KEY.into(), v);
+            }
+            None => {
+                m.extra.remove(Self::KEY);
+            }
+        }
+    }
+
+    /// The speaker of word `i`.
+    pub fn of_word(&self, i: usize) -> Option<&str> {
+        self.of_word.get(i).and_then(|s| self.names.get(*s as usize)).map(String::as_str)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SpeechError {
     #[error("whisper.cpp isn't installed (whisper-cli, next to Lightair or on the PATH)")]

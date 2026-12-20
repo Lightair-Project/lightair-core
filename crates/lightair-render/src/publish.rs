@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The YouTube upload of a canvas's export.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct YouTube {
     /// Uploaded once the export is made.
     #[serde(default)]
@@ -25,6 +25,20 @@ pub struct YouTube {
     /// The markers as chapters, written below the description.
     #[serde(default = "yes")]
     pub chapters: bool,
+}
+
+impl Default for YouTube {
+    fn default() -> Self {
+        YouTube {
+            on: false,
+            title: String::new(),
+            description: String::new(),
+            privacy: private(),
+            playlist: None,
+            thumbnail: Thumbnail::Auto,
+            chapters: true,
+        }
+    }
 }
 
 fn private() -> String {

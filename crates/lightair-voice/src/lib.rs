@@ -16,6 +16,7 @@ mod elevenlabs;
 pub mod filter;
 mod gemini;
 pub mod hear;
+pub mod transcribe;
 mod net;
 mod system;
 mod worker;
