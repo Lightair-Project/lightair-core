@@ -3,13 +3,16 @@
 //! methods the other ways in use. Every address that sets a state also replies with it to whoever
 //! sent a message, so a fader follows the mixer.
 //!
+//! It listens on 127.0.0.1 unless told another interface's address, and can be limited to a list
+//! of senders (`Osc::start`): anyone it lets in can switch scenes and stop recordings.
+//!
 //! The codec is written from the OSC 1.0 specification: messages and bundles, with the argument
 //! types `i f s T F N d h` (the others are skipped).
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -336,6 +339,10 @@ pub fn replies(name: &str, d: &Value) -> Vec<Message> {
 struct Inner {
     socket: UdpSocket,
     stop: AtomicBool,
+    /// Who may send (empty: whoever can reach the address it listens on).
+    allow: Mutex<Vec<IpAddr>>,
+    /// Packets thrown away because their sender isn't in `allow`.
+    dropped: AtomicU64,
     peers: Mutex<Vec<(SocketAddr, Instant)>>,
 }
 
@@ -343,15 +350,24 @@ struct Inner {
 pub struct Osc {
     inner: Arc<Inner>,
     port: u16,
+    bind: IpAddr,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Osc {
-    /// Listens on UDP `port` (all interfaces: lighting desks and tablets are other devices).
-    pub fn start(port: u16, handler: Handler) -> io::Result<Osc> {
-        let socket = UdpSocket::bind(("0.0.0.0", port))?;
+    /// Listens on UDP `port` at `bind` only (`127.0.0.1`: this computer; a network interface's
+    /// address: that network), and throws away packets from anyone not in `allow` when it isn't
+    /// empty. Replies go only to senders that were allowed.
+    pub fn start(port: u16, bind: IpAddr, allow: Vec<IpAddr>, handler: Handler) -> io::Result<Osc> {
+        let socket = UdpSocket::bind((bind, port))?;
         let port = socket.local_addr()?.port();
-        let inner = Arc::new(Inner { socket, stop: AtomicBool::new(false), peers: Mutex::new(vec![]) });
+        let inner = Arc::new(Inner {
+            socket,
+            stop: AtomicBool::new(false),
+            allow: Mutex::new(allow),
+            dropped: AtomicU64::new(0),
+            peers: Mutex::new(vec![]),
+        });
         let i = inner.clone();
         let thread = std::thread::Builder::new().name("lightair-osc".into()).spawn(move || {
             let mut buf = vec![0u8; 65_536];
@@ -361,6 +377,10 @@ impl Osc {
                     break;
                 }
                 if n == 0 {
+                    continue;
+                }
+                if !i.allowed(from.ip()) {
+                    i.dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 {
@@ -375,8 +395,29 @@ impl Osc {
                 }
             }
         })?;
-        tracing::info!(port, "OSC listening");
-        Ok(Osc { inner, port, thread: Some(thread) })
+        tracing::info!(port, %bind, "OSC listening");
+        Ok(Osc { inner, port, bind, thread: Some(thread) })
+    }
+
+    /// Changes who may send, at once.
+    pub fn set_allow(&self, allow: Vec<IpAddr>) {
+        let mut now = self.inner.allow.lock();
+        if *now != allow {
+            *now = allow;
+            drop(now);
+            let i = &self.inner;
+            i.peers.lock().retain(|(p, _)| i.allowed(p.ip()));
+        }
+    }
+
+    /// The address it listens on.
+    pub fn bound(&self) -> IpAddr {
+        self.bind
+    }
+
+    /// How many packets were thrown away because of who sent them.
+    pub fn dropped(&self) -> u64 {
+        self.inner.dropped.load(Ordering::Relaxed)
     }
 
     pub fn port(&self) -> u16 {
@@ -405,11 +446,36 @@ impl Osc {
     }
 }
 
+impl Inner {
+    fn allowed(&self, ip: IpAddr) -> bool {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        let allow = self.allow.lock();
+        allow.is_empty() || allow.contains(&ip)
+    }
+}
+
+/// Addresses written by a person, separated by commas, spaces or lines; what isn't an address is
+/// left out. Words with no address among them (a half-typed one) allow nobody, never everybody.
+pub fn parse_allow(text: &str) -> Vec<IpAddr> {
+    let words = || text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|w| !w.is_empty());
+    let list: Vec<IpAddr> = words().filter_map(|w| w.parse::<IpAddr>().ok()).collect();
+    if list.is_empty() && words().next().is_some() { vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)] } else { list }
+}
+
+/// The address OSC listens on for a chosen interface address: this computer's own (`127.0.0.1`)
+/// when nothing is chosen or the choice isn't an address.
+pub fn bind_address(listen: &str) -> IpAddr {
+    listen.trim().parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
 impl Drop for Osc {
     fn drop(&mut self) {
         self.inner.stop.store(true, Ordering::Relaxed);
         // wakes the receiving thread so it sees it's stopping
-        let _ = self.inner.socket.send_to(&[0], ("127.0.0.1", self.port));
+        let _ = self.inner.socket.send_to(&[0], (self.bind, self.port));
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

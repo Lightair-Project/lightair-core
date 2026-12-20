@@ -384,6 +384,15 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             return http::respond(&mut stream, 403, "text/plain", b"Forbidden host", &[]);
         }
         let upgrade = req.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+        // with no password, a web page on another site could otherwise open a WebSocket to
+        // 127.0.0.1 and drive Lightair (a browser always says which page it is from)
+        if upgrade
+            && shared.config.password.is_none()
+            && let Some(origin) = req.header("origin")
+            && !http::local_host(origin.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or("")))
+        {
+            return http::respond(&mut stream, 403, "text/plain", b"Forbidden origin", &[]);
+        }
         let path = req.path.split('?').next().unwrap_or("/");
         match (req.method.as_str(), path) {
             ("GET", "/") if upgrade => return obs::run(stream, &req, shared, peer),
