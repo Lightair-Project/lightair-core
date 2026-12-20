@@ -15,6 +15,7 @@ pub fn drawn(kind: &str) -> bool {
     kind.starts_with("fx.")
         || kind == "color_filter_v2"
         || kind == "clut_filter"
+        || kind == "sharpness_filter_v2"
         || crate::background::KINDS.contains(&kind)
         || crate::keying::KINDS.contains(&kind)
         || LOOKS.contains(&kind)

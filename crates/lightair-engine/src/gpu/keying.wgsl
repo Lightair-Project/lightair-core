@@ -179,13 +179,6 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let c = tap(i.uv);
     let mode = u32(p.a.x + 0.5);
     let t = p.a.zw;
-    if (mode == 1u) {
-        // unsharp: the picture plus its difference from its four neighbours
-        let n = tap(i.uv + vec2<f32>(0.0, -t.y)).rgb + tap(i.uv + vec2<f32>(0.0, t.y)).rgb
-            + tap(i.uv + vec2<f32>(-t.x, 0.0)).rgb + tap(i.uv + vec2<f32>(t.x, 0.0)).rgb;
-        let rgb = c.rgb + (c.rgb * 4.0 - n) * p.b.x;
-        return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), c.a);
-    }
     if (mode == 2u || mode == 3u) {
         var dist: f32;
         if (mode == 2u) {

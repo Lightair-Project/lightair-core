@@ -1023,8 +1023,9 @@ impl BlendMode {
 pub enum Keyer {
     /// Clear where the colour is near `color` (0xRRGGBB) in chroma, brightness apart: fully
     /// within `similarity`, opaque past `similarity + smoothness` (distances 0..1); the key's
-    /// colour taken out of the edges within `spill`. `despill` limits the key colour's own channel
-    /// to the average of the other two (0..1); `wrap` lets the background's light onto the
+    /// colour taken out of the picture by `spill` (0..1: the key colour's own channel limited to
+    /// the average of the other two; projects saved before it was an amount keep their number as
+    /// the amount). `wrap` lets the background's light onto the
     /// subject's edges (0..1); the matte is clipped below `clip_black` and above `clip_white`
     /// (0..1; the defaults leave it as measured). `view` (never saved, and only drawn by a
     /// renderer asked to show views) shows the matte or the source picture on the stage.
@@ -1033,8 +1034,6 @@ pub enum Keyer {
         similarity: f32,
         smoothness: f32,
         spill: f32,
-        #[serde(default)]
-        despill: f32,
         #[serde(default)]
         wrap: f32,
         #[serde(default)]
@@ -1072,8 +1071,7 @@ impl Keyer {
             color: 0x00FF00,
             similarity: 0.16,
             smoothness: 0.032,
-            spill: 0.04,
-            despill: 0.0,
+            spill: 0.5,
             wrap: 0.0,
             clip_black: 0.0,
             clip_white: 1.0,

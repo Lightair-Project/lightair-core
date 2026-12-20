@@ -2,7 +2,10 @@
 //! midtones, gain for the highlights), each a colour push and a master, then curves (a master
 //! curve and one per channel) through points, smooth and never folding back (monotone cubic).
 //! An offset wheel shifts the whole picture; temperature, tint and contrast sit beside them.
-//! The curves are baked into a 256-step table the compositor reads.
+//! The curves are baked into a 256-step table the compositor reads. Three more curves work on
+//! colour: hue against hue (a colour moved towards another), hue against saturation and
+//! brightness against saturation; their centre line, 0.5, changes nothing. A grade's curves can be
+//! keyed as a whole set (`curve_keys`), blended point by point between keys.
 
 use serde::{Deserialize, Serialize};
 
@@ -42,12 +45,76 @@ pub struct Curves {
     pub green: Vec<(f32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blue: Vec<(f32, f32)>,
+    /// Hue (x, a turn round the colour wheel, red at both ends) against how far it is moved (y,
+    /// 0.5 none, 0 half a turn one way, 1 half a turn the other).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hue_hue: Vec<(f32, f32)>,
+    /// Hue against saturation (y 0.5 none, 0 takes the colour out, 1 doubles it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hue_sat: Vec<(f32, f32)>,
+    /// Brightness against saturation (y as above).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lum_sat: Vec<(f32, f32)>,
 }
 
 impl Curves {
     pub fn is_none(&self) -> bool {
-        self.master.is_empty() && self.red.is_empty() && self.green.is_empty() && self.blue.is_empty()
+        self.master.is_empty()
+            && self.red.is_empty()
+            && self.green.is_empty()
+            && self.blue.is_empty()
+            && !self.has_colour()
     }
+
+    /// Any of the three colour curves is set.
+    pub fn has_colour(&self) -> bool {
+        !(self.hue_hue.is_empty() && self.hue_sat.is_empty() && self.lum_sat.is_empty())
+    }
+
+    /// Any of the brightness curves (master, red, green, blue) is set.
+    pub fn has_rgb(&self) -> bool {
+        !(self.master.is_empty() && self.red.is_empty() && self.green.is_empty() && self.blue.is_empty())
+    }
+
+    fn lists(&self) -> [(&Vec<(f32, f32)>, Kind); 7] {
+        [
+            (&self.master, Kind::Brightness),
+            (&self.red, Kind::Brightness),
+            (&self.green, Kind::Brightness),
+            (&self.blue, Kind::Brightness),
+            (&self.hue_hue, Kind::Hue),
+            (&self.hue_sat, Kind::Hue),
+            (&self.lum_sat, Kind::Level),
+        ]
+    }
+
+    fn lists_mut(&mut self) -> [(&mut Vec<(f32, f32)>, Kind); 7] {
+        [
+            (&mut self.master, Kind::Brightness),
+            (&mut self.red, Kind::Brightness),
+            (&mut self.green, Kind::Brightness),
+            (&mut self.blue, Kind::Brightness),
+            (&mut self.hue_hue, Kind::Hue),
+            (&mut self.hue_sat, Kind::Hue),
+            (&mut self.lum_sat, Kind::Level),
+        ]
+    }
+}
+
+/// What a curve's points mean: brightness in and out (straight through when empty), a colour's
+/// hue (going round) or a level, either against an amount (flat at 0.5 when empty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Brightness,
+    Hue,
+    Level,
+}
+
+/// A set of curves at a moment in the clip (ms from its start).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurveKey {
+    pub at_ms: u64,
+    pub curves: Curves,
 }
 
 /// A clip's grade: the wheels, temperature, tint and contrast, then the curves. Keyable as
@@ -75,6 +142,10 @@ pub struct Grade {
     pub contrast: f32,
     #[serde(default, skip_serializing_if = "Curves::is_none")]
     pub curves: Curves,
+    /// The curves keyed: sets of them at moments, blended between (when there are any they
+    /// replace `curves`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curve_keys: Vec<CurveKey>,
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -94,6 +165,18 @@ impl Grade {
             && self.tint == 0.0
             && self.contrast == 0.0
             && self.curves.is_none()
+            && self.curve_keys.is_empty()
+    }
+
+    /// This grade with its curves as they are `at_ms` into the clip: the keyed sets blended (the
+    /// first before the first key, the last after the last).
+    pub fn at(&self, at_ms: u64) -> Grade {
+        let mut g = self.clone();
+        if let Some(c) = curves_at(&self.curve_keys, at_ms) {
+            g.curves = c;
+        }
+        g.curve_keys.clear();
+        g
     }
 
     /// Each channel's gain from temperature (red against blue) and tint (green against magenta).
@@ -115,8 +198,9 @@ impl Grade {
     }
 }
 
-/// Curves baked: 256 steps of RGBA (alpha unused), each channel through the master curve then
-/// its own.
+/// Curves baked: two rows of 256 steps of RGBA. The first is each channel through the master
+/// curve then its own (alpha unused); the second holds the colour curves: red the hue shift and
+/// green the saturation change by hue, blue the saturation change by brightness (0.5: none).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurveTable {
     pub rgba: Vec<u8>,
@@ -132,11 +216,22 @@ pub fn table(curves: &Curves) -> Option<CurveTable> {
     }
     let master = Curve::new(&curves.master);
     let chans = [Curve::new(&curves.red), Curve::new(&curves.green), Curve::new(&curves.blue)];
-    let mut rgba = Vec::with_capacity(256 * 4);
+    let mut rgba = Vec::with_capacity(256 * 8);
     for i in 0..256 {
         let v = master.at(i as f32 / 255.0);
         for ch in &chans {
             rgba.push((ch.at(v).clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        rgba.push(255);
+    }
+    let colour = [
+        Curve::of(&curves.hue_hue, Kind::Hue),
+        Curve::of(&curves.hue_sat, Kind::Hue),
+        Curve::of(&curves.lum_sat, Kind::Level),
+    ];
+    for i in 0..256 {
+        for c in &colour {
+            rgba.push((c.at(i as f32 / 255.0).clamp(0.0, 1.0) * 255.0).round() as u8);
         }
         rgba.push(255);
     }
@@ -170,6 +265,42 @@ impl Curve {
             p.push((1.0, 1.0));
         }
         let (xs, ys): (Vec<f32>, Vec<f32>) = p.into_iter().unzip();
+        Curve::through(xs, ys)
+    }
+
+    /// A curve of `kind` through `points`: brightness as [`Curve::new`]; a colour curve is flat
+    /// at 0.5 without points, a hue curve carries on round the ends (it is a circle), a level
+    /// curve holds its end values.
+    fn of(points: &[(f32, f32)], kind: Kind) -> Curve {
+        if kind == Kind::Brightness {
+            return Curve::new(points);
+        }
+        let mut p: Vec<(f32, f32)> = points.iter().map(|(x, y)| (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))).collect();
+        p.sort_by(|a, b| a.0.total_cmp(&b.0));
+        p.dedup_by(|b, a| (a.0 - b.0).abs() < 1e-4);
+        if p.is_empty() {
+            return Curve::through(vec![0.0, 1.0], vec![0.5, 0.5]);
+        }
+        if kind == Kind::Hue {
+            let mut round: Vec<(f32, f32)> = p.iter().map(|(x, y)| (x - 1.0, *y)).collect();
+            round.extend(p.iter().copied());
+            round.extend(p.iter().map(|(x, y)| (x + 1.0, *y)));
+            let (xs, ys) = round.into_iter().unzip();
+            return Curve::through(xs, ys);
+        }
+        if p[0].0 > 1e-4 {
+            p.insert(0, (0.0, p[0].1));
+        }
+        if p.last().is_some_and(|l| l.0 < 1.0 - 1e-4) {
+            let y = p.last().unwrap().1;
+            p.push((1.0, y));
+        }
+        let (xs, ys) = p.into_iter().unzip();
+        Curve::through(xs, ys)
+    }
+
+    /// The monotone cubic through these points (x ascending).
+    fn through(xs: Vec<f32>, ys: Vec<f32>) -> Curve {
         let n = xs.len();
         let d: Vec<f32> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]).max(1e-6)).collect();
         let mut ms = vec![0f32; n];
@@ -200,12 +331,81 @@ impl Curve {
     }
 
     fn at(&self, x: f32) -> f32 {
-        let x = x.clamp(0.0, 1.0);
+        let x = x.clamp(self.xs[0].min(0.0), self.xs[self.xs.len() - 1].max(1.0));
         let i = self.xs.partition_point(|v| *v <= x).clamp(1, self.xs.len() - 1) - 1;
         let h = (self.xs[i + 1] - self.xs[i]).max(1e-6);
         let t = (x - self.xs[i]) / h;
         let (t2, t3) = (t * t, t * t * t);
         let (h00, h10, h01, h11) = (2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, -2.0 * t3 + 3.0 * t2, t3 - t2);
         h00 * self.ys[i] + h10 * h * self.ms[i] + h01 * self.ys[i + 1] + h11 * h * self.ms[i + 1]
+    }
+}
+
+/// The curves `at_ms` into the clip from its keyed sets: the one before blended with the one
+/// after (point by point), or the first or last held outside them. `None` without keys.
+pub fn curves_at(keys: &[CurveKey], at_ms: u64) -> Option<Curves> {
+    let mut sorted: Vec<&CurveKey> = keys.iter().collect();
+    sorted.sort_by_key(|k| k.at_ms);
+    let first = *sorted.first()?;
+    let last = *sorted.last()?;
+    if at_ms <= first.at_ms {
+        return Some(first.curves.clone());
+    }
+    if at_ms >= last.at_ms {
+        return Some(last.curves.clone());
+    }
+    let i = sorted.partition_point(|k| k.at_ms <= at_ms) - 1;
+    let (a, b) = (sorted[i], sorted[i + 1]);
+    let t = (at_ms - a.at_ms) as f32 / (b.at_ms - a.at_ms).max(1) as f32;
+    let mut out = a.curves.clone();
+    let from = a.curves.lists();
+    let to = b.curves.lists();
+    for (n, (slot, kind)) in out.lists_mut().into_iter().enumerate() {
+        *slot = blend(from[n].0, to[n].0, kind, t);
+    }
+    Some(out)
+}
+
+/// One curve blended into another: an empty one counts as the curve that changes nothing, the
+/// one with fewer points gets points put on it until both have as many, then each point moves
+/// from its place to the other's.
+fn blend(a: &[(f32, f32)], b: &[(f32, f32)], kind: Kind, t: f32) -> Vec<(f32, f32)> {
+    if a.is_empty() && b.is_empty() {
+        return Vec::new();
+    }
+    let neutral = |kind| match kind {
+        Kind::Brightness => vec![(0.0, 0.0), (1.0, 1.0)],
+        _ => vec![(0.0, 0.5), (1.0, 0.5)],
+    };
+    let mut a = if a.is_empty() { neutral(kind) } else { a.to_vec() };
+    let mut b = if b.is_empty() { neutral(kind) } else { b.to_vec() };
+    a.sort_by(|p, q| p.0.total_cmp(&q.0));
+    b.sort_by(|p, q| p.0.total_cmp(&q.0));
+    fill(&mut a, b.len(), kind);
+    fill(&mut b, a.len(), kind);
+    a.iter().zip(&b).map(|(p, q)| (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t)).collect()
+}
+
+/// Puts points on `points` (on the curve they make, in the widest gaps) until there are `n`.
+fn fill(points: &mut Vec<(f32, f32)>, n: usize, kind: Kind) {
+    while points.len() < n {
+        let curve = Curve::of(points, kind);
+        let mut best = (0usize, -1.0f32);
+        for i in 0..points.len().saturating_sub(1) {
+            let gap = points[i + 1].0 - points[i].0;
+            if gap > best.1 {
+                best = (i, gap);
+            }
+        }
+        if best.1 <= 0.0 {
+            // one point: another beside it
+            let x = if points[0].0 < 0.5 { 1.0 } else { 0.0 };
+            let y = curve.at(x);
+            points.push((x, y));
+            points.sort_by(|p, q| p.0.total_cmp(&q.0));
+            continue;
+        }
+        let x = (points[best.0].0 + points[best.0 + 1].0) / 2.0;
+        points.insert(best.0 + 1, (x, curve.at(x)));
     }
 }

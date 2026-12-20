@@ -84,7 +84,11 @@ pub fn unsupported(workspace: &Workspace, scene: Id) -> Vec<Unsupported> {
 /// `.cube` file (`clut_filter`, OBS's LUT filter id; its `.png` strips aren't read), and a custom
 /// shader from a `.wgsl` file.
 fn drawn(e: &lightair_model::Effect) -> bool {
-    e.kind.starts_with("fx.") || e.kind == "color_filter_v2" || cube_of(e).is_some() || wgsl_of(e).is_some()
+    e.kind.starts_with("fx.")
+        || e.kind == "color_filter_v2"
+        || e.kind == "sharpness_filter_v2"
+        || cube_of(e).is_some()
+        || wgsl_of(e).is_some()
 }
 
 /// A custom shader's `.wgsl` file (`.shader` and `.effect` files, in OBS's shader format, aren't
@@ -459,6 +463,14 @@ fn effects_of(source: &Source, folder: Option<&std::path::Path>) -> (Filter, f32
                 settings.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
             effects.push(ClipEffect::new(e.kind.clone(), settings));
+        } else if e.kind == "sharpness_filter_v2" {
+            // sharpen: lightair-render's own (the old filter's Laplacian is about four times
+            // an unsharp mask a pixel wide)
+            let mut settings = Map::new();
+            settings.insert("amount".into(), Value::from((num("sharpness", 0.08).clamp(0.0, 1.0) * 4.0).min(2.0) as f64));
+            settings.insert("radius".into(), Value::from(1.0));
+            settings.insert("only_edges".into(), Value::from(0.0));
+            effects.push(ClipEffect::new("fx.sharpen", settings));
         } else if let Some(cube) = cube_of(e) {
             // the LUT filter: lightair-render's own (a relative path: in the workspace's
             // folder, as a portable copy names its assets)

@@ -22,7 +22,7 @@ pub const BACKDROPS: &[([u32; 3], f32)] = &[
 ];
 
 /// Floats in the shader's uniform block (`U`).
-const U_LEN: usize = 108;
+const U_LEN: usize = 112;
 
 /// One draw: its uniforms, the texture it samples, its mask (by [`crate::mask::MaskImage::id`])
 /// and its curves (by [`crate::grade::CurveTable::id`]).
@@ -63,10 +63,13 @@ struct U {
     g_info: vec4<f32>,
     // the offset wheel (each channel's amount) and w: contrast
     g_offset: vec4<f32>,
-    // chroma key: x despill, y light wrap, z clip black, w clip white
+    // chroma key: y light wrap, z clip black, w clip white
     key_c: vec4<f32>,
     // x: what the stage shows instead: 1 a chroma key's matte, 3 the picture as it was
     view: vec4<f32>,
+    // the grade's colour curves: x hue against hue, y hue against saturation, z brightness against
+    // saturation (each in use), w the brightness curves (master, red, green, blue) in use
+    g_hsl: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -74,7 +77,8 @@ struct U {
 // what's been drawn so far (a layer with a blend mode reads it), and the layer's mask
 @group(0) @binding(3) var backdrop: texture_2d<f32>;
 @group(0) @binding(4) var mask: texture_2d<f32>;
-// the grade's curves: 256 steps, each channel's
+// the grade's curves: 256 steps in two rows, the first each channel's (row 0), the second the
+// colour curves (hue shift and saturation by hue, saturation by brightness)
 @group(0) @binding(5) var curves: texture_2d<f32>;
 
 struct V { @builtin(position) pos: vec4<f32>, @location(0) local: vec2<f32>, @location(1) px: vec2<f32> };
@@ -143,22 +147,6 @@ fn chroma(c: vec3<f32>) -> vec2<f32> {
     return vec2<f32>((c.b - y) * 0.565, (c.r - y) * 0.713);
 }
 
-// the part of the chroma pointing the key colour's way taken out by `amount`, brightness kept
-fn suppress_spill(rgb: vec3<f32>, key: vec2<f32>, amount: f32) -> vec3<f32> {
-    let k = length(key);
-    if (k < 0.0001 || amount <= 0.0) {
-        return rgb;
-    }
-    let dir = key / k;
-    let y = dot(rgb, LUMA);
-    let c = chroma(rgb);
-    let c2 = c - dir * max(dot(c, dir), 0.0) * amount;
-    let r = y + c2.y / 0.713;
-    let b = y + c2.x / 0.565;
-    let g = (y - LUMA.x * r - LUMA.z * b) / LUMA.y;
-    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
 // how much of a picture colour a chroma key keeps: its distance from the key colour in chroma,
 // then clipped between the matte's black and white points
 fn chroma_alpha(rgb: vec3<f32>) -> f32 {
@@ -176,13 +164,10 @@ fn chroma_alpha(rgb: vec3<f32>) -> f32 {
 fn keyed(c: vec4<f32>, pos: vec2<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f32> {
     let k = u32(u.key_a.x + 0.5);
     if (k == 1u) {
-        let key = chroma(u.key_a.yzw);
-        let dist = distance(chroma(c.rgb), key);
-        let sim = u.key_b.x;
         let alpha = chroma_alpha(c.rgb);
-        var rgb = suppress_spill(c.rgb, key, 1.0 - smoothstep(sim, sim + max(u.key_b.z, 0.0001), dist));
-        // despill: the key colour's own channel held to the average of the other two
-        if (u.key_c.x > 0.0) {
+        var rgb = c.rgb;
+        // spill: the key colour's own channel held to the average of the other two
+        if (u.key_b.z > 0.0) {
             let kc = u.key_a.yzw;
             var ch = 1;
             if (kc.r >= kc.g && kc.r >= kc.b) {
@@ -191,7 +176,7 @@ fn keyed(c: vec4<f32>, pos: vec2<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f
                 ch = 2;
             }
             let others = (rgb.r + rgb.g + rgb.b - rgb[ch]) * 0.5;
-            rgb[ch] = mix(rgb[ch], min(rgb[ch], others), clamp(u.key_c.x, 0.0, 1.0));
+            rgb[ch] = mix(rgb[ch], min(rgb[ch], others), clamp(u.key_b.z, 0.0, 1.0));
         }
         // light wrap: the background, blurred, let in where the subject's edge is near
         if (u.key_c.y > 0.0 && alpha > 0.0) {
@@ -231,6 +216,57 @@ fn keyed(c: vec4<f32>, pos: vec2<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f
         return vec4(c.rgb, c.a * lo * hi);
     }
     return c;
+}
+
+fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let d = mx - mn;
+    var h = 0.0;
+    if (d > 0.00001) {
+        if (mx == c.r) {
+            h = (c.g - c.b) / d;
+            if (h < 0.0) {
+                h += 6.0;
+            }
+        } else if (mx == c.g) {
+            h = 2.0 + (c.b - c.r) / d;
+        } else {
+            h = 4.0 + (c.r - c.g) / d;
+        }
+        h = h / 6.0;
+    }
+    return vec3(h, select(0.0, d / mx, mx > 0.00001), mx);
+}
+
+fn hsv_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    let k = fract(vec3(c.x) + vec3(1.0, 0.6666667, 0.3333333));
+    let p = abs(k * 6.0 - vec3(3.0));
+    return c.z * mix(vec3(1.0), clamp(p - vec3(1.0), vec3(0.0), vec3(1.0)), c.y);
+}
+
+// the grade's colour curves: a colour moved on the wheel, its saturation changed by its hue and
+// by its brightness; near grey, where hue means nothing, they act less
+fn colour_curves(rgb: vec3<f32>) -> vec3<f32> {
+    let c = clamp(rgb, vec3(0.0), vec3(1.0));
+    let hsv = rgb_to_hsv(c);
+    let w = smoothstep(0.02, 0.2, hsv.y);
+    let hx = (hsv.x * 255.0 + 0.5) / 256.0;
+    let lx = (dot(c, LUMA) * 255.0 + 0.5) / 256.0;
+    let by_hue = textureSampleLevel(curves, samp, vec2(hx, 0.75), 0.0);
+    let by_light = textureSampleLevel(curves, samp, vec2(lx, 0.75), 0.0);
+    var h = hsv.x;
+    if (u.g_hsl.x > 0.5) {
+        h = fract(h + (by_hue.r - 0.5) * w + 1.0);
+    }
+    var k = 1.0;
+    if (u.g_hsl.y > 0.5) {
+        k = k * mix(1.0, by_hue.g * 2.0, w);
+    }
+    if (u.g_hsl.z > 0.5) {
+        k = k * by_light.b * 2.0;
+    }
+    return hsv_to_rgb(vec3(h, clamp(hsv.y * k, 0.0, 1.0), hsv.z));
 }
 
 // the separable blend modes (straight colours, sRGB-encoded): b under, s over
@@ -424,13 +460,16 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             rgb = pow(max(lifted, vec3(0.0)), vec3(1.0) / max(vec3(1.0) + u.g_gamma.xyz, vec3(0.1)));
             rgb = (rgb - vec3(0.435)) * (1.0 + u.g_offset.w) + vec3(0.435);
         }
-        if (u.g_info.y > 0.5 && !plain) {
+        if (u.g_info.y > 0.5 && u.g_hsl.w > 0.5 && !plain) {
             let at = (clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5)) / 256.0;
             rgb = vec3(
-                textureSampleLevel(curves, samp, vec2(at.r, 0.5), 0.0).r,
-                textureSampleLevel(curves, samp, vec2(at.g, 0.5), 0.0).g,
-                textureSampleLevel(curves, samp, vec2(at.b, 0.5), 0.0).b,
+                textureSampleLevel(curves, samp, vec2(at.r, 0.25), 0.0).r,
+                textureSampleLevel(curves, samp, vec2(at.g, 0.25), 0.0).g,
+                textureSampleLevel(curves, samp, vec2(at.b, 0.25), 0.0).b,
             );
+        }
+        if (u.g_info.y > 0.5 && u.g_hsl.x + u.g_hsl.y + u.g_hsl.z > 0.5 && !plain) {
+            rgb = colour_curves(rgb);
         }
         let linear = u.out_size.z > 0.5;
         if (u.out_size.w > 0.5) {
@@ -1346,15 +1385,25 @@ impl Compositor {
         }
         match blur.filter(|b| b.screen_moving) {
             Some(b) => {
-                for (k, sub) in b.subs.iter().enumerate() {
-                    let mut u = screen;
-                    let (sx, sy, sw, sh) = sub.view.rect();
-                    u[8..12].copy_from_slice(&[sx, sy, sw, sh]);
-                    // the running average: each sample over the ones before, 1/1, 1/2, 1/3 …
-                    u[14] = 1.0 / (k + 1) as f32;
-                    u[42] = ((sub.view.scale - 1.0) * 0.6).clamp(0.0, 0.6);
-                    draws.push((u, Tex::Screen, None, None));
-                }
+                // the samples summed at 1/n each in 16-bit float (no banding), that laid over the
+                // backdrop once
+                let n = b.subs.len().max(1) as f32;
+                let samples: Vec<Draw> = b
+                    .subs
+                    .iter()
+                    .map(|sub| {
+                        let mut u = screen;
+                        let (sx, sy, sw, sh) = sub.view.rect();
+                        u[8..12].copy_from_slice(&[sx, sy, sw, sh]);
+                        u[14] = 1.0 / n;
+                        u[42] = ((sub.view.scale - 1.0) * 0.6).clamp(0.0, 0.6);
+                        (u, Tex::Screen, None, None)
+                    })
+                    .collect();
+                self.sum_draws(&samples);
+                let mut u = base([0.0, 0.0, ow, oh]);
+                u[12..16].copy_from_slice(&[5.0, 0.0, 1.0, 0.0]);
+                draws.push((u, Tex::Accum, None, None));
             }
             None => draws.push((screen, Tex::Screen, None, None)),
         }
@@ -1659,7 +1708,7 @@ impl Compositor {
         // curve tables likewise: 256 steps of RGBA
         for c in layers.iter().filter_map(|l| l.curves) {
             if !self.curve_tex.contains_key(&c.id) {
-                let t = Self::texture_of(&self.device, &self.queue, &c.rgba, (256, 1));
+                let t = Self::texture_of(&self.device, &self.queue, &c.rgba, (256, 2));
                 self.curve_tex.insert(c.id, t);
             }
         }
@@ -1722,6 +1771,16 @@ impl Compositor {
                     }
                     if l.curves.is_some() && !l.premultiplied {
                         u[93] = 1.0;
+                        if let Some(g) = l.grade {
+                            let on = |p: &Vec<(f32, f32)>| if p.is_empty() { 0.0 } else { 1.0 };
+                            let c = &g.curves;
+                            u[108..112].copy_from_slice(&[
+                                on(&c.hue_hue),
+                                on(&c.hue_sat),
+                                on(&c.lum_sat),
+                                if c.has_rgb() { 1.0 } else { 0.0 },
+                            ]);
+                        }
                     }
                     match l.key {
                         Some(crate::sequence::Keyer::Chroma {
@@ -1729,7 +1788,6 @@ impl Compositor {
                             similarity,
                             smoothness,
                             spill,
-                            despill,
                             wrap,
                             clip_black,
                             clip_white,
@@ -1738,7 +1796,7 @@ impl Compositor {
                             let c = rgb(color);
                             u[68..72].copy_from_slice(&[1.0, c[0], c[1], c[2]]);
                             u[72..76].copy_from_slice(&[similarity, smoothness, spill, 0.0]);
-                            u[100..104].copy_from_slice(&[despill, wrap, clip_black, clip_white]);
+                            u[100..104].copy_from_slice(&[0.0, wrap, clip_black, clip_white]);
                             u[104] = match view {
                                 crate::sequence::KeyView::Result => 0.0,
                                 crate::sequence::KeyView::Matte => 1.0,
@@ -1769,12 +1827,8 @@ impl Compositor {
         self.draw_averaged(sets)
     }
 
-    /// Each set of draws as a frame of its own, the frames averaged in linear light into a 16-bit
-    /// float texture (each added at 1/n there, so no rounding builds up and no banding shows), and
-    /// that put through the one draw that presents or reads back. The pictures don't change
-    /// between the sets, so their mip chains are made once.
-    fn draw_averaged(&mut self, sets: Vec<Vec<Draw>>) -> Vec<u8> {
-        let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
+    /// The 16-bit float texture motion blur's samples are summed in (made when first wanted).
+    fn accum_texture(&mut self) -> wgpu::Texture {
         if self.accum.as_ref().is_none_or(|t| (t.width(), t.height()) != self.size) {
             self.accum = Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("blur sum"),
@@ -1787,7 +1841,59 @@ impl Compositor {
                 view_formats: &[],
             }));
         }
-        let Some(accum) = self.accum.clone() else { return Vec::new() };
+        self.accum.clone().unwrap_or_else(|| self.blank.clone())
+    }
+
+    /// `draws` added together into the 16-bit float accumulator (cleared first), each weighted as
+    /// its uniforms say (a take's screen sampled across the shutter).
+    fn sum_draws(&mut self, draws: &[Draw]) {
+        let accum = self.accum_texture();
+        let view = accum.create_view(&Default::default());
+        let groups: Vec<wgpu::BindGroup> = draws
+            .iter()
+            .map(|(u, t, _, _)| {
+                let tex = match t {
+                    Tex::Screen => self.screen.as_ref().map_or(&self.blank, |(t, _)| t),
+                    Tex::Wallpaper => self.wallpaper.as_ref().map_or(&self.blank, |(t, _)| t),
+                    _ => &self.blank,
+                };
+                self.bind(u, tex, &self.blank, &self.blank, &self.blank)
+            })
+            .collect();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blur sum"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_pipeline(&self.pipeline_sum);
+            for g in &groups {
+                p.set_bind_group(0, g, &[]);
+                p.draw(0..6, 0..1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Each set of draws as a frame of its own, the frames averaged in linear light into a 16-bit
+    /// float texture (each added at 1/n there, so no rounding builds up and no banding shows), and
+    /// that put through the one draw that presents or reads back. The pictures don't change
+    /// between the sets, so their mip chains are made once.
+    fn draw_averaged(&mut self, sets: Vec<Vec<Draw>>) -> Vec<u8> {
+        let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
+        let accum = self.accum_texture();
         let view = accum.create_view(&Default::default());
         // a frame not held in linear light is taken there to be summed, and back after
         let linear = self.linear;

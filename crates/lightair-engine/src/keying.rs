@@ -1,6 +1,6 @@
-//! Sharpen and the keyers on phones: the desktop's `sharpness_filter_v2`, `chroma_key_filter_v2`,
-//! `color_key_filter_v2` and `luma_key_filter_v2` (OBS filter ids, which lightair-render doesn't
-//! draw). Drawn here on the engine's GPU, before the scene draws the layer, one pass per effect in
+//! The keyers on phones: the desktop's `chroma_key_filter_v2`, `color_key_filter_v2` and
+//! `luma_key_filter_v2` (OBS filter ids, which lightair-render doesn't draw). (Sharpen,
+//! `sharpness_filter_v2`, is lightair-render's `fx.sharpen`, set up in its `scene`.) Drawn here on the engine's GPU, before the scene draws the layer, one pass per effect in
 //! the source's order (`gpu/keying.wgsl`).
 
 use std::collections::HashMap;
@@ -11,8 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::gpu::Gpu;
 
-pub const KINDS: [&str; 4] =
-    ["sharpness_filter_v2", "chroma_key_filter_v2", "color_key_filter_v2", "luma_key_filter_v2"];
+pub const KINDS: [&str; 3] = ["chroma_key_filter_v2", "color_key_filter_v2", "luma_key_filter_v2"];
 
 /// One effect's pass: (mode, key colour rgb, params).
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +63,7 @@ fn system_key(source: &Source) -> Option<Step> {
     })
 }
 
-/// The source's sharpen and keyer passes, in order (the ones switched on); macOS's backdrop
+/// The source's keyer passes, in order (the ones switched on); macOS's backdrop
 /// key first when its Background removal uses macOS's own effect.
 pub fn steps(source: &Source) -> Vec<Step> {
     system_key(source)
@@ -77,12 +76,6 @@ pub fn steps(source: &Source) -> Vec<Step> {
                 .and_then(lightair_model::Colour::of)
                 .unwrap_or(lightair_model::Colour::rgb(0x00FF00));
             match e.kind.as_str() {
-                "sharpness_filter_v2" => Step {
-                    mode: 1,
-                    key: [0.0; 3],
-                    b: [num("sharpness", 0.08).clamp(0.0, 1.0), 0.0, 0.0],
-                    more: [0.0; 12],
-                },
                 "chroma_key_filter_v2" => {
                     let key = match s.get("key_color_type").and_then(Value::as_str) {
                         Some("blue") => [0.0, 0.0, 1.0],
