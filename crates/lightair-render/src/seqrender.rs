@@ -2388,7 +2388,22 @@ impl SequenceRenderer {
         &mut self,
         out: &Path,
         settings: &crate::exporter::ExportSettings,
+        range: (u64, u64),
+        progress: impl FnMut(f32) -> bool,
+    ) -> Result<std::path::PathBuf, MediaError> {
+        self.export_languages(out, settings, range, None, progress)
+    }
+
+    /// [`SequenceRenderer::export_with`] with a sound track for each language (MP4, MOV, MKV):
+    /// `languages` names the file's own sound (name, ISO 639-2) and each further one (the
+    /// language's code, as [`crate::sequence::Sequence::language`] takes it, its name, ISO 639-2).
+    #[allow(clippy::type_complexity)]
+    pub fn export_languages(
+        &mut self,
+        out: &Path,
+        settings: &crate::exporter::ExportSettings,
         (from_ms, to_ms): (u64, u64),
+        languages: Option<((String, String), Vec<(Option<String>, String, String)>)>,
         progress: impl FnMut(f32) -> bool,
     ) -> Result<std::path::PathBuf, MediaError> {
         let end = to_ms.min(self.seq.duration_ms());
@@ -2400,11 +2415,12 @@ impl SequenceRenderer {
         #[cfg(feature = "export")]
         let result = {
             let mut progress = progress;
-            crate::export_sink::export(self, out, settings, (start, end), &mut progress).map_err(|f| f.error)
+            crate::export_sink::export_languages(self, out, settings, (start, end), languages, &mut progress)
+                .map_err(|f| f.error)
         };
         #[cfg(not(feature = "export"))]
         let result: Result<(), MediaError> = {
-            let _ = progress;
+            let _ = (progress, languages);
             Err(MediaError::Failed("this build makes no exports".into()))
         };
         let target = settings.target(out);

@@ -38,6 +38,31 @@ pub fn language_name(code: &str) -> &str {
     DUB_LANGUAGES.iter().find(|(c, _)| *c == code).map_or(code, |(_, n)| n)
 }
 
+/// A dubbing language's three-letter code (ISO 639-2, as a file's sound track is tagged);
+/// `und` for one it doesn't know.
+pub fn iso639_2(code: &str) -> &'static str {
+    match code {
+        "es" => "spa",
+        "id" => "ind",
+        "ja" => "jpn",
+        "pt" => "por",
+        "fr" => "fra",
+        "de" => "deu",
+        "it" => "ita",
+        "ko" => "kor",
+        "zh" => "zho",
+        "hi" => "hin",
+        "ar" => "ara",
+        "ru" => "rus",
+        "tr" => "tur",
+        "pl" => "pol",
+        "nl" => "nld",
+        "vi" => "vie",
+        "en" => "eng",
+        _ => "und",
+    }
+}
+
 fn said_no(status: u16, text: &str) -> String {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let why = v["detail"]["message"]
@@ -54,7 +79,9 @@ fn form(fields: &[(&str, &str)], files: &[(&str, &str, &str, &[u8])]) -> (Vec<u8
     let boundary = "lightair-form-7f3a9c21e5b84d06";
     let mut body = Vec::new();
     for (k, v) in fields {
-        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+        );
     }
     for (k, name, mime, bytes) in files {
         body.extend_from_slice(
@@ -67,8 +94,14 @@ fn form(fields: &[(&str, &str)], files: &[(&str, &str, &str, &[u8])]) -> (Vec<u8
     (body, format!("multipart/form-data; boundary={boundary}"))
 }
 
-fn send(req: ureq::RequestBuilder<ureq::typestate::WithBody>, key: &str, body: Vec<u8>, ct: &str) -> Result<Vec<u8>, String> {
-    let mut res = req.header("xi-api-key", key).header("Content-Type", ct).send(&body[..]).map_err(|e| e.to_string())?;
+fn send(
+    req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    key: &str,
+    body: Vec<u8>,
+    ct: &str,
+) -> Result<Vec<u8>, String> {
+    let mut res =
+        req.header("xi-api-key", key).header("Content-Type", ct).send(&body[..]).map_err(|e| e.to_string())?;
     let status = res.status().as_u16();
     let bytes = res.body_mut().with_config().limit(1 << 31).read_to_vec().map_err(|e| e.to_string())?;
     if status >= 300 {
@@ -78,7 +111,11 @@ fn send(req: ureq::RequestBuilder<ureq::typestate::WithBody>, key: &str, body: V
 }
 
 fn get(url: &str, key: &str) -> Result<Vec<u8>, String> {
-    let mut res = crate::net::agent(Duration::from_secs(600)).get(url).header("xi-api-key", key).call().map_err(|e| e.to_string())?;
+    let mut res = crate::net::agent(Duration::from_secs(600))
+        .get(url)
+        .header("xi-api-key", key)
+        .call()
+        .map_err(|e| e.to_string())?;
     let status = res.status().as_u16();
     let bytes = res.body_mut().with_config().limit(1 << 31).read_to_vec().map_err(|e| e.to_string())?;
     if status >= 300 {
@@ -90,7 +127,13 @@ fn get(url: &str, key: &str) -> Result<Vec<u8>, String> {
 /// Starts dubbing `wav` (a recording's sound) into `target`: the dub's id.
 pub fn dub_start(base: &str, key: &str, wav: &[u8], name: &str, target: &str) -> Result<String, String> {
     let (body, ct) = form(
-        &[("name", name), ("source_lang", "auto"), ("target_lang", target), ("num_speakers", "0"), ("watermark", "false")],
+        &[
+            ("name", name),
+            ("source_lang", "auto"),
+            ("target_lang", target),
+            ("num_speakers", "0"),
+            ("watermark", "false"),
+        ],
         &[("file", "speech.wav", "audio/wav", wav)],
     );
     let bytes = send(crate::net::agent(Duration::from_secs(1800)).post(&format!("{base}/v1/dubbing")), key, body, &ct)?;
@@ -143,7 +186,8 @@ pub fn clone_voice(base: &str, key: &str, name: &str, samples: &[Vec<u8>]) -> Re
     let files: Vec<(&str, &str, &str, &[u8])> =
         samples.iter().zip(&names).map(|(s, n)| ("files", n.as_str(), "audio/wav", s.as_slice())).collect();
     let (body, ct) = form(&[("name", name), ("description", "Made by Lightair from your own recordings")], &files);
-    let bytes = send(crate::net::agent(Duration::from_secs(600)).post(&format!("{base}/v1/voices/add")), key, body, &ct)?;
+    let bytes =
+        send(crate::net::agent(Duration::from_secs(600)).post(&format!("{base}/v1/voices/add")), key, body, &ct)?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     v["voice_id"].as_str().map(String::from).ok_or_else(|| "ElevenLabs didn't say the voice's id".into())
 }
@@ -152,7 +196,8 @@ pub fn clone_voice(base: &str, key: &str, name: &str, samples: &[Vec<u8>]) -> Re
 pub fn say(base: &str, key: &str, voice: &str, text: &str) -> Result<Vec<i16>, String> {
     let body = json!({ "text": text, "model_id": "eleven_multilingual_v2" }).to_string().into_bytes();
     let bytes = send(
-        crate::net::agent(Duration::from_secs(120)).post(&format!("{base}/v1/text-to-speech/{voice}?output_format=pcm_24000")),
+        crate::net::agent(Duration::from_secs(120))
+            .post(&format!("{base}/v1/text-to-speech/{voice}?output_format=pcm_24000")),
         key,
         body,
         "application/json",

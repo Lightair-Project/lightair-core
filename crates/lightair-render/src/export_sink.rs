@@ -190,6 +190,12 @@ struct Muxer {
     options: RecorderOptions,
     video: bool,
     audio: Option<AudioFormat>,
+    /// The sound track's name and language (ISO 639-2), when the file carries several.
+    audio_label: Option<(String, String)>,
+    /// Further sound tracks (a dub's language each): format, name, language.
+    extras: Vec<(AudioFormat, String, String)>,
+    /// Their packets before the file is open: (which, data, pts).
+    waiting_extra: Vec<(usize, Vec<u8>, i64)>,
     subtitles: Option<SubtitleFormat>,
     recorder: Option<Recorder>,
     waiting_audio: Vec<(Vec<u8>, i64)>,
@@ -219,7 +225,7 @@ impl Muxer {
     }
 
     fn subtitle_track(&self) -> usize {
-        usize::from(self.video) + usize::from(self.audio.is_some())
+        usize::from(self.video) + usize::from(self.audio.is_some()) + self.extras.len()
     }
 
     fn open(&mut self, video: Option<VideoFormat>) -> Result<(), lightair_encode::Error> {
@@ -228,7 +234,17 @@ impl Muxer {
             tracks.push(TrackSpec::new(TrackFormat::Video(v)));
         }
         if let Some(a) = &self.audio {
-            tracks.push(TrackSpec::new(TrackFormat::Audio(a.clone())));
+            let mut t = TrackSpec::new(TrackFormat::Audio(a.clone()));
+            if let Some((name, language)) = &self.audio_label {
+                t = t.named(name.clone());
+                t.language = language.clone();
+            }
+            tracks.push(t);
+        }
+        for (a, name, language) in &self.extras {
+            let mut t = TrackSpec::new(TrackFormat::Audio(a.clone())).named(name.clone());
+            t.language = language.clone();
+            tracks.push(t);
         }
         if let Some(s) = &self.subtitles {
             tracks.push(TrackSpec::new(TrackFormat::Subtitle(s.clone())).named("Captions"));
@@ -240,6 +256,9 @@ impl Muxer {
         let at = self.audio_track();
         for (data, pts) in std::mem::take(&mut self.waiting_audio) {
             r.write(at, Packet::audio(&data, pts))?;
+        }
+        for (k, data, pts) in std::mem::take(&mut self.waiting_extra) {
+            r.write(at + k, Packet::audio(&data, pts))?;
         }
         let st = self.subtitle_track();
         for c in std::mem::take(&mut self.waiting_cues) {
@@ -306,6 +325,23 @@ impl Muxer {
                 Ok(())
             }
         }
+    }
+
+    /// A further sound track's packet (`k` from 1: the extras in order).
+    fn audio_extra(&mut self, k: usize, data: &[u8], pts_ns: i64) -> Result<(), String> {
+        let at = self.audio_track() + k;
+        match &mut self.recorder {
+            Some(r) => r.write(at, Packet::audio(data, pts_ns)).map_err(|e| e.to_string()),
+            None => {
+                self.waiting_extra.push((k, data.to_vec(), pts_ns));
+                Ok(())
+            }
+        }
+    }
+
+    /// Sound for track `k` (0: the file's own sound; from 1: the extras).
+    fn audio_to(&mut self, k: usize, data: &[u8], pts_ns: i64) -> Result<(), String> {
+        if k == 0 { self.audio(data, pts_ns) } else { self.audio_extra(k, data, pts_ns) }
     }
 
     /// The sound is all written: the pictures held go in.
@@ -552,6 +588,8 @@ struct Job {
     video: Option<VideoOut>,
     /// The sound, made and encoded on its own thread.
     voice: Option<VoiceThread>,
+    /// Further sound tracks (a dub's language each), each on its own thread.
+    extra_voices: Vec<VoiceThread>,
     rate: u32,
     muxer: Option<Shared>,
     cues: Vec<Cue>,
@@ -780,6 +818,14 @@ impl Job {
             }
             None => 0,
         };
+        // the further sound tracks' threads, and how long each came out
+        let mut extra_lengths = Vec::new();
+        for v in self.extra_voices.iter_mut() {
+            if let Some(t) = v.thread.take() {
+                let (n, ..) = t.join().map_err(|_| "a sound track's thread failed".to_string())??;
+                extra_lengths.push(n);
+            }
+        }
         self.cues_to(None)?;
         self.times.flush += secs(t0);
         let t0 = std::time::Instant::now();
@@ -805,6 +851,9 @@ impl Job {
             let mut r = m.recorder.take().expect("opened");
             if m.audio.is_some() {
                 r.set_audio_length(at, sounded);
+                for (k, n) in extra_lengths.iter().enumerate() {
+                    r.set_audio_length(at + 1 + k, *n);
+                }
             }
             r.finish().map_err(|e| e.to_string())?;
         }
@@ -815,6 +864,8 @@ impl Job {
 
 /// The sound's side of an export: where it comes from and where it goes.
 struct Voice {
+    /// Its track: 0 the file's own sound, from 1 a further one (a dub's language).
+    track: usize,
     audio: Option<AudioOut>,
     sound: Option<Box<dyn Sound>>,
     /// Frames of sound given so far, its rate and channels.
@@ -839,7 +890,7 @@ impl Voice {
                     let m = self.muxer.as_ref().ok_or("no file")?;
                     let mut m = lock(m);
                     for p in packets {
-                        m.audio(&p.data, p.pts_ns)?;
+                        m.audio_to(self.track, &p.data, p.pts_ns)?;
                     }
                 }
                 Some(AudioOut::Flac(e)) => {
@@ -848,13 +899,13 @@ impl Voice {
                     let mut m = lock(m);
                     for f in frames {
                         let pts = (f.start_frame as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64;
-                        m.audio(&f.data, pts)?;
+                        m.audio_to(self.track, &f.data, pts)?;
                     }
                 }
                 Some(AudioOut::Pcm(pcm, _)) => {
                     let data = pcm_bytes(*pcm, &piece);
                     let m = self.muxer.as_ref().ok_or("no file")?;
-                    lock(m).audio(&data, pts)?;
+                    lock(m).audio_to(self.track, &data, pts)?;
                 }
                 Some(AudioOut::Wav(w)) => w.write_f32(&piece).map_err(|e| e.to_string())?,
                 Some(AudioOut::FlacFile(w)) => w.write_f32(&piece).map_err(|e| e.to_string())?,
@@ -872,7 +923,7 @@ impl Voice {
                 if let Some(m) = &self.muxer {
                     let mut m = lock(m);
                     for p in packets {
-                        m.audio(&p.data, p.pts_ns)?;
+                        m.audio_to(self.track, &p.data, p.pts_ns)?;
                     }
                 }
             }
@@ -882,7 +933,7 @@ impl Voice {
                     let mut m = lock(m);
                     for f in frames {
                         let pts = (f.start_frame as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64;
-                        m.audio(&f.data, pts)?;
+                        m.audio_to(self.track, &f.data, pts)?;
                     }
                 }
             }
@@ -894,7 +945,10 @@ impl Voice {
             }
             _ => {}
         }
-        if let Some(m) = &self.muxer {
+        // (the file's own sound ending lets the pictures held go in; a further track's doesn't)
+        if self.track == 0
+            && let Some(m) = &self.muxer
+        {
             lock(m).end_audio()?;
         }
         Ok(self.sounded)
@@ -1386,7 +1440,23 @@ pub fn export(
     r: &mut SequenceRenderer,
     out: &Path,
     settings: &ExportSettings,
+    range: (u64, u64),
+    progress: &mut dyn FnMut(f32) -> bool,
+) -> Result<(), Failure> {
+    export_languages(r, out, settings, range, None, progress)
+}
+
+/// [`export`] with a sound track for each language: `languages` names the file's own sound
+/// (as the sequence plays it: name, ISO 639-2) and each further one (the sequence's
+/// [`crate::sequence::Sequence::language`] code, a name, ISO 639-2), each mixed with that
+/// language's dubs ([`crate::dub`]).
+#[allow(clippy::type_complexity)]
+pub fn export_languages(
+    r: &mut SequenceRenderer,
+    out: &Path,
+    settings: &ExportSettings,
     (start, end): (u64, u64),
+    languages: Option<((String, String), Vec<(Option<String>, String, String)>)>,
     progress: &mut dyn FnMut(f32) -> bool,
 ) -> Result<(), Failure> {
     supported(settings).map_err(before)?;
@@ -1413,6 +1483,20 @@ pub fn export(
     let sound_first = secs(started_at);
     let t0 = std::time::Instant::now();
     let mut w = Writer::open(&s, s.size_for(seq.size), fps, &target, 2.0, sound, cues).map_err(before)?;
+    // a sound track for each language, each its own mix (the sequence playing that language)
+    if let (Some((own, more)), Some(f)) = (languages, Format::of_export(&s).filter(|_| s.audio.is_some())) {
+        let base = r.seq();
+        let mut extra = Vec::new();
+        for (code, name, iso) in more {
+            let mut other = base.seq.clone();
+            other.language = code;
+            let view = crate::sequence::SeqRef { seq: &other, ..base };
+            if let Some(o) = SoundOut::unmeasured(view, (start, end), f, Target::of_export(&s)).map_err(before)? {
+                extra.push((Box::new(o) as Box<dyn Sound>, name, iso));
+            }
+        }
+        w.add_languages(&s, own, extra).map_err(before)?;
+    }
     w.set_chapters(&crate::exporter::chapters(&seq, (start, end), s.chapters));
     let open = secs(t0);
     let frames = if s.container.has_video() { (total_ms as f64 * fps_f / 1000.0).ceil() as u64 } else { 0 };
@@ -1609,6 +1693,9 @@ impl Writer {
                 },
                 video: has_video,
                 audio: audio_fmt.clone(),
+                audio_label: None,
+                extras: Vec::new(),
+                waiting_extra: Vec::new(),
                 subtitles: (!cues.is_empty()).then(|| match container {
                     Container::WebM => SubtitleFormat::web_vtt(),
                     _ => SubtitleFormat::text(),
@@ -1829,6 +1916,7 @@ impl Writer {
         let sound_frames = sound.as_ref().map_or(0, |s| s.frames());
         let voice = match audio {
             Some(audio) => Some(VoiceThread::start(Voice {
+                track: 0,
                 audio: Some(audio),
                 sound,
                 sounded: 0,
@@ -1845,6 +1933,7 @@ impl Writer {
             coding,
             video,
             voice,
+            extra_voices: Vec::new(),
             rate,
             muxer,
             cues,
@@ -1867,10 +1956,55 @@ impl Writer {
         self.job.check()
     }
 
+    /// Before the first picture: the file's own sound named and tagged (`own`: name, ISO 639-2
+    /// language), and a further sound track for each of `more` (its sound, name, language), each
+    /// encoded as the file's own sound is. Only a file that holds several sound tracks (MP4,
+    /// MOV, MKV) takes them.
+    pub fn add_languages(
+        &mut self,
+        s: &ExportSettings,
+        own: (String, String),
+        more: Vec<(Box<dyn Sound>, String, String)>,
+    ) -> Result<(), String> {
+        if !matches!(s.container, Container::Mp4 | Container::Mov | Container::Mkv) {
+            return Err(format!("{} holds one sound track", s.container.name()));
+        }
+        let Some(codec) = s.audio else { return Err("the export has no sound".into()) };
+        let Some(m) = self.job.muxer.clone() else { return Err("no file".into()) };
+        if lock(&m).recorder.is_some() {
+            return Err("the file is already open".into());
+        }
+        lock(&m).audio_label = Some(own);
+        let s = s.migrated();
+        for (sound, name, language) in more {
+            let format = sound.format();
+            let audio = audio_out(&s, codec, format, &lock(&m).path.clone())?;
+            let fmt = audio_format(&audio, format.rate).ok_or("that sound can't be a track of its own")?;
+            let k = {
+                let mut g = lock(&m);
+                g.extras.push((fmt, name, language));
+                g.extras.len()
+            };
+            self.job.extra_voices.push(VoiceThread::start(Voice {
+                track: k,
+                audio: Some(audio),
+                sound: Some(sound),
+                sounded: 0,
+                rate: format.rate,
+                channels: format.channels as u32,
+                muxer: Some(m.clone()),
+            })?);
+        }
+        Ok(())
+    }
+
     /// The sound up to a second past `ms` (from the start), and the captions that start by then.
     pub fn ahead(&mut self, ms: u64) -> Result<(), String> {
         let want = (ms * self.job.rate as u64 / 1000 + self.job.rate as u64).min(self.sound_frames);
         if let Some(v) = &self.job.voice {
+            v.allow(want, false);
+        }
+        for v in &self.job.extra_voices {
             v.allow(want, false);
         }
         self.job.cues_to(Some(ms as i64 * 1_000_000))
@@ -1893,6 +2027,9 @@ impl Writer {
     pub fn finish_timed(self) -> Result<Times, String> {
         if let Some(v) = &self.job.voice {
             v.allow(self.sound_frames, true);
+        }
+        for v in &self.job.extra_voices {
+            v.allow(u64::MAX, true);
         }
         self.job.finish()
     }
