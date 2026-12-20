@@ -3,6 +3,7 @@
 //! same functions. The rest of Lightair calls these rather than OS APIs.
 
 pub mod apps;
+pub mod clipboard;
 pub mod devices;
 pub mod files;
 pub mod input;
