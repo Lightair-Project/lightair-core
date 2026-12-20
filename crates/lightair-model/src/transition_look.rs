@@ -2,11 +2,11 @@
 //! the Editor's cuts and Live's scene changes pick from. `lightair_render::transitions` draws
 //! them.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// How a clip arrives from the clip before it on its track: the one set of transitions Live's
 /// scene changes and the Editor's cuts share (`lightair_render::transitions` draws them).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionLook {
     #[default]
@@ -318,5 +318,18 @@ impl TransitionLook {
     /// It plays a medium of its own (a stinger's video, a composition or scene, a matte).
     pub fn needs_source(self) -> bool {
         matches!(self, Self::Stinger | Self::Scene | Self::LumaMatte | Self::Composition)
+    }
+}
+
+/// Read by its name; one this version doesn't know (a file from a newer one) reads as a
+/// crossfade, so the file still opens.
+impl<'de> Deserialize<'de> for TransitionLook {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        Ok(Self::ALL
+            .iter()
+            .map(|(_, k)| *k)
+            .find(|k| serde_json::to_value(k).ok().and_then(|v| v.as_str().map(|n| n == name)).unwrap_or(false))
+            .unwrap_or_default())
     }
 }

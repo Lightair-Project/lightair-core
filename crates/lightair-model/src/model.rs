@@ -1944,7 +1944,7 @@ pub struct StreamDelay {
     pub preserve_cutoff: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TransitionKind {
     Cut,
     Fade,
@@ -1991,6 +1991,23 @@ impl TransitionKind {
     /// Whether `direction` applies.
     pub fn directional(self) -> bool {
         matches!(self, Self::Slide | Self::Wipe)
+    }
+}
+
+/// Read as written ("Fade", or `{"Look": "iris"}`); a kind this version doesn't know (a file
+/// from a newer one) reads as a fade, so the file still opens.
+impl<'de> Deserialize<'de> for TransitionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(match &v {
+            serde_json::Value::String(_) => {
+                Self::ALL.into_iter().find(|k| serde_json::to_value(k).ok().as_ref() == Some(&v)).unwrap_or(Self::Fade)
+            }
+            serde_json::Value::Object(m) => {
+                m.get("Look").and_then(|l| serde_json::from_value(l.clone()).ok()).map(Self::Look).unwrap_or(Self::Fade)
+            }
+            _ => Self::Fade,
+        })
     }
 }
 
