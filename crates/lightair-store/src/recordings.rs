@@ -206,21 +206,28 @@ impl Index {
         true
     }
 
-    /// Finds missing files in `folder` (and its subfolders, two levels) by name, and points the
-    /// index at them. Returns how many were found.
+    /// Finds missing files in `folder` and its subfolders ([`crate::moved::find`]: by name, then
+    /// the same name with another extension, then the same length), and points the index at those
+    /// found once. Returns how many were found.
     pub fn locate_in(&mut self, folder: &Path) -> usize {
-        let mut found = std::collections::HashMap::new();
-        collect(folder, 2, &mut found);
+        let wanted: Vec<(PathBuf, u64)> = self
+            .items
+            .iter()
+            .flat_map(|i| i.files.iter().map(move |f| (f, i.duration_ms.unwrap_or(0))))
+            .filter(|(f, _)| !f.path.exists())
+            .map(|(f, d)| (f.path.clone(), d))
+            .collect();
+        if wanted.is_empty() {
+            return 0;
+        }
+        let found = crate::moved::find(folder, true, &wanted, &mp4_duration_ms);
         let mut n = 0;
         for item in &mut self.items {
             for file in &mut item.files {
-                if file.path.exists() {
-                    continue;
-                }
-                if let Some(name) = file.path.file_name()
-                    && let Some(there) = found.get(name)
+                if let Some((_, there)) = found.iter().find(|(old, _)| *old == file.path)
+                    && let [only] = there.as_slice()
                 {
-                    file.path = there.clone();
+                    file.path = only.clone();
                     n += 1;
                 }
             }
@@ -391,20 +398,6 @@ fn free_name(path: &Path, word: &str) -> PathBuf {
         })
         .find(|p| !p.exists())
         .unwrap_or_else(|| path.to_path_buf())
-}
-
-fn collect(dir: &Path, depth: u32, out: &mut std::collections::HashMap<std::ffi::OsString, PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if depth > 0 {
-                collect(&path, depth - 1, out);
-            }
-        } else if let Some(name) = path.file_name() {
-            out.entry(name.to_os_string()).or_insert(path);
-        }
-    }
 }
 
 /// The length of an MP4 or MOV file, from its movie header (`moov/mvhd`).
