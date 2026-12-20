@@ -38,6 +38,8 @@ lightair-store.workspace = true
 lightair-platform = { path = "../lightair-platform" }
 lightair-fonts.workspace = true
 lightair-media.workspace = true
+# .png looks (LUT strips and Hald images) read as stored
+png = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

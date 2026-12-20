@@ -223,6 +223,126 @@ pub fn parse_cube(text: &str) -> Result<Cube, String> {
     Ok(Cube { size, lo, hi, entries })
 }
 
+/// A look's table from a file, as a 3D table: a `.cube` (3D, or 1D: [`parse_cube_1d`]) or a `.png`
+/// ([`png_lut`]: a Hald image, or square tiles side by side such as 1024×32). Shared by the
+/// Editor's LUT and a canvas's look.
+pub fn read_lut(path: &std::path::Path) -> Result<Cube, String> {
+    let png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if png {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        return png_lut(&bytes);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if text.lines().any(|l| l.trim_start().starts_with("LUT_1D_SIZE")) {
+        parse_cube_1d(&text)
+    } else {
+        parse_cube(&text)
+    }
+}
+
+/// A 1D .cube (`LUT_1D_SIZE`, a curve a channel, its domain from `DOMAIN_MIN`/`DOMAIN_MAX` or
+/// `LUT_1D_INPUT_RANGE`) as a 3D table of [`LUT_MAX`]: each channel through its own curve.
+pub fn parse_cube_1d(text: &str) -> Result<Cube, String> {
+    let (mut size, mut lo, mut hi) = (0usize, [0.0f32; 3], [1.0f32; 3]);
+    let mut curve: Vec<[f32; 3]> = Vec::new();
+    let three = |rest: &str| -> Option<[f32; 3]> {
+        let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        (v.len() == 3).then(|| [v[0], v[1], v[2]])
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        match word {
+            "LUT_1D_SIZE" => size = rest.trim().parse().map_err(|_| format!("a size of “{}”", rest.trim()))?,
+            "LUT_3D_SIZE" => return Err("a 3D table (parse_cube reads it)".into()),
+            "DOMAIN_MIN" => lo = three(rest).ok_or("an unreadable DOMAIN_MIN")?,
+            "DOMAIN_MAX" => hi = three(rest).ok_or("an unreadable DOMAIN_MAX")?,
+            "LUT_1D_INPUT_RANGE" => {
+                let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if let [a, b] = v[..] {
+                    (lo, hi) = ([a; 3], [b; 3]);
+                }
+            }
+            _ if word.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '.') => {
+                curve.push(three(line).ok_or_else(|| format!("an unreadable line: “{line}”"))?);
+            }
+            _ => {}
+        }
+    }
+    if !(2..=65_536).contains(&size) {
+        return Err(format!("a 1D table of {size} (2 to 65536 are read)"));
+    }
+    if curve.len() != size {
+        return Err(format!("{} entries for a 1D table of {size}", curve.len()));
+    }
+    // a channel's curve at t (0…1 across the domain), linearly between entries
+    let at = |c: usize, t: f32| -> f32 {
+        let x = t.clamp(0.0, 1.0) * (size - 1) as f32;
+        let i = (x.floor() as usize).min(size - 2);
+        let f = x - i as f32;
+        curve[i][c] * (1.0 - f) + curve[i + 1][c] * f
+    };
+    let n = LUT_MAX;
+    let mut entries = Vec::with_capacity(n * n * n);
+    for b in 0..n {
+        for g in 0..n {
+            for r in 0..n {
+                let t = |k: usize| k as f32 / (n - 1) as f32;
+                entries.push([at(0, t(r)), at(1, t(g)), at(2, t(b))]);
+            }
+        }
+    }
+    Ok(Cube { size: n, lo, hi, entries })
+}
+
+/// A .png look as a 3D table: a Hald image (square, `level³` pixels a side, the table's entries
+/// row by row, red fastest) or square tiles side by side (`n` of `n`×`n`, blue across the tiles,
+/// red across a tile, green down it: 1024×32, 4096×64). Read as stored (no colour management).
+pub fn png_lut(bytes: &[u8]) -> Result<Cube, String> {
+    let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = d.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let channels = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        other => return Err(format!("a {other:?} picture (colour ones are read)")),
+    };
+    let px = |x: usize, y: usize| -> [f32; 3] {
+        let i = (y * w + x) * channels;
+        [buf[i] as f32 / 255.0, buf[i + 1] as f32 / 255.0, buf[i + 2] as f32 / 255.0]
+    };
+    let level = (1..=8).find(|l| l * l * l == w);
+    let (n, entries): (usize, Vec<[f32; 3]>) = if w == h
+        && let Some(l) = level
+    {
+        let n = l * l;
+        (n, (0..n * n * n).map(|i| px(i % w, i / w)).collect())
+    } else if h >= 2 && w == h * h {
+        let n = h;
+        let mut e = Vec::with_capacity(n * n * n);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    e.push(px(b * n + r, g));
+                }
+            }
+        }
+        (n, e)
+    } else {
+        return Err(format!("a {w}×{h} picture (a Hald image or square tiles side by side are read)"));
+    };
+    if n > LUT_MAX {
+        return Err(format!("a table of {n} (up to {LUT_MAX} is read)"));
+    }
+    Ok(Cube { size: n, lo: [0.0; 3], hi: [1.0; 3], entries })
+}
+
 /// A custom shader ("fx.custom", settings `file`: a `.wgsl` file's path, `amount` 0…1): the file
 /// defines `fn main_image(uv: vec2<f32>) -> vec4<f32>` with the effects' prelude in scope
 /// (`img`, `src`, `time()`, `u.size`, `u.texel`, `luma`, …; pictures premultiplied, `uv` 0…1 from
@@ -501,7 +621,7 @@ impl Fx {
         {
             return l.table.clone();
         }
-        let table = match std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|t| parse_cube(&t)) {
+        let table = match read_lut(std::path::Path::new(file)) {
             Ok(cube) => {
                 let n = cube.size as u32;
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
