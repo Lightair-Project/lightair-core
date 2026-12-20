@@ -104,26 +104,6 @@ fn chroma(x: i32, y: i32) -> vec2<f32> {
     return mix(top, bottom, t.y);
 }
 
-// SMPTE ST 2084: signal to nits
-fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
-    let m1 = 2610.0 / 16384.0;
-    let m2 = 2523.0 / 4096.0 * 128.0;
-    let c1 = 3424.0 / 4096.0;
-    let c2 = 2413.0 / 4096.0 * 32.0;
-    let c3 = 2392.0 / 4096.0 * 32.0;
-    let ep = pow(clamp(e, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / m2));
-    return pow(max(ep - c1, vec3<f32>(0.0)) / (c2 - c3 * ep), vec3<f32>(1.0 / m1)) * 10000.0;
-}
-
-// ARIB STD-B67 / BT.2100 HLG: signal to scene light 0..1
-fn hlg_inverse_oetf(e: vec3<f32>) -> vec3<f32> {
-    let a = 0.17883277;
-    let b = 1.0 - 4.0 * a;
-    let c = 0.5 - a * log(4.0 * a);
-    let x = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
-    return select((exp((x - c) / a) + b) / 12.0, x * x / 3.0, x <= vec3<f32>(0.5));
-}
-
 const BT2020_Y: vec3<f32> = vec3<f32>(0.2627, 0.6780, 0.0593);
 
 // R'G'B' to linear light where SDR white is 1 (HDR tone-mapped onto it)
@@ -172,13 +152,10 @@ fn to_linear(rgb: vec3<f32>) -> vec3<f32> {
             // peak anyway held there)
             return l * (min(y, cp) / y);
         }
-        let x = (y - k) / (cp - k);
         let wk = (p.tone.x - k) / (cp - k);
-        let r = min(x * (1.0 + x / (wk * wk)) / (1.0 + x), 1.0);
-        return l * ((k + (cp - k) * r) / y);
+        return l * (min(rolloff(y, k, cp, wk), cp) / y);
     }
-    let w = p.tone.x;
-    let yd = y * (1.0 + y / (w * w)) / (1.0 + y);
+    let yd = rolloff(y, 0.0, 1.0, p.tone.x);
     return l * (yd / y);
 }
 

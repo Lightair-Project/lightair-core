@@ -408,18 +408,22 @@ fn blank(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
     })
 }
 
+/// The HDR transfer functions (PQ and HLG, both ways) and the highlight roll-off, as WGSL:
+/// prepended to any shader that converts HDR, so they're written once.
+pub const HDR_WGSL: &str = include_str!("hdr.wgsl");
+
 impl Converter {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Converter {
         let common = include_str!("convert_common.wgsl");
         let convert_src = include_str!("convert.wgsl");
         let convert_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("convert"),
-            source: wgpu::ShaderSource::Wgsl(format!("{common}\n{LOAD_UINT}\n{convert_src}").into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{common}\n{HDR_WGSL}\n{LOAD_UINT}\n{convert_src}").into()),
         });
         let convert_module_norm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("convert-norm"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{common}\n{LOAD_NORM}\n{}", convert_src.replace("texture_2d<u32>", "texture_2d<f32>")).into(),
+                format!("{common}\n{HDR_WGSL}\n{LOAD_NORM}\n{}", convert_src.replace("texture_2d<u32>", "texture_2d<f32>")).into(),
             ),
         });
         let resample_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
