@@ -205,6 +205,8 @@ struct Muxer {
     /// Where the sound written has reached (ns), and whether it's all written.
     audio_at: i64,
     audio_ended: bool,
+    /// Chapters: (ns from the file's start, name).
+    chapters: Vec<(i64, String)>,
 }
 
 /// The most pictures' bytes held for the sound: past it they're written as they come (the sound
@@ -232,6 +234,9 @@ impl Muxer {
             tracks.push(TrackSpec::new(TrackFormat::Subtitle(s.clone())).named("Captions"));
         }
         let mut r = Recorder::create(&self.path, self.container, tracks, self.options.clone())?;
+        for (at, name) in &self.chapters {
+            r.add_marker(*at, name.clone());
+        }
         let at = self.audio_track();
         for (data, pts) in std::mem::take(&mut self.waiting_audio) {
             r.write(at, Packet::audio(&data, pts))?;
@@ -1408,6 +1413,7 @@ pub fn export(
     let sound_first = secs(started_at);
     let t0 = std::time::Instant::now();
     let mut w = Writer::open(&s, s.size_for(seq.size), fps, &target, 2.0, sound, cues).map_err(before)?;
+    w.set_chapters(&crate::exporter::chapters(&seq, (start, end), s.chapters));
     let open = secs(t0);
     let frames = if s.container.has_video() { (total_ms as f64 * fps_f / 1000.0).ceil() as u64 } else { 0 };
     // the export's frames: drawn into a float texture kept on the GPU
@@ -1617,6 +1623,7 @@ impl Writer {
                 held_bytes: 0,
                 audio_at: i64::MIN,
                 audio_ended: false,
+                chapters: Vec::new(),
             }))
         });
         // (a GIF's palette is made from its first frames)
@@ -1875,6 +1882,14 @@ impl Writer {
     }
 
     /// [`Writer::finish`], and where the time went.
+    /// The file's chapters, (ms from its start, name): before its first picture (MP4, MOV,
+    /// MKV and WebM; other formats have none).
+    pub fn set_chapters(&mut self, chapters: &[(u64, String)]) {
+        if let Some(m) = &self.job.muxer {
+            lock(m).chapters = chapters.iter().map(|(ms, n)| (*ms as i64 * 1_000_000, n.clone())).collect();
+        }
+    }
+
     pub fn finish_timed(self) -> Result<Times, String> {
         if let Some(v) = &self.job.voice {
             v.allow(self.sound_frames, true);

@@ -251,6 +251,54 @@ pub struct ExportSettings {
     /// The canvas's captions as subtitles: in the file, beside it, or neither.
     #[serde(default, skip_serializing_if = "crate::subtitles::SubtitleOut::is_off")]
     pub subtitles: crate::subtitles::SubtitleOut,
+    /// The timeline's markers as the file's chapters (MP4, MOV, MKV and WebM).
+    #[serde(default)]
+    pub chapters: ChapterMode,
+}
+
+/// Whether the timeline's markers become the export's chapters ([`chapters`] says which).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChapterMode {
+    Off,
+    #[default]
+    On,
+}
+
+/// The chapter colour (the markers' purple).
+pub const CHAPTER_COLOUR: u32 = 0xA78BFA;
+
+/// Whether a marker is picked as a chapter: purple, or named "Chapter…".
+pub fn is_chapter_marker(m: &crate::sequence::Marker) -> bool {
+    m.colour == Some(CHAPTER_COLOUR) || m.name.trim_start().to_lowercase().starts_with("chapter")
+}
+
+/// The chapters an export of `range` (sequence ms) gets: (ms from its start, name), in time order.
+/// The chapter markers ([`is_chapter_marker`]) when there are any in it, else every marker. The
+/// first starts at 0 ("Start" when no marker is there); an unnamed marker is "Chapter n".
+pub fn chapters(seq: &crate::sequence::Sequence, (start, end): (u64, u64), mode: ChapterMode) -> Vec<(u64, String)> {
+    if mode == ChapterMode::Off {
+        return Vec::new();
+    }
+    let within: Vec<&crate::sequence::Marker> = seq.markers.iter().filter(|m| (start..end).contains(&m.at_ms)).collect();
+    let marked = within.iter().any(|m| is_chapter_marker(m));
+    let mut picked: Vec<&crate::sequence::Marker> =
+        within.into_iter().filter(|m| !marked || is_chapter_marker(m)).collect();
+    picked.sort_by_key(|m| m.at_ms);
+    if picked.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if picked[0].at_ms > start {
+        out.push((0, "Start".to_string()));
+    }
+    for m in picked {
+        let name = m.name.trim();
+        let name = name.strip_prefix("Chapter:").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(name);
+        let name = if name.is_empty() { format!("Chapter {}", out.len() + 1) } else { name.to_string() };
+        out.push((m.at_ms - start, name));
+    }
+    out
 }
 
 impl Serialize for ExportSettings {
@@ -299,6 +347,7 @@ const fn video(
         alpha: false,
         loudness: crate::loudness::LoudnessTarget::Off,
         subtitles: crate::subtitles::SubtitleOut { embed: false, file: None },
+        chapters: ChapterMode::On,
     }
 }
 
