@@ -77,7 +77,13 @@ pub(super) fn parse(moov: &Bytes, trak: &[u8], qt: bool, warn: &mut dyn FnMut(St
     let roll = stbl.and_then(roll_distance);
 
     let edits = path(trak, &[b"edts", b"elst"]).and_then(parse_elst);
-    let udta_name = find(trak, b"udta").and_then(|u| find(u, b"name")).and_then(udta_text);
+    // its name: QuickTime's `name`, else `©nam`, else 3GPP `titl` (an MP4's, as Lightair writes it)
+    let udta_name = find(trak, b"udta").and_then(|u| {
+        find(u, b"name")
+            .and_then(udta_text)
+            .or_else(|| find(u, b"\xA9nam").and_then(udta_text))
+            .or_else(|| find(u, b"titl").and_then(|t| t.get(6..)).and_then(udta_text))
+    });
     let chapters = path(trak, &[b"tref", b"chap"])
         .map(|c| c.as_chunks::<4>().0.iter().map(|x| u32::from_be_bytes(*x)).collect())
         .unwrap_or_default();

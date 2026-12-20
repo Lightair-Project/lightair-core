@@ -439,7 +439,11 @@ impl Mp4Writer {
             if self.options.title.is_some() || smpb.is_some() {
                 bx(o, b"udta", |o| {
                     if let Some(title) = &self.options.title {
-                        bx(o, if self.mov { b"\xA9nam" } else { b"name" }, |o| udta_text(o, title));
+                        if self.mov {
+                            bx(o, b"\xA9nam", |o| udta_text(o, title));
+                        } else {
+                            bx(o, b"name", |o| o.bytes(name_text(title)));
+                        }
                     }
                     if !self.mov && (smpb.is_some() || self.options.title.is_some()) && !fragmented {
                         self.meta(o, smpb.as_deref());
@@ -502,7 +506,22 @@ impl Mp4Writer {
                 bx(o, b"tref", |o| bx(o, b"chap", |o| o.u32(id)));
             }
             if let Some(name) = &t.spec.name {
-                bx(o, b"udta", |o| bx(o, b"name", |o| udta_text(o, name)));
+                // its name as each reader takes it: a MOV's plain `name` (AVFoundation, QuickTime)
+                // and `©nam` (FFmpeg); an MP4's `©nam` (FFmpeg) and 3GPP `titl` (AVFoundation)
+                bx(o, b"udta", |o| {
+                    if self.mov {
+                        bx(o, b"name", |o| o.bytes(name_text(name)));
+                    }
+                    bx(o, b"\xA9nam", |o| udta_text(o, name));
+                    if !self.mov {
+                        bx(o, b"titl", |o| {
+                            o.u32(0);
+                            o.u16(0x55C4);
+                            o.bytes(name_text(name));
+                            o.u8(0);
+                        });
+                    }
+                });
             }
             bx(o, b"mdia", |o| {
                 mdhd(o, t.timescale, media, &t.spec.language);
@@ -1017,9 +1036,8 @@ fn colr(out: &mut Vec<u8>, c: &Color, mov: bool) {
     });
 }
 
-/// Text in a user-data box (a track's `name`, the movie's `name` or `©nam`) as QuickTime and
-/// FFmpeg read it there: its length, its language (undetermined), the text. Bare text made
-/// FFmpeg take its first bytes for a length ("UDTA parsing failed").
+/// Text in a QuickTime text box (`©nam`, the movie's title in a MOV) as QuickTime and FFmpeg read
+/// it there: its length, its language (undetermined), the text.
 fn udta_text(out: &mut Vec<u8>, text: &str) {
     let mut end = text.len().min(u16::MAX as usize);
     while !text.is_char_boundary(end) {
@@ -1028,6 +1046,17 @@ fn udta_text(out: &mut Vec<u8>, text: &str) {
     out.u16(end as u16);
     out.u16(0x55C4);
     out.bytes(&text.as_bytes()[..end]);
+}
+
+/// A `name` box's text (a track's name, an MP4's title): the text itself and nothing else, as
+/// AVFoundation and FFmpeg read it. (A length and language before it, as `©nam` has, were read
+/// as part of the name.)
+fn name_text(text: &str) -> &[u8] {
+    let mut end = text.len().min(u16::MAX as usize);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text.as_bytes()[..end]
 }
 
 /// A 3GPP timed text sample entry, as chapter and subtitle tracks use (white text,
