@@ -1437,9 +1437,9 @@ impl SequenceRenderer {
             && let Some(found) = self.person_matte(clip, &picture, size, t)
         {
             if bg.kind == crate::sequence::CamBackgroundKind::Remove {
-                mask = Some(self.matte_mask(found, Some(bg.softness), mask));
+                mask = Some(self.matte_mask(found, bg, mask));
             } else if bg.amount > 0.0 {
-                matte = Some((self.matte_mask(found, None, None), bg.amount.clamp(0.0, 1.0)));
+                matte = Some((self.matte_mask(found, bg, None), bg.amount.clamp(0.0, 1.0)));
             }
         }
         let pic = Pic {
@@ -1506,22 +1506,22 @@ impl SequenceRenderer {
         Some(found)
     }
 
-    /// A person's matte as a layer mask (in `mask_images`, by its id): for a cut-out its edge
-    /// feathered by `softness`, and the clip's own masks (`own`) multiplied in.
+    /// A person's matte as a layer mask (in `mask_images`, by its id): its edge as `bg` says
+    /// (the Studio's edge and feather), and the clip's own masks (`own`) multiplied in.
     fn matte_mask(
         &mut self,
         (bytes, size, id): crate::matte::Found,
-        softness: Option<f32>,
+        bg: crate::sequence::CamBackground,
         own: Option<u64>,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (id, softness.map(f32::to_bits), own).hash(&mut h);
+        (id, bg.shift.to_bits(), bg.softness.to_bits(), own).hash(&mut h);
         let key = h.finish();
         if self.mask_images.contains_key(&key) {
             return key;
         }
-        let mut img = crate::matte::mask(&bytes, size, softness, key);
+        let mut img = crate::matte::mask(&bytes, size, bg.shift * 100.0, bg.softness * 100.0, key);
         if let Some(own) = own.and_then(|id| self.mask_images.get(&id)) {
             // the clip's masks, at their own size, sampled at the matte's pixels
             let (w, h) = (size.0 as usize, size.1 as usize);

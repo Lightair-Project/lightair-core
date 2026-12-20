@@ -210,8 +210,8 @@ impl MatteBlur {
         }
     }
 
-    /// `picture` with what's behind the person blurred by `amount` (0..1: none to about a
-    /// twentieth of the picture's height), `matte` saying where the person is; `linear`: the
+    /// `picture` with what's behind the person blurred by `amount` (0..1, as the Studio's
+    /// Blur), `matte` saying where the person is; `linear`: the
     /// picture holds linear light already. A texture of the picture's size, made for layer
     /// `slot` (kept for its next frame).
     #[allow(clippy::too_many_arguments)]
@@ -229,7 +229,9 @@ impl MatteBlur {
         if w < 2 || h < 2 || amount <= 0.0 {
             return None;
         }
-        let sigma = amount.clamp(0.0, 1.0) * 0.045 * h as f32;
+        // as the Studio's camera background blurs (its quarter-size Gaussian, taps spaced out
+        // with the amount): about 4 to 32 picture pixels
+        let sigma = 4.0 + 28.0 * amount.clamp(0.0, 1.0);
         // blurred at a smaller size, as small as the blur allows
         let d: u32 = if sigma >= 10.0 {
             4

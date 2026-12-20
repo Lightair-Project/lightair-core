@@ -67,11 +67,10 @@ pub fn look(source: &Source) -> Option<Look> {
     })
 }
 
-/// The mask's threshold and softness for an edge shift and feather (both as the desktop's).
+/// The mask's threshold and softness for an edge shift and feather (both as the desktop's; the
+/// Editor draws a take camera's background with the same edge).
 pub fn edge(shift: f32, feather: f32) -> (f32, f32) {
-    let threshold = (0.5 - shift.clamp(-100.0, 100.0) * 0.004).clamp(0.05, 0.95);
-    let softness = 0.01 + feather.clamp(0.0, 100.0) / 100.0 * 0.25;
-    (threshold, softness)
+    lightair_render::matte::edge(shift, feather)
 }
 
 /// The cover scale of a picture of `image` size behind one of `out` size (centred, cropped).

@@ -812,8 +812,10 @@ pub struct CamBackground {
     pub kind: CamBackgroundKind,
     /// Blur: how much the background is blurred (0..1).
     pub amount: f32,
-    /// Remove: how much the edge of the cutout is feathered (0..1).
+    /// How soft the person's edge is (0..1, the Studio's Feather).
     pub softness: f32,
+    /// The person's edge drawn in (below 0) or out (−1..1, the Studio's Edge).
+    pub shift: f32,
     /// The stretch of the camera's file studied for where the person is (source ms, from and
     /// to), once it has been: its mattes are in the cache ([`crate::matte::file_for`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -822,7 +824,7 @@ pub struct CamBackground {
 
 impl Default for CamBackground {
     fn default() -> Self {
-        CamBackground { kind: CamBackgroundKind::None, amount: 0.6, softness: 0.3, analysed: None }
+        CamBackground { kind: CamBackgroundKind::None, amount: 0.6, softness: 0.3, shift: 0.0, analysed: None }
     }
 }
 

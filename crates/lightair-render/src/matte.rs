@@ -171,47 +171,27 @@ fn guided(guide: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> V
 // ---------------------------------------------------------------------------------------------
 // what the compositor gets
 
-/// A matte (bytes at `size`) as the layer mask the compositor draws with: faint coverage of
-/// what isn't the person dropped and near-certain coverage made whole (no grey veil over the
-/// background, no see-through face), then for a cut-out its edge feathered by `softness`
-/// (0..1). `id` names it (what it was made from).
-pub fn mask(alpha: &[u8], size: (u32, u32), softness: Option<f32>, id: u64) -> MaskImage {
-    let (w, h) = (size.0 as usize, size.1 as usize);
-    let mut out: Vec<u8> = alpha
-        .iter()
-        .map(|a| {
-            let x = ((*a as f32 / 255.0 - 0.06) / 0.88).clamp(0.0, 1.0);
+/// The person's edge as the Studio's camera background draws it (and the phones' engine): the
+/// matte's threshold and softness for an edge `shift` (−100..100: drawn in or out) and a
+/// `feather` (0..100).
+pub fn edge(shift: f32, feather: f32) -> (f32, f32) {
+    let threshold = (0.5 - shift.clamp(-100.0, 100.0) * 0.004).clamp(0.05, 0.95);
+    let softness = 0.01 + feather.clamp(0.0, 100.0) / 100.0 * 0.25;
+    (threshold, softness)
+}
+
+/// A matte (bytes at `size`) as the layer mask the compositor draws with: through the edge the
+/// Studio draws for `shift` and `feather` ([`edge`]). `id` names it (what it was made from).
+pub fn mask(alpha: &[u8], size: (u32, u32), shift: f32, feather: f32, id: u64) -> MaskImage {
+    let (threshold, softness) = edge(shift, feather);
+    let (lo, hi) = (threshold - softness, threshold + softness);
+    let table: Vec<u8> = (0..256)
+        .map(|v| {
+            let x = ((v as f32 / 255.0 - lo) / (hi - lo)).clamp(0.0, 1.0);
             (x * x * (3.0 - 2.0 * x) * 255.0 + 0.5) as u8
         })
         .collect();
-    if let Some(s) = softness {
-        let radius = (s.clamp(0.0, 1.0) * w as f32 / 110.0).round() as usize;
-        if radius > 0 && w > 0 && h > 0 {
-            for _ in 0..2 {
-                blur(&mut out, w, h, radius);
-            }
-        }
-    }
-    MaskImage { alpha: out, size, id }
-}
-
-/// A box blur of `radius` pixels, across then down.
-fn blur(a: &mut [u8], w: usize, h: usize, radius: usize) {
-    let mut tmp = vec![0u8; a.len()];
-    let run = |src: &[u8], dst: &mut [u8], len: usize, count: usize, step: usize, line: usize| {
-        for l in 0..count {
-            let at = |i: usize| src[l * line + i * step] as u32;
-            let mut sum: u32 = (0..=radius.min(len - 1)).map(at).sum::<u32>() + at(0) * radius as u32;
-            for i in 0..len {
-                dst[l * line + i * step] = (sum / (2 * radius as u32 + 1)) as u8;
-                let add = at((i + radius + 1).min(len - 1));
-                let sub = at(i.saturating_sub(radius));
-                sum = sum + add - sub;
-            }
-        }
-    };
-    run(a, &mut tmp, w, h, 1, w);
-    run(&tmp, a, h, w, w, 1);
+    MaskImage { alpha: alpha.iter().map(|a| table[*a as usize]).collect(), size, id }
 }
 
 /// The person in one RGBA picture of `size`, found now (a clip not studied yet): the matte's

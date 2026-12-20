@@ -47,7 +47,7 @@ fn main() {
         if let Some(c) = seq.clip_mut(clip) {
             c.role = Some(TakeRole::Camera);
             c.background =
-                Some(CamBackground { kind, amount: 0.6, softness: 0.3, analysed: studied.then_some((0, len)) });
+                Some(CamBackground { kind, analysed: studied.then_some((0, len)), ..CamBackground::default() });
         }
         let mut r = SequenceRenderer::new(seq.view()).unwrap();
         r.frame(0);
