@@ -423,7 +423,11 @@ impl Converter {
         let convert_module_norm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("convert-norm"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{common}\n{HDR_WGSL}\n{LOAD_NORM}\n{}", convert_src.replace("texture_2d<u32>", "texture_2d<f32>")).into(),
+                format!(
+                    "{common}\n{HDR_WGSL}\n{LOAD_NORM}\n{}",
+                    convert_src.replace("texture_2d<u32>", "texture_2d<f32>")
+                )
+                .into(),
             ),
         });
         let resample_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
