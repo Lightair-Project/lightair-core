@@ -267,7 +267,7 @@ impl Recipe {
         for (t, c) in sound::sounding(seq) {
             let c: &Clip = &c;
             // (its track's sound held back by its sync offset)
-            let mut clip = c.clone();
+            let mut clip = across_cuts(seq, c);
             clip.start_ms += t.sync();
             if !tracks.iter().any(|s: &TrackSpec| s.id == t.id) {
                 tracks.push(TrackSpec {
@@ -297,6 +297,19 @@ impl Recipe {
             for source in sound::sound_files(seq, t, c) {
                 parts.push(spec(FeedSpec::File(source)));
             }
+        }
+        // a transition's whoosh, centred on it
+        for v in seq.seq.tracks.iter().filter(|t| t.kind == crate::sequence::TrackKind::Video).flat_map(|t| t.clips.iter()) {
+            let Some(tn) = v.transition.filter(|_| seq.before(v.id).is_some()) else { continue };
+            let Some(m) = tn.sound.whoosh.and_then(|w| seq.media(w)) else { continue };
+            let (s0, e0) = tn.window(v.start_ms);
+            let len = m.duration_ms.max(1);
+            let at = (s0 + (e0 - s0) / 2).saturating_sub(len / 2);
+            let whoosh = Clip::new(m.id, at, len);
+            if !tracks.iter().any(|s| s.id == v.id) {
+                tracks.push(TrackSpec { id: v.id, trim: 1.0, mono: false, gain: 1.0, pan: (1.0, 1.0), effects: Vec::new() });
+            }
+            parts.push(PartSpec { feed: FeedSpec::File((m.path.clone(), None)), clip: whoosh, ducked: false, track: v.id, outer: None });
         }
         let clicks = if depth == 0 { crate::clicks::clicks_of(seq) } else { Vec::new() };
         (!parts.is_empty() || !clicks.is_empty()).then(|| Recipe {
@@ -1063,6 +1076,56 @@ fn stretched(s: &[f32], source_at: f64, u: f64, g0: i64, starts: &[f64], rate: f
         let (l, r) = frame(s, source_at + start + into);
         out.0 += l * w as f32;
         out.1 += r * w as f32;
+    }
+    out
+}
+
+/// A sounding clip as it plays around transitions (lightair-docs plans/transitions.md, sound):
+/// at a cut with a transition, on the clip's own picture or its linked picture's, the sound
+/// either side cross-fades over the transition's stretch, and a J cut brings the next clip's
+/// sound in early (an L cut lets the clip before run on) by the transition's offset.
+fn across_cuts(seq: SeqRef<'_>, c: &Clip) -> Clip {
+    let mut out = c.clone();
+    let same = |a: &Clip, b: &Clip| a.id == b.id || (a.link.is_some() && a.link == b.link);
+    let pictures = || seq.seq.tracks.iter().filter(|t| t.kind == crate::sequence::TrackKind::Video).flat_map(|t| t.clips.iter());
+    let grow_end = |out: &mut Clip, ms: u64| {
+        out.out_ms += (ms as f64 * out.speed as f64).round() as u64;
+    };
+    let shift_start = |out: &mut Clip, ms: i64| {
+        // earlier (negative, never before its file's start) or later
+        let sp = out.speed.max(0.05) as f64;
+        let ms = if ms < 0 { -((-ms) as f64).min(out.in_ms as f64 / sp) } else { ms as f64 };
+        out.start_ms = (out.start_ms as f64 + ms).max(0.0).round() as u64;
+        out.in_ms = (out.in_ms as f64 + ms * sp).max(0.0).round() as u64;
+    };
+    for v in pictures() {
+        let Some(tn) = v.transition else { continue };
+        let Some(prev) = seq.before(v.id) else { continue };
+        let (s0, e0) = tn.window(v.start_ms);
+        let off = tn.sound.offset_ms;
+        // it's the clip after the cut
+        if same(v, c) && c.start_ms == v.start_ms {
+            if off != 0 {
+                shift_start(&mut out, off);
+            }
+            if tn.sound.crossfade {
+                let early = v.start_ms.saturating_sub(s0);
+                shift_start(&mut out, -(early as i64));
+                out.fade_in_ms = out.fade_in_ms.max(e0 - s0);
+            }
+        }
+        // it's the clip before the cut
+        if same(prev, c) && c.end_ms() == v.start_ms {
+            if off > 0 {
+                grow_end(&mut out, off as u64);
+            } else if off < 0 {
+                out.out_ms = out.out_ms.saturating_sub(((-off) as f64 * out.speed as f64).round() as u64).max(out.in_ms + 1);
+            }
+            if tn.sound.crossfade {
+                grow_end(&mut out, e0.saturating_sub(v.start_ms));
+                out.fade_out_ms = out.fade_out_ms.max(e0 - s0);
+            }
+        }
     }
     out
 }

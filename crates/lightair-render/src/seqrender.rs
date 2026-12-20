@@ -96,28 +96,9 @@ struct Pic {
     curves: Option<u64>,
 }
 
-/// How a transition draws one of its two clips: faded, moved (frame widths and heights),
-/// grown, turned, blurred, and shown only from its left edge to `reveal` (0..1).
-#[derive(Clone, Copy)]
-struct Shift {
-    opacity: f32,
-    dx: f32,
-    dy: f32,
-    grow: f32,
-    spin: f32,
-    blur: f32,
-    reveal: f32,
-}
-
-impl Default for Shift {
-    fn default() -> Self {
-        Shift { opacity: 1.0, dx: 0.0, dy: 0.0, grow: 1.0, spin: 0.0, blur: 0.0, reveal: 1.0 }
-    }
-}
-
-fn faded(opacity: f32) -> Shift {
-    Shift { opacity, ..Shift::default() }
-}
+/// How a transition draws one of its two clips (`crate::transitions::Side`): faded, moved,
+/// grown, turned, tilted, blurred, masked, brightened, run through effects, mixed its own way.
+type Shift = crate::transitions::Side;
 
 /// Where a clip's picture landed in the last frame (result pixels; back to front).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1002,6 +983,27 @@ impl SequenceRenderer {
         }
     }
 
+    /// A transition's colour over the frame (a dip, a flash, a light leak), through its shape.
+    fn colour_over(&mut self, o: &crate::transitions::Over) -> Pic {
+        let mut p = self.white(o.opacity.clamp(0.0, 1.0));
+        let px = [(o.colour >> 16) as u8, (o.colour >> 8) as u8, o.colour as u8, 255];
+        p.picture = Picture::Rgba(px.repeat(4));
+        p.blend = o.blend;
+        if let Some(m) = &o.mask {
+            // (drawn at the mask's own small size: a colour has no detail to keep)
+            let size = (64, (64.0 * self.seq.size.1 as f32 / self.seq.size.0.max(1) as f32).round().max(1.0) as u32);
+            let list = vec![m.clone()];
+            let id = crate::mask::id_of(&list, size);
+            if !self.mask_images.contains_key(&id)
+                && let Some(img) = crate::mask::draw(&list, size)
+            {
+                self.mask_images.insert(id, img);
+            }
+            p.mask = Some(id);
+        }
+        p
+    }
+
     /// The sequence's background (`Sequence::background`) as pictures to draw first; `main` is
     /// the main track's picture now, if there is one.
     fn background(&mut self, main: Option<&Pic>) -> Vec<Pic> {
@@ -1373,7 +1375,7 @@ impl SequenceRenderer {
     }
 
     /// One clip as a layer at `t`, with its animations, shifted by a transition.
-    fn layer_of(&mut self, clip: &Clip, t: u64, sh: Shift, out: &mut Vec<Pic>) {
+    fn layer_of(&mut self, clip: &Clip, t: u64, sh: &Shift, out: &mut Vec<Pic>) {
         let track = self.seq.find(clip.id).map(|(i, _)| self.seq.tracks[i].clone());
         if clip.adjustment {
             return self.adjustment_of(clip, track.as_ref(), t, sh, out);
@@ -1447,6 +1449,7 @@ impl SequenceRenderer {
         // parts over the screen above it, all turned about the same centre
         let opacity = tr.opacity * sh.opacity * m.opacity * clip.fade_at(t);
         let tilt = clip.tilt_at(t);
+        let tilt = (tilt.0 + sh.tilt.0, tilt.1 + sh.tilt.1);
         let mut frame_over: Vec<Pic> = Vec::new();
         let (center_pic, draw_pic, cut, placed_size) =
             match clip.frame.as_ref().filter(|_| draw.0.abs() > 1.0 && draw.1.abs() > 1.0) {
@@ -1571,8 +1574,19 @@ impl SequenceRenderer {
             effects.extend(tr.effects.iter().cloned());
         }
         filter.blur = (filter.blur + m.blur + sh.blur).min(1.0);
+        filter.brightness = (filter.brightness + sh.brightness).clamp(-1.0, 1.0);
+        effects.extend(sh.effects.iter().cloned());
         let mut grade = clip.grade_at(t);
         let mut masks = clip.masks_at(t);
+        // a transition's shape: only what it shows of the picture (with the clip's own masks)
+        if !sh.masks.is_empty() {
+            let mode = if masks.is_empty() { crate::sequence::MaskMode::Add } else { crate::sequence::MaskMode::Intersect };
+            let mut first = true;
+            for m in &sh.masks {
+                masks.push(crate::sequence::Mask { mode: if first { mode } else { crate::sequence::MaskMode::Add }, ..m.clone() });
+                first = false;
+            }
+        }
         // a mask that limits the grade is its matte, not a cut in the picture
         let mut limit_mask = None;
         if let Some(crate::grade::Limit::Mask { mask: lid, invert, .. }) = grade.as_ref().map(|g| g.limit.clone())
@@ -1585,11 +1599,13 @@ impl SequenceRenderer {
         {
             g.limit = g.limit.without_view();
         }
-        // its masks, drawn once while they stay as they are
-        let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, size));
+        // its masks, drawn once while they stay as they are (a transition's moving shape alone:
+        // drawn small, as it changes every frame and has only soft edges to keep)
+        let msize = if !sh.masks.is_empty() && clip.masks_at(t).is_empty() { ((size.0 / 6).max(1), (size.1 / 6).max(1)) } else { size };
+        let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, msize));
         if let Some(id) = mask
             && !self.mask_images.contains_key(&id)
-            && let Some(img) = crate::mask::draw(&masks, size)
+            && let Some(img) = crate::mask::draw(&masks, msize)
         {
             self.mask_images.insert(id, img);
         }
@@ -1618,7 +1634,7 @@ impl SequenceRenderer {
             uv,
             turn,
             cut,
-            blend: clip.blend,
+            blend: sh.blend.unwrap_or(clip.blend),
             key: self.viewed_key(clip.key_at(t)),
             mask,
             matte,
@@ -1751,7 +1767,7 @@ impl SequenceRenderer {
         clip: &Clip,
         track: Option<&crate::sequence::Track>,
         t: u64,
-        sh: Shift,
+        sh: &Shift,
         out: &mut Vec<Pic>,
     ) {
         let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
@@ -1791,7 +1807,7 @@ impl SequenceRenderer {
             uv: (0.0, 0.0, 1.0, 1.0),
             turn: 0.0,
             cut: None,
-            blend: clip.blend,
+            blend: sh.blend.unwrap_or(clip.blend),
             key: None,
             mask,
             matte: None,
@@ -2206,7 +2222,7 @@ impl SequenceRenderer {
                 && !c.adjustment
                 && c.reframe.is_none();
             match across {
-                None => self.layer_of(c, t, Shift::default(), &mut pics),
+                None => self.layer_of(c, t, &Shift::default(), &mut pics),
                 Some((a, b, k, tn)) => {
                     let kind = tn.kind;
                     let k = k.clamp(0.0, 1.0);
@@ -2215,47 +2231,46 @@ impl SequenceRenderer {
                         Some(x) => (x, x),
                         None => (k, k * k * (3.0 - 2.0 * k)),
                     };
-                    let d = Shift::default();
-                    let (sa, sb) = match kind {
-                        TransitionKind::Crossfade => (d, faded(k)),
-                        TransitionKind::DipToBlack | TransitionKind::DipToWhite => {
-                            // black: the frame shows through; white: drawn over the clips
-                            let dip = if kind == TransitionKind::DipToBlack { 1.0 } else { 0.0 };
-                            if k < 0.5 {
-                                (faded(1.0 - 2.0 * k * dip), faded(0.0))
-                            } else {
-                                (faded(0.0), faded(1.0 - (2.0 - 2.0 * k) * dip))
+                    let (w, h) = (self.seq.size.0.max(1) as f32, self.seq.size.1.max(1) as f32);
+                    let look = crate::transitions::look(kind, k, e, w / h, tn.colour);
+                    // a stinger's cut: where it switches (otherwise halfway)
+                    let look = match (kind, tn.source) {
+                        (TransitionKind::Stinger, Some(_)) if tn.cut_ms > 0 => {
+                            let cut = tn.cut_ms as f32 / tn.duration_ms.max(1) as f32;
+                            let at_b = k >= cut;
+                            crate::transitions::Look {
+                                a: if at_b { crate::transitions::Side { opacity: 0.0, ..Shift::default() } } else { Shift::default() },
+                                b: if at_b { Shift::default() } else { crate::transitions::Side { opacity: 0.0, ..Shift::default() } },
+                                ..look
                             }
                         }
-                        TransitionKind::Slide => (Shift { dx: -e, ..d }, Shift { dx: 1.0 - e, ..d }),
-                        TransitionKind::SlideRight => (Shift { dx: e, ..d }, Shift { dx: e - 1.0, ..d }),
-                        TransitionKind::SlideUp => (Shift { dy: -e, ..d }, Shift { dy: 1.0 - e, ..d }),
-                        TransitionKind::SlideDown => (Shift { dy: e, ..d }, Shift { dy: e - 1.0, ..d }),
-                        TransitionKind::Zoom => {
-                            (Shift { grow: 1.0 + 0.15 * k, ..d }, Shift { opacity: k, grow: 1.25 - 0.25 * k, ..d })
-                        }
-                        TransitionKind::ZoomOut => (
-                            Shift { opacity: 1.0 - e, grow: 1.0 - 0.4 * e, ..d },
-                            Shift { grow: 1.0 + 0.3 * (1.0 - e), ..d },
-                        ),
-                        TransitionKind::Spin => (
-                            Shift { opacity: 1.0 - e, spin: e * 180.0, grow: 1.0 - 0.6 * e, ..d },
-                            Shift { opacity: e, spin: (e - 1.0) * 180.0, grow: 0.4 + 0.6 * e, ..d },
-                        ),
-                        TransitionKind::Blur => {
-                            let haze = 1.0 - (2.0 * k - 1.0).abs();
-                            (Shift { blur: haze * 0.9, ..d }, Shift { opacity: e, blur: haze * 0.9, ..d })
-                        }
-                        TransitionKind::Wipe => (d, Shift { reveal: e, ..d }),
+                        _ => look,
                     };
-                    if sa.opacity > 0.0 {
-                        self.layer_of(&a, t, sa, &mut pics);
+                    let draw = |this: &mut Self, side: &Shift, clip: &Clip, pics: &mut Vec<Pic>| {
+                        if side.shown() {
+                            this.layer_of(clip, t, side, pics);
+                        }
+                    };
+                    if look.a_on_top {
+                        draw(self, &look.b, &b, &mut pics);
+                        draw(self, &look.a, &a, &mut pics);
+                    } else {
+                        draw(self, &look.a, &a, &mut pics);
+                        draw(self, &look.b, &b, &mut pics);
                     }
-                    if sb.opacity > 0.0 {
-                        self.layer_of(&b, t, sb, &mut pics);
+                    for o in &look.over {
+                        pics.push(self.colour_over(o));
                     }
-                    if kind == TransitionKind::DipToWhite {
-                        pics.push(self.white(1.0 - (2.0 * k - 1.0).abs()));
+                    // a medium played over it (a stinger, a composition or scene): its picture
+                    // over the switch, from its start
+                    if kind.needs_source()
+                        && kind != TransitionKind::LumaMatte
+                        && let Some(src) = tn.source
+                        && let Some(m) = media_of(&self.media, src).cloned()
+                    {
+                        let (s0, _) = tn.window(b.start_ms);
+                        let over = Clip::new(m.id, s0, tn.duration_ms.min(m.duration_ms.max(1)));
+                        self.layer_of(&over, t, &Shift::default(), &mut pics);
                     }
                 }
             }

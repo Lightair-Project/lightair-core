@@ -76,6 +76,7 @@ pub mod texture;
 #[cfg(windows)]
 pub mod texture_win;
 pub mod thumbs;
+pub mod transitions;
 pub mod timecode;
 pub mod timeline;
 pub mod to_yuv;

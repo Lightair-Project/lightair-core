@@ -203,35 +203,38 @@ impl SceneRenderer {
         let mut b = self.draws(workspace, to, canvas, pictures);
         let draws = match transition.kind {
             TransitionKind::Cut => b,
-            TransitionKind::Fade => {
-                for d in &mut b {
-                    d.opacity *= p;
-                }
-                a.extend(b);
-                a
-            }
-            TransitionKind::Dip => {
-                // through black, the scene switching halfway
-                let (mut out, dark) = if p < 0.5 { (a, p * 2.0) } else { (b, 2.0 - p * 2.0) };
-                out.push(self.colour(0x000000, dark));
-                out
-            }
-            TransitionKind::Slide => {
-                let e = ease_in_out(p);
-                let (dx, dy) = match transition.direction {
-                    Direction::Left => (-w, 0.0),
-                    Direction::Right => (w, 0.0),
-                    Direction::Up => (0.0, -h),
-                    Direction::Down => (0.0, h),
+            // the ones the Editor has too: drawn by the shared library (crate::transitions)
+            TransitionKind::Fade | TransitionKind::Dip | TransitionKind::Slide => {
+                use crate::sequence::TransitionKind as K;
+                let kind = match (transition.kind, transition.direction) {
+                    (TransitionKind::Fade, _) => K::Crossfade,
+                    (TransitionKind::Dip, _) => K::DipToBlack,
+                    (_, Direction::Left) => K::Slide,
+                    (_, Direction::Right) => K::SlideRight,
+                    (_, Direction::Up) => K::SlideUp,
+                    (_, Direction::Down) => K::SlideDown,
                 };
-                for d in &mut a {
-                    d.center = (d.center.0 + dx * e, d.center.1 + dy * e);
+                let look = crate::transitions::look(kind, p, ease_in_out(p), w / h.max(1.0), None);
+                let side = |draws: &mut Vec<Draw>, s: &crate::transitions::Side| {
+                    draws.retain(|_| s.shown());
+                    for d in draws.iter_mut() {
+                        d.opacity *= s.opacity;
+                        d.center = (d.center.0 + s.dx * w, d.center.1 + s.dy * h);
+                    }
+                };
+                side(&mut a, &look.a);
+                side(&mut b, &look.b);
+                let mut out = if look.a_on_top {
+                    b.extend(a);
+                    b
+                } else {
+                    a.extend(b);
+                    a
+                };
+                for o in &look.over {
+                    out.push(self.colour(o.colour, o.opacity));
                 }
-                for d in &mut b {
-                    d.center = (d.center.0 - dx * (1.0 - e), d.center.1 - dy * (1.0 - e));
-                }
-                a.extend(b);
-                a
+                out
             }
             TransitionKind::Wipe => {
                 // the new scene across the old one, coming in from the side `direction` points
