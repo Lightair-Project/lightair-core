@@ -22,7 +22,7 @@ pub const BACKDROPS: &[([u32; 3], f32)] = &[
 ];
 
 /// Floats in the shader's uniform block (`U`).
-const U_LEN: usize = 112;
+const U_LEN: usize = 124;
 
 /// One draw: its uniforms, the texture it samples, its mask (by [`crate::mask::MaskImage::id`])
 /// and its curves (by [`crate::grade::CurveTable::id`]).
@@ -70,6 +70,13 @@ struct U {
     // the grade's colour curves: x hue against hue, y hue against saturation, z brightness against
     // saturation (each in use), w the brightness curves (master, red, green, blue) in use
     g_hsl: vec4<f32>,
+    // what the grade touches: x 1 a colour range, 3 a mask's matte shown (a mask limit otherwise
+    // is drawn as a layer of its own); y inverted, z softness
+    lim_a: vec4<f32>,
+    // the range: hue low and high (a turn), saturation low and high
+    lim_hue: vec4<f32>,
+    // brightness low and high
+    lim_lum: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -269,6 +276,34 @@ fn colour_curves(rgb: vec3<f32>) -> vec3<f32> {
     return hsv_to_rgb(vec3(h, clamp(hsv.y * k, 0.0, 1.0), hsv.z));
 }
 
+// a window's weight at x: 1 between lo and hi, falling off over `soft` outside; a bound at the
+// end of the range cuts nothing
+fn window(x: f32, lo: f32, hi: f32, soft: f32) -> f32 {
+    let a = select(smoothstep(lo - soft, lo, x), 1.0, lo <= 0.0);
+    let b = select(1.0 - smoothstep(hi, hi + soft, x), 1.0, hi >= 1.0);
+    return a * b;
+}
+
+// how much of the grade a colour gets when it's limited to a colour range: the matte (1 inside)
+fn limit_matte(c: vec3<f32>) -> f32 {
+    let hsv = rgb_to_hsv(clamp(c, vec3(0.0), vec3(1.0)));
+    let soft = u.lim_a.z * 0.25;
+    // the hue window goes round through red when its low end is past its high end
+    let lo = u.lim_hue.x;
+    let hi = u.lim_hue.y;
+    let width = select(hi - lo, hi - lo + 1.0, lo > hi);
+    let centre = fract(lo + width * 0.5);
+    let dh = abs(hsv.x - centre);
+    let d = min(dh, 1.0 - dh);
+    var hw = 1.0 - smoothstep(width * 0.5, width * 0.5 + soft, d);
+    // a grey has no hue: only the saturation window says whether it's in
+    hw = mix(1.0, hw, smoothstep(0.02, 0.1, hsv.y));
+    let sw = window(hsv.y, u.lim_hue.z, u.lim_hue.w, soft);
+    let lw = window(dot(clamp(c, vec3(0.0), vec3(1.0)), LUMA), u.lim_lum.x, u.lim_lum.y, soft);
+    let m = hw * sw * lw;
+    return select(m, 1.0 - m, u.lim_a.y > 0.5);
+}
+
 // the separable blend modes (straight colours, sRGB-encoded): b under, s over
 fn blended(m: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     let one = vec3(1.0);
@@ -451,6 +486,7 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         // the grade: lift, gain, gamma, then the curves (not while the stage shows a matte or
         // the picture as it was)
         let plain = u.view.x > 0.5;
+        let before_grade = rgb;
         if (u.g_info.x > 0.5 && !plain) {
             let t = u.g_info.z * 0.2;
             let m = u.g_info.w * 0.2;
@@ -470,6 +506,15 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         }
         if (u.g_info.y > 0.5 && u.g_hsl.x + u.g_hsl.y + u.g_hsl.z > 0.5 && !plain) {
             rgb = colour_curves(rgb);
+        }
+        // limited to a colour range: the grade only where the matte is; the matte shown instead
+        if (u.lim_a.x > 0.5 && u.lim_a.x < 1.5) {
+            let m = limit_matte(before_grade);
+            rgb = select(mix(before_grade, rgb, m), vec3(m), u.view.x > 1.5 && u.view.x < 2.5);
+        }
+        // limited to a mask, its matte shown (the layer's mask is the matte)
+        if (u.lim_a.x > 2.5) {
+            rgb = vec3(textureSampleLevel(mask, samp, uv0, 0.0).r);
         }
         let linear = u.out_size.z > 0.5;
         if (u.out_size.w > 0.5) {
@@ -1809,6 +1854,22 @@ impl Compositor {
                             ]);
                         }
                     }
+                    // what the grade touches: a colour range, or a mask's matte shown
+                    match l.grade.map(|g| &g.limit) {
+                        Some(crate::grade::Limit::Range { hue, sat, lum, soft, invert, show }) if !l.premultiplied => {
+                            u[112..116].copy_from_slice(&[1.0, if *invert { 1.0 } else { 0.0 }, *soft, 0.0]);
+                            u[116..120].copy_from_slice(&[hue.0, hue.1, sat.0, sat.1]);
+                            u[120..122].copy_from_slice(&[lum.0, lum.1]);
+                            if *show {
+                                u[104] = 2.0;
+                            }
+                        }
+                        Some(crate::grade::Limit::Mask { show: true, .. }) if !l.premultiplied => {
+                            u[112] = 3.0;
+                            u[104] = 2.0;
+                        }
+                        _ => {}
+                    }
                     match l.key {
                         Some(crate::sequence::Keyer::Chroma {
                             color,
@@ -1825,7 +1886,7 @@ impl Compositor {
                             u[72..76].copy_from_slice(&[similarity, smoothness, spill, 0.0]);
                             u[100..104].copy_from_slice(&[0.0, wrap, clip_black, clip_white]);
                             u[104] = match view {
-                                crate::sequence::KeyView::Result => 0.0,
+                                crate::sequence::KeyView::Result => u[104],
                                 crate::sequence::KeyView::Matte => 1.0,
                                 crate::sequence::KeyView::Source => 3.0,
                             };

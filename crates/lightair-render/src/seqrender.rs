@@ -1416,9 +1416,21 @@ impl SequenceRenderer {
             effects.extend(tr.effects.iter().cloned());
         }
         filter.blur = (filter.blur + m.blur + sh.blur).min(1.0);
-        let grade = clip.grade_at(t);
+        let mut grade = clip.grade_at(t);
+        let mut masks = clip.masks_at(t);
+        // a mask that limits the grade is its matte, not a cut in the picture
+        let mut limit_mask = None;
+        if let Some(crate::grade::Limit::Mask { mask: lid, invert, .. }) = grade.as_ref().map(|g| g.limit.clone())
+            && let Some(i) = masks.iter().position(|m| m.id == lid)
+        {
+            limit_mask = Some((masks.remove(i), invert));
+        }
+        if !self.show_views
+            && let Some(g) = grade.as_mut()
+        {
+            g.limit = g.limit.without_view();
+        }
         // its masks, drawn once while they stay as they are
-        let masks = clip.masks_at(t);
         let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, size));
         if let Some(id) = mask
             && !self.mask_images.contains_key(&id)
@@ -1435,7 +1447,7 @@ impl SequenceRenderer {
         {
             matte = Some((self.matte_image(found), bg.look.clone()));
         }
-        let pic = Pic {
+        let mut pic = Pic {
             picture,
             size,
             center: (center_pic.0 * k, center_pic.1 * k),
@@ -1461,6 +1473,28 @@ impl SequenceRenderer {
             curves: self.curves_of(grade.as_ref()),
             grade,
         };
+        // graded inside a mask: the picture as it was, then the graded picture over it through
+        // the mask (its matte on its own while the matte is shown)
+        if let Some((mut lm, invert)) = limit_mask {
+            let shown = pic.grade.as_ref().is_some_and(|g| g.limit.shown());
+            let mut list = if shown { Vec::new() } else { masks.clone() };
+            lm.invert ^= invert;
+            lm.mode = if list.is_empty() { crate::sequence::MaskMode::Add } else { crate::sequence::MaskMode::Intersect };
+            list.push(lm);
+            let id = crate::mask::id_of(&list, size);
+            if !self.mask_images.contains_key(&id)
+                && let Some(img) = crate::mask::draw(&list, size)
+            {
+                self.mask_images.insert(id, img);
+            }
+            if !shown {
+                let mut under = pic.clone();
+                under.grade = None;
+                under.curves = None;
+                out.push(under);
+            }
+            pic.mask = Some(id);
+        }
         out.push(pic);
         out.extend(frame_over);
     }
@@ -1553,7 +1587,12 @@ impl SequenceRenderer {
             filter = filter.then(&tr.filter);
             effects.extend(tr.effects.iter().cloned());
         }
-        let grade = clip.grade_at(t);
+        let mut grade = clip.grade_at(t);
+        if !self.show_views
+            && let Some(g) = grade.as_mut()
+        {
+            g.limit = g.limit.without_view();
+        }
         let masks = clip.masks_at(t);
         let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, self.out));
         if let Some(id) = mask

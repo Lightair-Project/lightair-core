@@ -117,6 +117,90 @@ pub struct CurveKey {
     pub curves: Curves,
 }
 
+/// What a grade touches: everything, the pixels of a colour range (a window on hue, saturation and
+/// brightness, soft at its edges), or the inside of one of the clip's masks. The rest of the
+/// picture is left as it was.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Limit {
+    #[default]
+    None,
+    /// Hue (a turn, red at 0: a `lo` past `hi` goes round through red), saturation and
+    /// brightness windows (each 0..1); `soft` (0..1) widens each window's edges; `invert` takes
+    /// what's outside. `show` (never saved, drawn only by a renderer asked to show views) puts
+    /// the matte on the stage, white where the grade applies.
+    Range {
+        hue: (f32, f32),
+        sat: (f32, f32),
+        lum: (f32, f32),
+        #[serde(default)]
+        soft: f32,
+        #[serde(default)]
+        invert: bool,
+        #[serde(skip)]
+        show: bool,
+    },
+    /// The clip's mask `mask` (by its id; the mask then limits the grade and does not cut the
+    /// picture), its edge as soft as the mask's feather; `invert` takes what's outside it.
+    Mask {
+        mask: lightair_model::Id,
+        #[serde(default)]
+        invert: bool,
+        #[serde(skip)]
+        show: bool,
+    },
+}
+
+impl Limit {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Limit::None)
+    }
+
+    /// A range around a colour (r, g, b in 0..1): its hue, saturation and brightness with some
+    /// room either side.
+    pub fn around(rgb: [f32; 3]) -> Limit {
+        let (mx, mn) = (rgb[0].max(rgb[1]).max(rgb[2]), rgb[0].min(rgb[1]).min(rgb[2]));
+        let d = mx - mn;
+        let mut h = if d < 1e-5 {
+            0.0
+        } else if mx == rgb[0] {
+            ((rgb[1] - rgb[2]) / d).rem_euclid(6.0)
+        } else if mx == rgb[1] {
+            2.0 + (rgb[2] - rgb[0]) / d
+        } else {
+            4.0 + (rgb[0] - rgb[1]) / d
+        };
+        h /= 6.0;
+        let s = if mx > 1e-5 { d / mx } else { 0.0 };
+        let l = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+        let w = |c: f32, r: f32| ((c - r).max(0.0), (c + r).min(1.0));
+        Limit::Range {
+            hue: ((h - 0.06).rem_euclid(1.0), (h + 0.06).rem_euclid(1.0)),
+            sat: w(s, 0.35),
+            lum: w(l, 0.4),
+            soft: 0.3,
+            invert: false,
+            show: false,
+        }
+    }
+
+    /// The same without its viewing aid.
+    pub fn without_view(&self) -> Limit {
+        match self.clone() {
+            Limit::Range { hue, sat, lum, soft, invert, .. } => {
+                Limit::Range { hue, sat, lum, soft, invert, show: false }
+            }
+            Limit::Mask { mask, invert, .. } => Limit::Mask { mask, invert, show: false },
+            Limit::None => Limit::None,
+        }
+    }
+
+    /// The matte view is on.
+    pub fn shown(&self) -> bool {
+        matches!(self, Limit::Range { show: true, .. } | Limit::Mask { show: true, .. })
+    }
+}
+
 /// A clip's grade: the wheels, temperature, tint and contrast, then the curves. Keyable as
 /// `grade.lift.r|g|b|master`, `grade.gamma.…`, `grade.gain.…`, `grade.offset.…`, and
 /// `grade.temperature|tint|contrast` (each about −1..1).
@@ -146,6 +230,9 @@ pub struct Grade {
     /// replace `curves`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_keys: Vec<CurveKey>,
+    /// What it touches.
+    #[serde(default, skip_serializing_if = "Limit::is_none")]
+    pub limit: Limit,
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -166,6 +253,7 @@ impl Grade {
             && self.contrast == 0.0
             && self.curves.is_none()
             && self.curve_keys.is_empty()
+            && self.limit.is_none()
     }
 
     /// This grade with its curves as they are `at_ms` into the clip: the keyed sets blended (the

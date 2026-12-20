@@ -7,10 +7,15 @@
 use std::time::Instant;
 
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::grade::{Curves, Grade};
-use lightair_render::sequence::{ClipEffect, KeyView, Keyer, Media, Project};
+use lightair_render::grade::{Curves, Grade, Limit, Wheel};
+use lightair_render::sequence::{ClipEffect, KeyView, Keyer, Mask, MaskShape, Media, Project};
 
 type Case = (&'static str, Vec<ClipEffect>, Option<Keyer>, Option<Grade>);
+
+thread_local! {
+    /// The mask the "limit-mask" case grades inside.
+    static MASK: std::cell::RefCell<Option<Mask>> = const { std::cell::RefCell::new(None) };
+}
 
 fn settings(pairs: &[(&str, f64)]) -> serde_json::Map<String, serde_json::Value> {
     pairs.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect()
@@ -55,6 +60,30 @@ fn main() {
             }),
         ),
     ];
+    // the grade limited to the blue bars, the matte shown, and limited to an ellipse
+    let warm = Grade { offset: Wheel { r: 0.35, g: 0.05, b: -0.2, master: 0.0 }, contrast: 0.2, ..Default::default() };
+    let ellipse = Mask::new(MaskShape::Ellipse);
+    let mut cases = cases;
+    cases.push(("limit-range", vec![], None, Some(Grade { limit: Limit::around([0.0, 0.0, 1.0]), ..warm.clone() })));
+    cases.push((
+        "limit-range-matte",
+        vec![],
+        None,
+        Some(Grade {
+            limit: match Limit::around([0.0, 0.0, 1.0]) {
+                Limit::Range { hue, sat, lum, soft, invert, .. } => Limit::Range { hue, sat, lum, soft, invert, show: true },
+                l => l,
+            },
+            ..warm.clone()
+        }),
+    ));
+    cases.push((
+        "limit-mask",
+        vec![],
+        None,
+        Some(Grade { limit: Limit::Mask { mask: ellipse.id, invert: false, show: false }, ..warm.clone() }),
+    ));
+    MASK.with(|m| *m.borrow_mut() = Some(ellipse));
     // with a green-screen clip: it over the first, keyed in three ways
     let green = args.get(3).cloned();
     let key = |despill: f32, wrap: f32, black: f32, white: f32, view: KeyView| Keyer::Chroma {
@@ -67,7 +96,6 @@ fn main() {
         clip_white: white,
         view,
     };
-    let mut cases = cases;
     if green.is_some() {
         // (the same two layers with a key that cuts nothing: what the keys' own cost is measured against)
         cases.push(("two-layers", vec![], Some(Keyer::Luma { low: 0.0, high: 1.0, softness: 0.0 }), None));
@@ -83,6 +111,9 @@ fn main() {
         let id = seq.append(media).unwrap();
         if let Some(c) = seq.clip_mut(id) {
             c.effects = effects;
+            if let Some(Limit::Mask { .. }) = grade.as_ref().map(|g| &g.limit) {
+                c.masks = MASK.with(|m| m.borrow().clone()).into_iter().collect();
+            }
             c.grade = grade;
         }
         if let (Some(g), Some(_)) = (&green, &key) {
