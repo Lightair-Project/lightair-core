@@ -177,7 +177,18 @@ pub fn make_proxy(
     duration_ms: u64,
     mut progress: impl FnMut(f32) -> bool,
 ) -> Result<(), MediaError> {
-    native_proxy(file, out, duration_ms, &mut progress).map_err(|(_, e)| e)
+    native_proxy(file, out, duration_ms, None, &mut progress).map_err(|(_, e)| e)
+}
+
+/// A proxy of the size and format asked for (Media › Proxies…), made as [`make_proxy`] does.
+pub fn make_proxy_as(
+    file: &Path,
+    out: &Path,
+    duration_ms: u64,
+    choice: crate::media_facts::ProxyChoice,
+    mut progress: impl FnMut(f32) -> bool,
+) -> Result<(), MediaError> {
+    native_proxy(file, out, duration_ms, Some(choice), &mut progress).map_err(|(_, e)| e)
 }
 
 /// The native proxy; the error says whether anything had been encoded.
@@ -185,22 +196,35 @@ fn native_proxy(
     file: &Path,
     out: &Path,
     duration_ms: u64,
+    choice: Option<crate::media_facts::ProxyChoice>,
     progress: &mut dyn FnMut(f32) -> bool,
 ) -> Result<(), (bool, MediaError)> {
     let early = |e: MediaError| (false, e);
     let t0 = std::time::Instant::now();
     let probe = media::probe(file).map_err(early)?;
-    let size = fit((probe.width, probe.height), PROXY_BOX);
+    let size = match choice {
+        Some(c) => c.size.of((probe.width, probe.height)),
+        None => fit((probe.width, probe.height), PROXY_BOX),
+    };
     let fps = rate_of(if probe.fps > 0.0 { probe.fps } else { 30.0 });
     let fps_f = fps.0 as f64 / fps.1 as f64;
     let ten = deep(file);
     // enough for a picture to edit by: about 4 Mb/s at 1080p30
     let kbps = ((size.0 as f64 * size.1 as f64 * fps_f / 15_000.0) as u32).clamp(1_500, 16_000);
-    let settings = hevc(ten, Rate::Bitrate(kbps));
+    let mut settings = hevc(ten, Rate::Bitrate(kbps));
+    match choice.map(|c| c.format) {
+        Some(crate::media_facts::ProxyFormat::H264) => {
+            settings = ExportSettings { video: VideoCodec::H264, ten_bit: false, ..settings };
+        }
+        Some(crate::media_facts::ProxyFormat::ProRes) => {
+            settings = ExportSettings { container: Container::Mov, video: VideoCodec::ProRes, profile: 0, ten_bit: true, rate: Rate::Quality(100), ..settings };
+        }
+        _ => {}
+    }
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d).map_err(|e| early(e.into()))?;
     }
-    let part = out.with_extension("part.mp4");
+    let part = out.with_extension(format!("part.{}", out.extension().and_then(|e| e.to_str()).unwrap_or("mp4")));
     let probed = t0.elapsed().as_secs_f64();
     let t0 = std::time::Instant::now();
     let gpu = crate::compose::shared_gpu().map_err(|e| early(MediaError::Failed(e)))?;

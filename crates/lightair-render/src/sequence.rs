@@ -1967,7 +1967,7 @@ impl Media {
     /// Whether it's worth editing through a proxy: a video larger than 1080p (a studio_take's: its
     /// screen recording).
     pub fn wants_proxy(&self) -> bool {
-        self.kind == MediaKind::Video && (self.width > 1920 || self.height > 1080)
+        self.kind == MediaKind::Video && (self.width > 1920 || self.height > 1080 || self.proxy_choice().is_some())
     }
 
     /// Where its proxy is (or goes): named by the file's content (its length and a checksum of
@@ -1977,7 +1977,11 @@ impl Media {
     pub fn proxy_path(&self) -> PathBuf {
         let name = content_name(&self.path)
             .unwrap_or_else(|| format!("{:016x}", fnv(self.path.to_string_lossy().as_bytes(), FNV)));
-        crate::sound::cache().join(format!("proxy-{name}.mp4"))
+        match self.proxy_choice() {
+            // one asked for (Media › Proxies…): named by its size and format too
+            Some(c) => crate::sound::cache().join(format!("proxy-{name}-{}.{}", c.tag(), c.format.extension())),
+            None => crate::sound::cache().join(format!("proxy-{name}.mp4")),
+        }
     }
 
     /// Its proxy, when it has one made. One made before proxies were named by content (by the
@@ -1989,6 +1993,9 @@ impl Media {
         let path = self.proxy_path();
         if path.is_file() {
             return Some(path);
+        }
+        if self.proxy_choice().is_some() {
+            return None;
         }
         let old = self.old_proxy_path();
         (old.is_file() && std::fs::rename(&old, &path).is_ok()).then_some(path)
