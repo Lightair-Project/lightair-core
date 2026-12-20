@@ -296,7 +296,7 @@ impl TransitionLook {
     }
 
     /// Offered for Live's scene changes as well as its own: not the ones Live has its own way
-    /// of (its Fade, Dip, Slide, Move, Stinger and Scene), nor those that need what a scene
+    /// of (its Fade, Dip, Slide, Wipe, Move, Stinger and Scene), nor those that need what a scene
     /// change hasn't got (a medium, the frames either side of a jump, a recording's pointer).
     pub fn for_live(self) -> bool {
         !self.from_live()
@@ -305,6 +305,7 @@ impl TransitionLook {
                 self,
                 Self::Crossfade
                     | Self::DipToBlack
+                    | Self::Wipe
                     | Self::Slide
                     | Self::SlideRight
                     | Self::SlideUp
