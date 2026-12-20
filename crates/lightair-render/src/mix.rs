@@ -224,6 +224,9 @@ struct PartSpec {
     track: Id,
     gain: f32,
     pan: (f32, f32),
+    /// The track's trim (a factor, negative: polarity inverted) and mono, when its source hasn't
+    /// been run through them already ([`sound::Chain`]).
+    front: Option<(f32, bool)>,
     /// A sound inside a composition: the composition's clip, whose volume and fades it plays
     /// under (`clip` is the sound placed in that clip's time).
     outer: Option<Clip>,
@@ -258,13 +261,18 @@ impl Recipe {
         let mut parts = Vec::new();
         for (t, c) in sound::sounding(seq) {
             let c: &Clip = &c;
+            // (its track's sound held back by its sync offset)
+            let mut clip = c.clone();
+            clip.start_ms += t.sync();
+            let front = (t.trim() != 1.0 || t.mono).then(|| (t.trim(), t.mono));
             let spec = |feed| PartSpec {
                 feed,
-                clip: c.clone(),
+                clip: clip.clone(),
                 ducked: c.duck,
                 track: t.id,
                 gain: t.gain(),
                 pan: t.balance(),
+                front,
                 outer: None,
             };
             // a compound clip: its compound's own mix, read as a source
@@ -281,8 +289,9 @@ impl Recipe {
                 }
                 continue;
             }
-            for source in sound::sound_files(seq, t, c) {
-                parts.push(spec(FeedSpec::File(source)));
+            for (source, made) in sound::sound_files_made(seq, t, c) {
+                let part = spec(FeedSpec::File(source));
+                parts.push(if made { PartSpec { front: None, ..part } } else { part });
             }
         }
         let clicks = if depth == 0 { crate::clicks::clicks_of(seq) } else { Vec::new() };
@@ -561,6 +570,14 @@ impl Mix {
                 frame(&view, source_at + u - base)
             } else {
                 stretched(&view, source_at - base, u, g0, &starts, rate)
+            };
+            // its track's trim, polarity and mono (when its source hasn't had them)
+            let (l, r) = match p.spec.front {
+                Some((trim, mono)) => {
+                    let (l, r) = if mono { lightair_audio::strip::mono(l, r) } else { (l, r) };
+                    (l * trim, r * trim)
+                }
+                None => (l, r),
             };
             out[i * 2] += l * gain * p.spec.pan.0;
             out[i * 2 + 1] += r * gain * p.spec.pan.1;

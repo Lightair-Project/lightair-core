@@ -10,6 +10,7 @@ use crate::spec::{Channels, Dest, EffectSpec, GraphSpec, MAX_SYNC_MS, NodeId, Ro
 
 mod pdc;
 mod sync_delay;
+use crate::strip::pan_gains;
 use crate::{MAX_BLOCK, db_to_gain};
 use pdc::Line;
 use sync_delay::SyncDelay;
@@ -215,13 +216,6 @@ pub struct Graph {
 /// The most mix-minus sets a block makes at once ([`Graph::process_minus`]).
 pub const MAX_MINUS: usize = 16;
 
-/// Balance pan: unity on both sides at the centre; the far side fades on a cosine.
-fn pan_gains(pan: f32) -> (f32, f32) {
-    let p = pan.clamp(-1.0, 1.0);
-    let fade = |x: f32| (x * std::f32::consts::FRAC_PI_2).cos();
-    (if p > 0.0 { fade(p) } else { 1.0 }, if p < 0.0 { fade(-p) } else { 1.0 })
-}
-
 impl Graph {
     /// Compiles `spec` (off the audio thread). `meter` gives each node its meter (kept across
     /// compiles by the engine, so the UI's handles stay valid).
@@ -331,7 +325,7 @@ impl Graph {
                         Role::Track { input, channels } => Source::Track { input: *input, channels: *channels },
                         Role::Bus => Source::Bus(buses[&s.id]),
                     },
-                    trim: Smoothed::new(db_to_gain(s.trim_db) * if s.invert { -1.0 } else { 1.0 }, ramp),
+                    trim: Smoothed::new(crate::strip::trim_gain(s.trim_db, s.invert), ramp),
                     mono: s.mono,
                     inserts: s.inserts.iter().map(|e| Slot::new(e, sr, &keys)).collect(),
                     fader: Smoothed::new(if s.mute { 0.0 } else { db_to_gain(s.gain_db) }, ramp),
@@ -667,8 +661,7 @@ impl Graph {
             }
             if s.mono {
                 for i in 0..n {
-                    let m = (s.pre.l[i] + s.pre.r[i]) * 0.5;
-                    (s.pre.l[i], s.pre.r[i]) = (m, m);
+                    (s.pre.l[i], s.pre.r[i]) = crate::strip::mono(s.pre.l[i], s.pre.r[i]);
                 }
             }
             s.input.l[..n].copy_from_slice(&s.pre.l[..n]);

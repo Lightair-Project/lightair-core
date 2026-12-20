@@ -1148,6 +1148,10 @@ fn is_one(v: &f32) -> bool {
     *v == 1.0
 }
 
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
@@ -1506,9 +1510,21 @@ pub struct Track {
     /// Its fader (dB; 0: as its clips are).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub gain_db: f32,
-    /// −1 left .. 1 right (a balance: the other side turned down).
+    /// −1 left .. 1 right (a balance: the other side turned down, as Live's mixer does).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub pan: f32,
+    /// Its trim (dB), before its effects: what Live's mixer calls trim.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub trim_db: f32,
+    /// Its polarity inverted (Ø).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invert: bool,
+    /// Both sides as their average.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mono: bool,
+    /// Its sound held back this many ms (0–1000), to line it up with the picture.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub sync_ms: i32,
     /// Soloed: while any track is, only soloed tracks sound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub solo: bool,
@@ -1542,6 +1558,10 @@ impl Track {
             filter: Filter::default(),
             gain_db: 0.0,
             pan: 0.0,
+            trim_db: 0.0,
+            invert: false,
+            mono: false,
+            sync_ms: 0,
             solo: false,
             audio_effects: Vec::new(),
             extra: Default::default(),
@@ -1562,10 +1582,19 @@ impl Track {
         10f32.powf(self.gain_db.clamp(-96.0, 24.0) / 20.0)
     }
 
-    /// Its pan as gains for the left and the right.
+    /// Its pan as gains for the left and the right (Live's mixer's pan law).
     pub fn balance(&self) -> (f32, f32) {
-        let p = self.pan.clamp(-1.0, 1.0);
-        ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
+        lightair_audio::strip::pan_gains(self.pan)
+    }
+
+    /// Its trim as a factor, negative with its polarity inverted (as Live's mixer's).
+    pub fn trim(&self) -> f32 {
+        lightair_audio::strip::trim_gain(self.trim_db.clamp(-24.0, 24.0), self.invert)
+    }
+
+    /// How long its sound is held back (ms).
+    pub fn sync(&self) -> u64 {
+        self.sync_ms.clamp(0, lightair_audio::MAX_SYNC_MS as i32) as u64
     }
 }
 

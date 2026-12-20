@@ -19,6 +19,7 @@ mod graph;
 pub mod meter;
 mod smooth;
 mod spec;
+pub mod strip;
 
 pub use engine::{Engine, PROGRAM, Renderer};
 pub use graph::{Graph, InputBlock, Inputs, Tap};
