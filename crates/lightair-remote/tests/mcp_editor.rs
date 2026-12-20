@@ -42,6 +42,8 @@ const DESKTOP: &[&str] = &[
     "editor.export.start",
     "editor.export.status",
     "editor.export.still",
+    "editor.export.youtube.get",
+    "editor.export.youtube.set",
     "editor.levels",
     "editor.looks.animation",
     "editor.looks.catalog",

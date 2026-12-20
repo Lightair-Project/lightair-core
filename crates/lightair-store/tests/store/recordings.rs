@@ -141,9 +141,9 @@ fn existing_recordings_come_in_with_their_length() {
 }
 
 #[test]
-fn a_take_goes_out_as_a_package_and_comes_back_in() {
+fn a_raw_recording_goes_out_as_a_package_and_comes_back_in() {
     let media = tempfile::tempdir().unwrap();
-    let studio_take = media.path().join("Take 1.lightair-take");
+    let studio_take = media.path().join("Raw 1.lightair-raw");
     fs::create_dir_all(&studio_take).unwrap();
     fs::write(studio_take.join("screen.mp4"), b"v").unwrap();
     fs::write(studio_take.join("Audio - Mic.wav"), b"a").unwrap();
@@ -159,7 +159,7 @@ fn a_take_goes_out_as_a_package_and_comes_back_in() {
     let out = tempfile::tempdir().unwrap();
     let package = lightair_store::recordings::export_package(&item, Some(&edit), out.path()).unwrap();
     assert!(package.join("edit.json").exists() && package.join("screen.mp4").exists());
-    // brought in elsewhere: one item, the studio_take
+    // brought in elsewhere: one item, the raw recording
     let found = Index::default().existing_in(out.path());
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].kind, Kind::StudioTake);

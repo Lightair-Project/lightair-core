@@ -9,6 +9,7 @@ mod backend;
 mod canvases;
 mod compounds;
 mod documents;
+mod dubbing;
 mod ducking;
 mod keys;
 mod loudness;
@@ -17,6 +18,7 @@ mod multicam;
 mod pictures;
 mod sound;
 mod speed;
+mod strip;
 mod subtitles;
 mod tracking;
 

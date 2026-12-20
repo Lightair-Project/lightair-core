@@ -399,7 +399,7 @@ fn scrubbing_back_gives_the_frames_a_fresh_read_does() {
 #[test]
 fn a_take_comes_as_its_parts() {
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("Take.lightair-take");
+    let folder = dir.path().join("Raw.lightair-raw");
     std::fs::create_dir_all(&folder).unwrap();
     let (Some(_), Some(_)) =
         (solid(&folder, "screen.mp4", (640, 360), RED, 2), solid(&folder, "camera.mp4", (320, 180), BLUE, 2))
@@ -438,7 +438,7 @@ fn a_takes_scene_comes_back_as_layers_where_they_were() {
     use lightair_render::sequence::{Content, MediaKind};
     use lightair_store::studio_take_scene::{SceneObject, StudioTakeScene, What};
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("Take.lightair-take");
+    let folder = dir.path().join("Raw.lightair-raw");
     std::fs::create_dir_all(folder.join("layers")).unwrap();
     let Some(_) = solid(&folder, "camera.mp4", (640, 360), BLUE, 2) else { return };
     png(&folder.join("layers/0-logo.png"), 200, 200, YELLOW);
@@ -504,7 +504,7 @@ fn a_takes_scene_comes_back_as_layers_where_they_were() {
 fn what_was_behind_a_takes_screen_stays_behind_it() {
     use lightair_store::studio_take_scene::{SceneObject, StudioTakeScene, What};
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("Studio take.lightair-take");
+    let folder = dir.path().join("Raw recording.lightair-raw");
     std::fs::create_dir_all(folder.join("layers")).unwrap();
     let Some(_) = solid(&folder, "screen.mp4", (640, 360), BLUE, 2) else { return };
     png(&folder.join("layers/0-logo.png"), 200, 200, YELLOW);
@@ -637,7 +637,7 @@ fn a_clips_waveform_is_what_it_plays() {
 fn a_takes_zooms_from_the_zoom_track_show() {
     use lightair_render::edit::{Focus, Zoom};
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("Take.lightair-take");
+    let folder = dir.path().join("Raw.lightair-raw");
     std::fs::create_dir_all(&folder).unwrap();
     let Some(_) = moving_card(&folder, "screen.mp4", (640, 360), 30, 3) else { return };
     std::fs::write(
@@ -711,8 +711,14 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
     let beside = px(&flat, w, 160 + 16, 90);
     assert!(beside[0] > 150 && beside[1] < 100, "red beside the square: {beside:?}");
     // a region on the left half, 2x: the video and the square both magnified
-    seq.zooms =
-        vec![Zoom { start_ms: 0, end_ms: 3_000, scale: 2.0, focus: Focus::Point { x: 0.25, y: 0.5 }, auto: false, loupe: None }];
+    seq.zooms = vec![Zoom {
+        start_ms: 0,
+        end_ms: 3_000,
+        scale: 2.0,
+        focus: Focus::Point { x: 0.25, y: 0.5 },
+        auto: false,
+        loupe: None,
+    }];
     r.set(seq.view()).unwrap();
     let zoomed = r.frame(2_500);
     let right = px(&zoomed, w, 600, 90);
@@ -733,7 +739,7 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
 fn a_takes_own_zooms_move_onto_the_zoom_track() {
     use lightair_render::edit::{Focus, Zoom};
     let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("Take.lightair-take");
+    let folder = dir.path().join("Raw.lightair-raw");
     std::fs::create_dir_all(&folder).unwrap();
     let Some(_) = moving_card(&folder, "screen.mp4", (640, 360), 30, 3) else { return };
     std::fs::write(
@@ -742,7 +748,8 @@ fn a_takes_own_zooms_move_onto_the_zoom_track() {
     )
     .unwrap();
     let mut m = Media::studio_take_parts(&folder).into_iter().next().expect("the screen");
-    m.zooms = Some(vec![Zoom { start_ms: 1_000, end_ms: 2_000, scale: 2.0, focus: Focus::Pointer, auto: true, loupe: None }]);
+    m.zooms =
+        Some(vec![Zoom { start_ms: 1_000, end_ms: 2_000, scale: 2.0, focus: Focus::Pointer, auto: true, loupe: None }]);
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
     let id = seq.add_media(m);
@@ -776,4 +783,74 @@ fn a_phones_portrait_video_is_shown_upright() {
         "{top:?} {bottom:?}"
     );
     assert_eq!(left, right, "one colour across");
+}
+
+/// A raw recording of a screen and two sound tracks, the mic's file unbaked (`strip` in its
+/// `take.json` entry), the desktop's baked, and the master's file beside them.
+fn raw_recording(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let folder = dir.join("Raw.lightair-raw");
+    std::fs::create_dir_all(&folder).unwrap();
+    solid(&folder, "screen.mp4", (640, 360), RED, 2)?;
+    for name in ["Audio - Mic.wav", "Audio - Desktop audio.wav", "Audio - Master.wav"] {
+        tone(&folder, name, 440.0, 2.0);
+    }
+    let take = serde_json::json!({
+        "duration_ms": 2000,
+        "video": [{"name": "Screen", "kind": "screen", "file": "screen.mp4"}],
+        "audio": ["Audio - Mic.wav", "Audio - Desktop audio.wav"],
+        "audio_tracks": [
+            {"file": "Audio - Mic.wav", "name": "Mic", "role": "track", "strip": {
+                "trim_db": 6.0, "invert": true, "mono": true, "sync_ms": 40, "volume_db": -3.0, "pan": -0.5,
+                "effects": [{"kind": "audio.gain", "settings": {"db": -2.0}, "enabled": true}]
+            }},
+            {"file": "Audio - Desktop audio.wav", "name": "Desktop audio", "role": "track"},
+            {"file": "Audio - Master.wav", "name": "Master", "role": "master"}
+        ]
+    });
+    std::fs::write(folder.join("take.json"), serde_json::to_vec(&take).unwrap()).unwrap();
+    Some(folder)
+}
+
+/// The track playing the file whose name ends `file`.
+fn track_of<'a>(
+    seq: &'a lightair_render::sequence::SeqMut,
+    file: &str,
+) -> Option<&'a lightair_render::sequence::Track> {
+    seq.tracks
+        .iter()
+        .find(|t| t.clips.iter().any(|c| seq.media(c.media).is_some_and(|m| m.path.to_string_lossy().ends_with(file))))
+}
+
+#[test]
+fn a_raw_recordings_unbaked_file_comes_with_its_strip_and_a_baked_one_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(folder) = raw_recording(dir.path()) else { return };
+    let mut project = Project::new("", (1920, 1080), 30);
+    let mut seq = project.first_mut();
+    seq.add_parts(Media::studio_take_layout(&folder), Some(0), None, None);
+    let mic = track_of(&seq, "Audio - Mic.wav").expect("the mic on a track");
+    assert_eq!(
+        (mic.trim_db, mic.invert, mic.mono, mic.sync_ms, mic.gain_db, mic.pan),
+        (6.0, true, true, 40, -3.0, -0.5),
+        "the mic's strip, as it was live"
+    );
+    assert_eq!(mic.audio_effects.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["audio.gain"]);
+    let desktop = track_of(&seq, "Audio - Desktop audio.wav").expect("the desktop on a track");
+    assert!(
+        desktop.trim_db == 0.0 && desktop.gain_db == 0.0 && desktop.pan == 0.0 && desktop.audio_effects.is_empty(),
+        "a baked file's track starts plain: {desktop:?}"
+    );
+}
+
+#[test]
+fn a_raw_recordings_master_file_is_in_the_project_but_not_on_the_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(folder) = raw_recording(dir.path()) else { return };
+    let mut project = Project::new("", (1920, 1080), 30);
+    let mut seq = project.first_mut();
+    seq.add_parts(Media::studio_take_layout(&folder), Some(0), None, None);
+    let master =
+        seq.media.iter().find(|m| m.path.ends_with("Audio - Master.wav")).expect("the master's file, in Media");
+    let placed = seq.tracks.iter().flat_map(|t| &t.clips).any(|c| c.media == master.id);
+    assert!(!placed, "it would play everything twice");
 }

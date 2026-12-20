@@ -4341,7 +4341,7 @@ mod tests {
         let mut s_project = Project::new("", (1920, 1080), 30);
         let mut s = s_project.first_mut();
         let mut screen = medium("screen.mp4", MediaKind::Video, 6_000, true);
-        screen.studio_take = Some("/takes/a.lightair-take".into());
+        screen.studio_take = Some("/takes/a.lightair-raw".into());
         // a camera whose sound the scene had muted
         let camera = Part { mute_own_sound: true, ..Part::of(medium("camera.mp4", MediaKind::Video, 6_000, true)) };
         let mic = Part::of(medium("mic.wav", MediaKind::Audio, 6_000, false));

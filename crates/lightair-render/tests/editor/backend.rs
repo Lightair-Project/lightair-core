@@ -3,6 +3,7 @@
 //!
 //! Sound:
 //! - `<level>.dc`: four seconds of that constant level.
+//! - `<left>_<right>.lr`: four seconds of a constant level on each side.
 //! - `<amplitude>@<hz>.sine`: ten seconds of a sine.
 //! - `<name>.peaky`: eight seconds of a quiet hum with a loud click every half second (the hardest
 //!   sound to normalise: its peaks are far above its loudness).
@@ -42,6 +43,7 @@ struct Made;
 
 enum Kind {
     Dc(f32),
+    Lr(f32, f32),
     Sine(f32, f32),
     Peaky,
     Bursts(u64),
@@ -60,6 +62,10 @@ fn kind(path: &Path) -> Result<Kind, MediaError> {
     let ext = path.extension().and_then(|s| s.to_str()).ok_or_else(bad)?;
     Ok(match (ext, stem) {
         ("dc", s) => Kind::Dc(s.parse().map_err(|_| bad())?),
+        ("lr", s) => {
+            let (l, r) = s.split_once('_').ok_or_else(bad)?;
+            Kind::Lr(l.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?)
+        }
         ("sine", s) => {
             let (a, hz) = s.split_once('@').ok_or_else(bad)?;
             Kind::Sine(a.parse().map_err(|_| bad())?, hz.parse().map_err(|_| bad())?)
@@ -287,8 +293,13 @@ impl Backend for Made {
         let frames = (k.duration_ms() * rate as u64 / 1000) as usize;
         let mut out = Vec::with_capacity(frames * channels as usize);
         for i in 0..frames {
-            let v = k.sample(i as f64 / rate as f64);
-            out.extend(std::iter::repeat_n(v, channels as usize));
+            match k {
+                Kind::Lr(l, r) if channels == 2 => out.extend([l, r]),
+                _ => {
+                    let v = k.sample(i as f64 / rate as f64);
+                    out.extend(std::iter::repeat_n(v, channels as usize));
+                }
+            }
         }
         Ok(out)
     }

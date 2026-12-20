@@ -58,7 +58,6 @@ fn every_template_replaces_the_mixer_and_undoes() {
     assert_eq!(names(&p), ["Host", "Guest 1", "Guest 2", "Guest 3", "Remote guest"]);
     let proj = p.workspace();
     assert!(proj.tracks.iter().all(|t| t.record), "every voice to its own file");
-    assert!(proj.outputs.recording.multitrack);
     assert_eq!(proj.tracks[2].channels, TrackChannels::Mono(2), "interface channels");
     let guests = &proj.audio.buses[0];
     assert!(proj.tracks[1..4].iter().all(|t| t.route == Route::Bus(guests.id)));

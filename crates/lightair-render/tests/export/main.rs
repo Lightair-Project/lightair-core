@@ -8,5 +8,6 @@
 
 mod clips;
 mod formats;
+mod languages;
 mod presets;
 mod support;

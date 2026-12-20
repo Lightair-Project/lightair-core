@@ -476,10 +476,14 @@ fn quicktime_text(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn the_title_and_track_names_are_written_as_quicktime_user_data_text_in_mp4_and_mov() {
+fn the_title_and_track_names_are_written_where_each_player_reads_them_exactly() {
+    // MOV: the title as QuickTime text (©nam); a track's name as plain text in `name` (QuickTime,
+    // AVFoundation) and in ©nam (FFmpeg). MP4: the title as plain text in `name`; a track's name
+    // in ©nam (FFmpeg) and 3GPP `titl` (AVFoundation). A length before plain text is read as part
+    // of the name ("\0\u{7}U…Program").
     let dir = tempfile::tempdir().unwrap();
     let title = "Évening show ☕";
-    for (container, title_box) in [(Container::Mp4, *b"name"), (Container::Mov, *b"\xA9nam")] {
+    for container in [Container::Mp4, Container::Mov] {
         let path = dir.path().join(format!("titled.{}", container.extension()));
         let video = TrackSpec::new(TrackFormat::Video(picture_format(container, Color::BT709)));
         let sound = TrackSpec::new(TrackFormat::Audio(AudioFormat::pcm(Pcm::S16, 48000, 2))).named("Program");
@@ -492,27 +496,37 @@ fn the_title_and_track_names_are_written_as_quicktime_user_data_text_in_mp4_and_
         rec.finish().unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let moov = moov(&bytes);
-        let titles = all_boxes(moov, &title_box);
-        assert!(titles.contains(&&quicktime_text(title)[..]), "{container:?}: the title, as text: {titles:?}");
         let names = all_boxes(moov, b"name");
-        assert!(names.contains(&&quicktime_text("Program")[..]), "{container:?}: the track's name: {names:?}");
+        let nams = all_boxes(moov, b"\xA9nam");
+        if container == Container::Mov {
+            assert!(nams.contains(&&quicktime_text(title)[..]), "MOV: the title, as QuickTime text: {nams:?}");
+            assert!(names.contains(&&b"Program"[..]), "MOV: the track's name, plain: {names:?}");
+            assert!(nams.contains(&&quicktime_text("Program")[..]), "MOV: and for FFmpeg: {nams:?}");
+        } else {
+            assert!(names.contains(&title.as_bytes()), "MP4: the title, plain: {names:?}");
+            assert!(nams.contains(&&quicktime_text("Program")[..]), "MP4: the track's name for FFmpeg: {nams:?}");
+            let titl = all_boxes(moov, b"titl");
+            assert!(titl.iter().any(|t| t.ends_with(b"Program\0")), "MP4: and in titl for AVFoundation: {titl:?}");
+        }
         let t = track(&*open(&path), TrackKind::Audio);
-        assert_eq!(t.title.as_deref(), Some("Program"), "{container:?}: Lightair reads the name back");
+        assert_eq!(t.title.as_deref(), Some("Program"), "{container:?}: Lightair reads the name back exactly");
     }
 }
 
 #[test]
 fn a_track_name_too_long_for_user_data_text_is_cut_on_a_character_boundary() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("long.mp4");
+    let path = dir.path().join("long.mov");
     // 35 000 two-byte characters: 70 000 bytes, and byte 65 535 falls inside one
     let long = "é".repeat(35_000);
+    let video = TrackSpec::new(TrackFormat::Video(picture_format(Container::Mov, Color::BT709)));
     let sound = TrackSpec::new(TrackFormat::Audio(AudioFormat::pcm(Pcm::S16, 48000, 2))).named(long.clone());
-    let mut rec = Recorder::create(&path, Container::Mp4, vec![sound], support::options()).unwrap();
-    rec.write(0, EncPacket::audio(&[0u8; 1600 * 4], 0)).unwrap();
+    let mut rec = Recorder::create(&path, Container::Mov, vec![video, sound], support::options()).unwrap();
+    rec.write(0, EncPacket::video(&picture(0), NalLayout::Raw, 0, true)).unwrap();
+    rec.write(1, EncPacket::audio(&[0u8; 1600 * 4], 0)).unwrap();
     rec.finish().unwrap();
     let bytes = std::fs::read(&path).unwrap();
     let names = all_boxes(moov(&bytes), b"name");
     let kept = &long[..65_534];
-    assert!(names.contains(&&quicktime_text(kept)[..]), "the name cut to 65 534 bytes, whole characters only");
+    assert!(names.contains(&kept.as_bytes()), "the name cut to 65 534 bytes, whole characters only");
 }
