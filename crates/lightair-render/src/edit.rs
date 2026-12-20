@@ -223,10 +223,6 @@ pub struct CamStyle {
     pub split: f32,
     /// Side by side: the space around the two and between them.
     pub gap: f32,
-    /// The bubble a circle; else a rounded square.
-    pub circle: bool,
-    /// The camera mirrored left↔right.
-    pub mirror: bool,
 }
 
 impl Default for CamStyle {
@@ -238,8 +234,6 @@ impl Default for CamStyle {
             camera_left: false,
             split: 0.62,
             gap: 0.03,
-            circle: true,
-            mirror: false,
         }
     }
 }
@@ -283,7 +277,6 @@ pub struct Arranged {
     /// How far the screen is in a box of its own (0..1): a take's screen is then cut to its
     /// card (the backdrop around it left out).
     pub boxed: f32,
-    pub mirror: bool,
 }
 
 impl CamLayout {
@@ -293,8 +286,14 @@ impl CamLayout {
     }
 
     /// Where it puts the camera and the screen on a `frame` (w, h) for a screen of `aspect`
-    /// (w/h).
+    /// (w/h), a bubble round (its corners the camera clip's own: [`CamLayout::arrange_with`]).
     pub fn arrange(&self, frame: (f32, f32), aspect: f32) -> Arranged {
+        self.arrange_with(frame, aspect, 0.5)
+    }
+
+    /// As [`CamLayout::arrange`], the bubble's corners `bubble_radius` (a fraction of its side:
+    /// 0.5 a circle), the camera clip's own.
+    pub fn arrange_with(&self, frame: (f32, f32), aspect: f32, bubble_radius: f32) -> Arranged {
         let (w, h) = frame;
         let s = &self.style;
         let fit = |aspect: f32, (x, y, bw, bh): Rect| -> Rect {
@@ -308,7 +307,7 @@ impl CamLayout {
         };
         let d = (s.size.clamp(0.05, 0.6) * h).max(1.0);
         let bubble = corner(d, d, s.margin.clamp(0.0, 0.3) * h);
-        let bubble_radius = if s.circle { 0.5 } else { 0.18 };
+        let bubble_radius = bubble_radius.clamp(0.0, 0.5);
         let (camera, radius, camera_opacity, screen) = match self.kind {
             LayoutKind::Screen => (bubble, bubble_radius, 0.0, None),
             LayoutKind::Bubble => (bubble, bubble_radius, 1.0, None),
@@ -332,7 +331,7 @@ impl CamLayout {
             }
         };
         let boxed = if screen.is_some() { 1.0 } else { 0.0 };
-        Arranged { camera, radius, camera_opacity, screen, boxed, mirror: s.mirror }
+        Arranged { camera, radius, camera_opacity, screen, boxed }
     }
 
     /// How far into its glide in it is at `t` (timeline ms), eased: 1 once it's arrived.
@@ -366,7 +365,6 @@ pub fn mix_arranged(a: &Arranged, b: &Arranged, k: f32, own: Rect) -> Arranged {
         camera_opacity: (a.camera_opacity + (b.camera_opacity - a.camera_opacity) * k).clamp(0.0, 1.0),
         screen,
         boxed: a.boxed + (b.boxed - a.boxed) * k.clamp(0.0, 1.0),
-        mirror: if k < 0.5 { a.mirror } else { b.mirror },
     }
 }
 

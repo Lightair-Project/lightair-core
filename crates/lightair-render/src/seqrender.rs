@@ -1829,19 +1829,27 @@ impl SequenceRenderer {
         if !(camera || screen) {
             return None;
         }
-        let i = layouts.iter().position(|l| l.start_ms <= t && t < l.end_ms)?;
+        // the layout over `t`; between layouts the one before holds (before the first: the first),
+        // so the camera always has its place from a layout
+        let i = layouts
+            .iter()
+            .position(|l| l.start_ms <= t && t < l.end_ms)
+            .or_else(|| layouts.iter().rposition(|l| l.end_ms <= t))
+            .unwrap_or(0);
         let l = &layouts[i];
         let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
         let aspect = self.screen_aspect_at(t);
         // where the screen is as its clip puts it
         let (oc, od) = self.placement(clip, Some(media), None, t);
         let own = (oc.0 - od.0 / 2.0, oc.1 - od.1 / 2.0, od.0, od.1);
-        let mut arr = l.arrange((fw, fh), aspect);
+        // the bubble's corners are the camera clip's own (Compose tab; none set: a circle)
+        let round = if clip.radius > 0.0 { clip.radius } else { 0.5 };
+        let mut arr = l.arrange_with((fw, fh), aspect, round);
         let k = l.arrived(t);
         if k < 1.0
             && let Some(prev) = i.checked_sub(1).map(|p| &layouts[p]).filter(|p| p.end_ms == l.start_ms)
         {
-            arr = crate::edit::mix_arranged(&prev.arrange((fw, fh), aspect), &arr, k, own);
+            arr = crate::edit::mix_arranged(&prev.arrange_with((fw, fh), aspect, round), &arr, k, own);
         }
         let tr = clip.transform_at(t);
         let mut c = clip.clone();
@@ -1866,10 +1874,16 @@ impl SequenceRenderer {
             };
             let (x, y) = centre(arr.camera);
             c.crop = crop;
-            c.transform =
-                crate::sequence::Transform { x, y, scale, rotation: 0.0, opacity: tr.opacity * arr.camera_opacity };
+            // the layout places it; the clip's own transform (Compose tab, its keys) goes on top,
+            // as a move, a scale and a turn from there
+            c.transform = crate::sequence::Transform {
+                x: x + tr.x,
+                y: y + tr.y,
+                scale: scale * tr.scale,
+                rotation: tr.rotation,
+                opacity: tr.opacity * arr.camera_opacity,
+            };
             c.radius = arr.radius;
-            c.flip_h = clip.flip_h ^ arr.mirror;
             c.frame = None;
         } else {
             let b = arr.screen?;
