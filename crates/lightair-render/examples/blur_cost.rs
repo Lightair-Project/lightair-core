@@ -74,7 +74,7 @@ fn main() {
             let rgba = frame.unwrap();
             let (w, h) = r.size();
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 ppm.extend_from_slice(&px[..3]);
             }
             std::fs::write(out.join(format!("{what}-{name}.ppm")), ppm).unwrap();
