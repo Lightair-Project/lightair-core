@@ -187,10 +187,10 @@ impl Placed {
     }
 }
 
-/// A take's pointer on the timeline (for zooms that follow it): where its clip is, its source
 /// A take clip a loupe's pointers were made for: its medium, place, in, out and speed.
 type LoupeKey = (Id, u64, u64, u64, u32);
 
+/// A take's pointer on the timeline (for zooms that follow it): where its clip is, its source
 /// time there, its pointer track, and where its screen is in the frame (fractions).
 struct TakePointer {
     from: u64,
@@ -589,11 +589,11 @@ impl SequenceRenderer {
     pub fn forget_studio_take(&mut self, media: Id) {
         self.takes.remove(&media);
         self.take_looks.borrow_mut().remove(&media);
+        self.loupe_pointers = None;
     }
 
     /// A studio_take's card in its picture (its rounded, shadowed edge, as fractions cut from
     /// the left, top, right and bottom) and its corners (a fraction of the card's short side);
-        self.loupe_pointers = None;
     /// `None` for other media, or a take with no space around its screen.
     fn take_card(&self, m: &Media) -> Option<((f32, f32, f32, f32), f32)> {
         let folder = m.studio_take.as_ref()?;
@@ -972,10 +972,6 @@ impl SequenceRenderer {
         self.canvas.as_ref().map(|(_, c)| c.at(t))
     }
 
-    /// The takes on the picture tracks (the main track first), each with its pointer and where
-    /// its screen is in the frame.
-    fn take_pointers(&self) -> Vec<TakePointer> {
-        let main = self.seq.main_track();
     /// The loupes on the zoom track at `t` as layers over the frame: each magnifies a shape of
     /// the frame drawn so far (what the zoom track shows) about where it looks, growing out of
     /// that spot at its start and shrinking back into it at its end. `view` is the canvas camera
@@ -1094,6 +1090,10 @@ impl SequenceRenderer {
         self.loupe_pointers.as_ref()?.1.iter().find(|p| p.from <= t && t < p.to).and_then(|p| p.at(t))
     }
 
+    /// The takes on the picture tracks (the main track first), each with its pointer and where
+    /// its screen is in the frame.
+    fn take_pointers(&self) -> Vec<TakePointer> {
+        let main = self.seq.main_track();
         let order: Vec<usize> =
             main.into_iter().chain((0..self.seq.tracks.len()).filter(|i| Some(*i) != main)).collect();
         let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
@@ -1982,6 +1982,10 @@ impl SequenceRenderer {
                 p.size = (p.size.0 * v.scale, p.size.1 * v.scale);
             }
         }
+        // loupes: magnified shapes over the frame as drawn so far (after the zoom track)
+        let view = self.canvas_view(t);
+        let loupes = self.loupe_pics(t, view);
+        pics.extend(loupes);
         let layers: Vec<Layer> = pics
             .iter()
             .map(|p| Layer {
@@ -2048,10 +2052,6 @@ impl SequenceRenderer {
 }
 
 impl SequenceRenderer {
-        // loupes: magnified shapes over the frame as drawn so far (after the zoom track)
-        let view = self.canvas_view(t);
-        let loupes = self.loupe_pics(t, view);
-        pics.extend(loupes);
     /// Renders `from_ms..to_ms` of the sequence into `out` as `settings` say. `progress(fraction)`
     /// returns false to stop. Where it went (PNG frames: their folder).
     ///
