@@ -263,6 +263,13 @@ impl SceneRenderer {
                 }
                 out
             }
+            // one of the shared catalogue's: both scenes drawn, then put together as it says
+            TransitionKind::Look(kind) => {
+                let look = crate::transitions::look(kind, p, ease_in_out(p), w / h.max(1.0), None);
+                let fa = self.draw(&a, time_s);
+                let fb = self.draw(&b, time_s);
+                return self.look_of(&fa, &fb, &look, time_s);
+            }
             TransitionKind::Scene => {
                 // the transition scene over the switch, the scenes swapping halfway
                 let over = workspace.scene(to).and_then(|s| s.transition_scene).or(workspace.show.transition_scene);
@@ -274,6 +281,87 @@ impl SceneRenderer {
             }
         };
         self.draw(&draws, time_s)
+    }
+
+    /// Two frames (the scene before, `fa`, and after, `fb`) put together as a transition's
+    /// `look` has them: each faded, moved, grown, turned, tilted, blurred, brightened, run
+    /// through effects, cut to its shape or revealed by its brightness, mixed its way; then its
+    /// colours over both.
+    fn look_of(&mut self, fa: &[u8], fb: &[u8], look: &crate::transitions::Look, time_s: f32) -> Vec<u8> {
+        use crate::mask::MaskImage;
+        use crate::transitions::Side;
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let small = ((self.size.0 / 6).max(1), (self.size.1 / 6).max(1));
+        // a side's shape and brightness reveal, drawn small (their edges are soft)
+        let mask_of = |side: &Side, frame: &[u8]| -> Option<MaskImage> {
+            let all: Vec<crate::sequence::Mask> = side
+                .masks
+                .iter()
+                .map(|m| crate::sequence::Mask { mode: crate::sequence::MaskMode::Add, ..m.clone() })
+                .collect();
+            let shape = (!all.is_empty()).then(|| crate::mask::draw(&all, small)).flatten();
+            let luma = side.luma.and_then(|l| l.mask(frame, self.size, small.0, false));
+            match (shape, luma) {
+                (None, None) => None,
+                (Some(m), None) => Some(m),
+                (None, Some((alpha, size))) => Some(MaskImage { alpha, size, id: 1 }),
+                (Some(mut m), Some((alpha, size))) => {
+                    let (lw, lh, mw, mh) = (size.0 as usize, size.1 as usize, m.size.0 as usize, m.size.1 as usize);
+                    for y in 0..mh {
+                        for x in 0..mw {
+                            let l = alpha[(y * lh / mh.max(1)) * lw + x * lw / mw.max(1)] as u32;
+                            m.alpha[y * mw + x] = (m.alpha[y * mw + x] as u32 * l / 255) as u8;
+                        }
+                    }
+                    Some(m)
+                }
+            }
+        };
+        let (ma, mb) = (mask_of(&look.a, fa), mask_of(&look.b, fb));
+        let overs: Vec<([u8; 16], Option<MaskImage>)> = look
+            .over
+            .iter()
+            .map(|o| {
+                let px = [(o.colour >> 16) as u8, (o.colour >> 8) as u8, o.colour as u8, 255];
+                let size = (64, ((64.0 * h / w.max(1.0)).round() as u32).max(1));
+                let mask = o.mask.as_ref().and_then(|m| crate::mask::draw(std::slice::from_ref(m), size));
+                ([px, px, px, px].concat().try_into().unwrap_or([255; 16]), mask)
+            })
+            .collect();
+        let a = side_layer(fa, self.size, &look.a, ma.as_ref(), time_s);
+        let b = side_layer(fb, self.size, &look.b, mb.as_ref(), time_s);
+        let mut layers: Vec<Layer> =
+            if look.a_on_top { [b, a].into_iter().flatten().collect() } else { [a, b].into_iter().flatten().collect() };
+        for ((px, mask), o) in overs.iter().zip(&look.over) {
+            layers.push(Layer {
+                pixels: Pixels::Rgba(px),
+                size: (2, 2),
+                center: (w / 2.0, h / 2.0),
+                draw: (w, h),
+                rotation: 0.0,
+                opacity: o.opacity.clamp(0.0, 1.0),
+                premultiplied: false,
+                unpremultiply: false,
+                linear: false,
+                filter: Filter::default(),
+                masks: &[],
+                effects: &[],
+                time: time_s,
+                uv: (0.0, 0.0, 1.0, 1.0),
+                uv_turn: 0.0,
+                cut: None,
+                tilt: (0.0, 0.0),
+                keep: None,
+                bounds: None,
+                blend: o.blend,
+                key: None,
+                mask: mask.as_ref(),
+                cam_bg: None,
+                grade: None,
+                curves: None,
+            });
+        }
+        self.compositor.layers(&layers)
     }
 
     fn draws(&self, workspace: &Workspace, scene: Id, canvas: Id, pictures: &mut dyn Pictures) -> Vec<Draw> {
@@ -343,6 +431,7 @@ impl SceneRenderer {
                 // box a covering picture is cut to, a tilt's edges and a wipe
                 premultiplied: false,
                 unpremultiply: d.shot.premultiplied,
+                linear: false,
                 filter: d.filter,
                 masks: &[],
                 effects: &d.effects,
@@ -470,7 +559,8 @@ fn effects_of(source: &Source, folder: Option<&std::path::Path>) -> (Filter, f32
             // sharpen: lightair-render's own (the old filter's Laplacian is about four times
             // an unsharp mask a pixel wide)
             let mut settings = Map::new();
-            settings.insert("amount".into(), Value::from((num("sharpness", 0.08).clamp(0.0, 1.0) * 4.0).min(2.0) as f64));
+            settings
+                .insert("amount".into(), Value::from((num("sharpness", 0.08).clamp(0.0, 1.0) * 4.0).min(2.0) as f64));
             settings.insert("radius".into(), Value::from(1.0));
             settings.insert("only_edges".into(), Value::from(0.0));
             effects.push(ClipEffect::new("fx.sharpen", settings));
@@ -559,6 +649,62 @@ fn moved(a: Vec<Draw>, b: Vec<Draw>, e: f32) -> Vec<Draw> {
 }
 
 /// The desktop's Move easing (cubic in and out).
+/// One side of a transition (a whole frame, `size`) as a layer, as its [`crate::transitions::Side`] has it.
+fn side_layer<'a>(
+    px: &'a [u8],
+    size: (u32, u32),
+    side: &'a crate::transitions::Side,
+    mask: Option<&'a crate::mask::MaskImage>,
+    time_s: f32,
+) -> Option<Layer<'a>> {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    if !side.shown() {
+        return None;
+    }
+    let (gw, gh) = (w * side.grow, h * side.grow);
+    let (mut cx, cy) = (w / 2.0 + side.dx * w, h / 2.0 + side.dy * h);
+    // a wipe: only its left part, up to where the edge has got to
+    let r = side.reveal.clamp(0.0, 1.0);
+    let (draw, uv) = if r < 1.0 {
+        cx = cx - gw / 2.0 + gw * r / 2.0;
+        ((gw * r, gh), (0.0, 0.0, r, 1.0))
+    } else {
+        ((gw, gh), (0.0, 0.0, 1.0, 1.0))
+    };
+    Some(Layer {
+        pixels: Pixels::Rgba(px),
+        size,
+        center: (cx, cy),
+        draw,
+        rotation: side.spin,
+        opacity: side.opacity.clamp(0.0, 1.0),
+        premultiplied: false,
+        // (a frame drawn by the compositor: premultiplied)
+        unpremultiply: true,
+        linear: false,
+        filter: Filter {
+            blur: side.blur.clamp(0.0, 1.0),
+            brightness: side.brightness.clamp(-1.0, 1.0),
+            ..Filter::default()
+        },
+        masks: &[],
+        effects: &side.effects,
+        time: time_s,
+        uv,
+        uv_turn: 0.0,
+        cut: None,
+        tilt: side.tilt,
+        keep: None,
+        bounds: None,
+        blend: side.blend.unwrap_or_default(),
+        key: None,
+        mask,
+        cam_bg: None,
+        grade: None,
+        curves: None,
+    })
+}
+
 fn ease_in_out(t: f32) -> f32 {
     if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
 }

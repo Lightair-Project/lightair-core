@@ -87,6 +87,8 @@ struct Pic {
     matte: Option<(u64, crate::cam_background::Look)>,
     /// A picture that comes premultiplied, drawn as pictures are (a compound's frame).
     unpremultiply: bool,
+    /// Mixed with what's under it in linear light (a film dissolve).
+    linear: bool,
     /// Its 3D tilt (degrees).
     tilt: (f32, f32),
     /// An adjustment layer: drawn from what's under it.
@@ -279,6 +281,11 @@ pub struct SequenceRenderer {
     proxies: HashMap<Id, Option<PathBuf>>,
     /// Clips' masks drawn, by what they were drawn from (those off screen let go each frame).
     mask_images: HashMap<u64, crate::mask::MaskImage>,
+    /// Morph cuts' two frames and the motion between them, by the cut they're for (the last
+    /// few).
+    morphs: Vec<(u64, std::sync::Arc<crate::morph::Morph>)>,
+    /// Takes' input logs and looks, read once each (a smart zoom's pointer).
+    take_inputs: HashMap<Id, Option<std::sync::Arc<(lightair_store::input_log::Log, Edit)>>>,
     /// Each camera clip's person matte found in its frame (not studied yet), by what it was
     /// made for.
     mattes: HashMap<Id, (u64, crate::matte::Found)>,
@@ -394,6 +401,8 @@ impl SequenceRenderer {
             out,
             proxies: HashMap::new(),
             mask_images: HashMap::new(),
+            morphs: Vec::new(),
+            take_inputs: HashMap::new(),
             mattes: HashMap::new(),
             curve_tables: HashMap::new(),
             show_views: false,
@@ -691,6 +700,7 @@ impl SequenceRenderer {
         self.variables = r.variables;
         self.values = r.values;
         self.proxies.clear();
+        self.take_inputs.clear();
         let alive: Vec<Id> = seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
         self.streams.retain(|id, _| alive.contains(id));
         self.nested.retain(|id, _| alive.contains(id));
@@ -976,11 +986,182 @@ impl SequenceRenderer {
             mask: None,
             matte: None,
             unpremultiply: false,
+            linear: false,
             tilt: (0.0, 0.0),
             adjust: false,
             grade: None,
             curves: None,
         }
+    }
+
+    /// How long the medium a stinger, scene or composition plays over its cut runs: its own
+    /// length at its own pace, no longer than the transition (a picture: all of it).
+    fn over_length(&self, tn: &crate::sequence::Transition, m: Option<&Media>) -> u64 {
+        match m {
+            Some(m) if m.kind != MediaKind::Image && m.duration_ms > 0 => m.duration_ms.min(tn.duration_ms),
+            _ => tn.duration_ms,
+        }
+    }
+
+    /// Shows only the part of `pics` (one side of a transition) past the edge of a brightness
+    /// reveal, through its own masks: the side's own picture's brightness, or the luma matte's
+    /// (`matte`: a picture swept through by the edge, or a video whose every frame is the
+    /// reveal, stretched over the transition's `window`).
+    fn luma_reveal(
+        &mut self,
+        l: &crate::transitions::Luma,
+        tn: &crate::sequence::Transition,
+        matte: Option<&Media>,
+        window: (u64, u64),
+        t: u64,
+        pics: &mut [Pic],
+    ) {
+        use crate::transitions::LumaOf;
+        let Some(first) = pics.first() else { return };
+        let l = *l;
+        let read: Option<(Picture, (u32, u32))> = match (l.of, matte) {
+            (LumaOf::Matte, Some(m)) => {
+                let len = (window.1 - window.0).max(1);
+                let mut c = Clip::new(m.id, window.0, len);
+                c.id = derived_id(Id(uuid_of(tn, m.id)), 2);
+                if m.kind == MediaKind::Video && m.duration_ms > 0 {
+                    // a video matte: the whole of it over the transition, each frame the reveal
+                    c.out_ms = m.duration_ms;
+                    c.speed = m.duration_ms as f32 / len as f32;
+                }
+                self.picture(&c, t).map(|(p, size, _)| (p, size))
+            }
+            _ => Some((first.picture.clone(), first.size)),
+        };
+        let Some((picture, size)) = read else { return };
+        let video = l.of == LumaOf::Matte && matte.is_some_and(|m| m.kind == MediaKind::Video);
+        // drawn small: a brightness edge is soft
+        let Some((alpha, (mw, mh))) = l.mask(&picture.rgba(), size, 256, video) else { return };
+        let (mw, mh) = (mw as usize, mh as usize);
+        for (n, p) in pics.iter_mut().enumerate() {
+            let mut a = alpha.clone();
+            // through the side's own masks as well
+            if let Some(own) = p.mask.and_then(|id| self.mask_images.get(&id)) {
+                let (ow, oh) = (own.size.0.max(1) as usize, own.size.1.max(1) as usize);
+                for y in 0..mh {
+                    for x in 0..mw {
+                        let o = own.alpha[(y * oh / mh) * ow + x * ow / mw] as u32;
+                        let i = y * mw + x;
+                        a[i] = (a[i] as u32 * o / 255) as u8;
+                    }
+                }
+            }
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ("luma", t, l.at.to_bits(), n, p.mask, a.len()).hash(&mut h);
+            a.hash(&mut h);
+            let id = h.finish();
+            self.mask_images.insert(id, crate::mask::MaskImage { alpha: a, size: (mw as u32, mh as u32), id });
+            p.mask = Some(id);
+        }
+    }
+
+    /// Where a take's pointer was at timeline time `t` in `clip` (fractions of the frame), from
+    /// its input log; `None` for a clip that isn't a take's, or with no pointer then.
+    fn pointer_in_frame(&mut self, clip: &Clip, t: u64) -> Option<(f32, f32)> {
+        let m = media_of(&self.media, clip.media)?.clone();
+        let folder = m.studio_take.clone()?;
+        let input = self
+            .take_inputs
+            .entry(m.id)
+            .or_insert_with(|| {
+                let log = lightair_store::input_log::Log::read(&folder.join("input.bin")).ok()?;
+                let look = m.look.clone().unwrap_or_else(|| folder.join("edit.json"));
+                let edit = Edit::load(&look).unwrap_or_else(|_| Edit::new(m.duration_ms.max(1)));
+                Some(std::sync::Arc::new((log, edit)))
+            })
+            .clone()?;
+        let (log, edit) = &*input;
+        let (mut ox, mut oy, mut dw, mut dh) = (0.0, 0.0, 1.0f32, 1.0f32);
+        for r in &log.records {
+            match r.entry {
+                lightair_store::input_log::Entry::Display { x, y } => (ox, oy) = (x, y),
+                lightair_store::input_log::Entry::DisplaySize { w, h } => (dw, dh) = (w.max(1.0), h.max(1.0)),
+                _ => {}
+            }
+        }
+        let (px, py) = log.pointer_at(std::time::Duration::from_millis(clip.source_held(t)))?;
+        let (nx, ny) = (((px - ox) / dw).clamp(0.0, 1.0), ((py - oy) / dh).clamp(0.0, 1.0));
+        // the screen inside the take's picture (its look's padding), the picture placed by its
+        // clip
+        let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        let pad = (edit.look.padding + edit.look.inset) * fh;
+        let aspect = m.width.max(1) as f32 / m.height.max(1) as f32;
+        let sb = crate::compose::fit(aspect, pad, pad, fw - 2.0 * pad, fh - 2.0 * pad);
+        let (center, draw) = self.placement(clip, Some(&m), None, t);
+        let (bx, by) = (center.0 - draw.0 / 2.0, center.1 - draw.1 / 2.0);
+        let (kx, ky) = (draw.0 / fw, draw.1 / fh);
+        Some(((bx + (sb.0 + nx * sb.2) * kx) / fw, (by + (sb.1 + ny * sb.3) * ky) / fh))
+    }
+
+    /// A morph cut's two frames (the last before its `window`'s middle and the first after)
+    /// and the motion between them, found once.
+    fn morph(&mut self, a: &Clip, b: &Clip, window: (u64, u64)) -> Option<std::sync::Arc<crate::morph::Morph>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (a.id, b.id, a.in_ms, a.out_ms, b.in_ms, b.out_ms, window, self.out).hash(&mut h);
+        let key = h.finish();
+        if let Some((_, m)) = self.morphs.iter().find(|(k, _)| *k == key) {
+            return Some(m.clone());
+        }
+        let (pa, sa, _) = self.picture(a, window.0.max(a.start_ms).min(a.end_ms().saturating_sub(1)))?;
+        let pa = pa.rgba().into_owned();
+        let (pb, sb, _) =
+            self.picture(b, window.1.saturating_sub(1).clamp(b.start_ms, b.end_ms().saturating_sub(1)))?;
+        let pb = pb.rgba().into_owned();
+        let (pb, sb) = if sb == sa { (pb, sb) } else { (resized(&pb, sb, sa), sa) };
+        let m = std::sync::Arc::new(crate::morph::Morph::study(&pa, &pb, sb)?);
+        self.morphs.push((key, m.clone()));
+        if self.morphs.len() > 3 {
+            self.morphs.remove(0);
+        }
+        Some(m)
+    }
+
+    /// The Move transitions under way at `t`: their cut, how far through (eased) and their
+    /// track.
+    fn moves_at(&self, t: u64) -> Vec<(u64, f32, usize)> {
+        let mut out = Vec::new();
+        for (ti, tr) in self.seq.tracks.iter().enumerate().filter(|(_, tr)| tr.kind == TrackKind::Video && !tr.hidden) {
+            for w in tr.clips.windows(2).filter(|w| w[0].end_ms() == w[1].start_ms) {
+                let Some(tn) = w[1].transition.filter(|tn| tn.kind == TransitionKind::Move) else { continue };
+                let (s, e) = tn.window(w[1].start_ms);
+                if t >= s && t < e {
+                    let k = (t - s) as f32 / (e - s).max(1) as f32;
+                    let k = tn.ease.apply(k).unwrap_or(k * k * (3.0 - 2.0 * k));
+                    out.push((w[1].start_ms, k, ti));
+                }
+            }
+        }
+        out
+    }
+
+    /// How the `i`th of a track's `clips` moves under a Move transition on another track whose
+    /// cut it carries on across (a clip ending there and the next starting there, of the same
+    /// medium): from where it was to where it goes, as the transition goes.
+    fn carried(&self, clips: &[Clip], i: usize, track: usize, moving: &[(u64, f32, usize)], t: u64) -> Option<Shift> {
+        let c = &clips[i];
+        let (cut, k, _) =
+            moving.iter().copied().find(|(cut, _, tr)| *tr != track && (c.start_ms == *cut || c.end_ms() == *cut))?;
+        let (before, after) =
+            if c.start_ms == cut { (clips.get(i.checked_sub(1)?)?, c) } else { (c, clips.get(i + 1)?) };
+        if before.end_ms() != cut || after.start_ms != cut || before.media != after.media {
+            return None;
+        }
+        let m = media_of(&self.media, c.media);
+        let (ca, da) = self.placement(before, m, None, cut.saturating_sub(1).max(before.start_ms));
+        let (cb, db) = self.placement(after, m, None, cut);
+        let (own_c, own_d) = self.placement(c, m, None, t);
+        let lerp = |x: f32, y: f32| x + (y - x) * k;
+        let (tc, td) = ((lerp(ca.0, cb.0), lerp(ca.1, cb.1)), (lerp(da.0, db.0), lerp(da.1, db.1)));
+        let (fw, fh) = (self.seq.size.0.max(1) as f32, self.seq.size.1.max(1) as f32);
+        let grow = ((td.0 / own_d.0.max(1e-3)) * (td.1 / own_d.1.max(1e-3))).max(0.0).sqrt();
+        Some(Shift { dx: (tc.0 - own_c.0) / fw, dy: (tc.1 - own_c.1) / fh, grow, ..Shift::default() })
     }
 
     /// A transition's colour over the frame (a dip, a flash, a light leak), through its shape.
@@ -1030,6 +1211,7 @@ impl SequenceRenderer {
             mask: None,
             matte: None,
             unpremultiply: false,
+            linear: false,
             tilt: (0.0, 0.0),
             adjust: false,
             grade: None,
@@ -1095,6 +1277,7 @@ impl SequenceRenderer {
                     mask: None,
                     matte: None,
                     unpremultiply: false,
+                    linear: false,
                     tilt: (0.0, 0.0),
                     adjust: false,
                     grade: None,
@@ -1184,6 +1367,7 @@ impl SequenceRenderer {
             mask: None,
             matte: None,
             unpremultiply: true,
+            linear: false,
             tilt: (0.0, 0.0),
             adjust: true,
             grade: None,
@@ -1235,6 +1419,7 @@ impl SequenceRenderer {
             mask: None,
             matte: None,
             unpremultiply: false,
+            linear: false,
             tilt: (0.0, 0.0),
             adjust: false,
             grade: None,
@@ -1352,7 +1537,8 @@ impl SequenceRenderer {
         if screen {
             // the pointer is on the take's screen: its card in the take's picture
             let ((l, top, right, bottom), _) = self.take_card(m).unwrap_or_else(|| {
-                let aspect = if m.width > 0 && m.height > 0 { m.width as f32 / m.height as f32 } else { frame.0 / frame.1 };
+                let aspect =
+                    if m.width > 0 && m.height > 0 { m.width as f32 / m.height as f32 } else { frame.0 / frame.1 };
                 let (x, y, bw, bh) = fit(aspect, 0.0, 0.0, frame.0, frame.1);
                 ((x / frame.0, y / frame.1, (frame.0 - x - bw) / frame.0, (frame.1 - y - bh) / frame.1), 0.0)
             });
@@ -1509,6 +1695,7 @@ impl SequenceRenderer {
                             mask: None,
                             matte: None,
                             unpremultiply: false,
+                            linear: false,
                             tilt,
                             adjust: false,
                             grade: None,
@@ -1556,6 +1743,7 @@ impl SequenceRenderer {
                             mask: None,
                             matte: None,
                             unpremultiply: false,
+                            linear: false,
                             tilt,
                             adjust: false,
                             grade: None,
@@ -1580,10 +1768,14 @@ impl SequenceRenderer {
         let mut masks = clip.masks_at(t);
         // a transition's shape: only what it shows of the picture (with the clip's own masks)
         if !sh.masks.is_empty() {
-            let mode = if masks.is_empty() { crate::sequence::MaskMode::Add } else { crate::sequence::MaskMode::Intersect };
+            let mode =
+                if masks.is_empty() { crate::sequence::MaskMode::Add } else { crate::sequence::MaskMode::Intersect };
             let mut first = true;
             for m in &sh.masks {
-                masks.push(crate::sequence::Mask { mode: if first { mode } else { crate::sequence::MaskMode::Add }, ..m.clone() });
+                masks.push(crate::sequence::Mask {
+                    mode: if first { mode } else { crate::sequence::MaskMode::Add },
+                    ..m.clone()
+                });
                 first = false;
             }
         }
@@ -1601,7 +1793,11 @@ impl SequenceRenderer {
         }
         // its masks, drawn once while they stay as they are (a transition's moving shape alone:
         // drawn small, as it changes every frame and has only soft edges to keep)
-        let msize = if !sh.masks.is_empty() && clip.masks_at(t).is_empty() { ((size.0 / 6).max(1), (size.1 / 6).max(1)) } else { size };
+        let msize = if !sh.masks.is_empty() && clip.masks_at(t).is_empty() {
+            ((size.0 / 6).max(1), (size.1 / 6).max(1))
+        } else {
+            size
+        };
         let mask = (!masks.is_empty()).then(|| crate::mask::id_of(&masks, msize));
         if let Some(id) = mask
             && !self.mask_images.contains_key(&id)
@@ -1639,6 +1835,7 @@ impl SequenceRenderer {
             mask,
             matte,
             unpremultiply: clip.compound.is_some(),
+            linear: sh.linear,
             tilt,
             adjust: false,
             curves: self.curves_of(grade.as_ref()),
@@ -1650,7 +1847,8 @@ impl SequenceRenderer {
             let shown = pic.grade.as_ref().is_some_and(|g| g.limit.shown());
             let mut list = if shown { Vec::new() } else { masks.clone() };
             lm.invert ^= invert;
-            lm.mode = if list.is_empty() { crate::sequence::MaskMode::Add } else { crate::sequence::MaskMode::Intersect };
+            lm.mode =
+                if list.is_empty() { crate::sequence::MaskMode::Add } else { crate::sequence::MaskMode::Intersect };
             list.push(lm);
             let id = crate::mask::id_of(&list, size);
             if !self.mask_images.contains_key(&id)
@@ -1725,9 +1923,7 @@ impl SequenceRenderer {
 
     /// A person's matte kept for the compositor (in `mask_images`, by its id).
     fn matte_image(&mut self, (bytes, size, id): crate::matte::Found) -> u64 {
-        self.mask_images
-            .entry(id)
-            .or_insert_with(|| crate::mask::MaskImage { alpha: bytes.to_vec(), size, id });
+        self.mask_images.entry(id).or_insert_with(|| crate::mask::MaskImage { alpha: bytes.to_vec(), size, id });
         id
     }
 
@@ -1813,6 +2009,7 @@ impl SequenceRenderer {
             matte: None,
             // what's under it comes premultiplied
             unpremultiply: true,
+            linear: false,
             tilt: (0.0, 0.0),
             adjust: true,
             curves: self.curves_of(grade.as_ref()),
@@ -2080,8 +2277,7 @@ impl SequenceRenderer {
         let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
         let k = self.k();
         let shrinks = self.camera_shrinks(t);
-        let rest: Vec<crate::compose::Place> =
-            animated.iter().map(|(c, _)| self.clip_geom(c, t)).collect();
+        let rest: Vec<crate::compose::Place> = animated.iter().map(|(c, _)| self.clip_geom(c, t)).collect();
         let at = |ti: f64| -> Vec<crate::compose::Place> {
             let mut g: Vec<crate::compose::Place> =
                 before.iter().zip(pics).map(|(p, q)| (p.0, p.1, q.rotation)).collect();
@@ -2111,10 +2307,8 @@ impl SequenceRenderer {
                     if first.1.0.abs() > ow * 0.8 {
                         continue;
                     }
-                    let corner = (
-                        if first.0.0 < ow / 2.0 { 0.0 } else { ow },
-                        if first.0.1 < oh / 2.0 { 0.0 } else { oh },
-                    );
+                    let corner =
+                        (if first.0.0 < ow / 2.0 { 0.0 } else { ow }, if first.0.1 < oh / 2.0 { 0.0 } else { oh });
                     for p in g.iter_mut().skip(r.start + filled).take(r.len()) {
                         p.0 = (corner.0 + (p.0.0 - corner.0) * shrink, corner.1 + (p.0.1 - corner.1) * shrink);
                         p.1 = (p.1.0 * shrink, p.1.1 * shrink);
@@ -2172,6 +2366,8 @@ impl SequenceRenderer {
         let mut cameras: Vec<(Id, std::ops::Range<usize>)> = Vec::new();
         // clips whose keyframes move them (their pictures), for motion blur
         let mut animated: Vec<(Clip, std::ops::Range<usize>)> = Vec::new();
+        // the Move transitions under way: their cut, how far through (eased) and their track
+        let moving = self.moves_at(t);
         for (track, clips) in tracks {
             if Some(track) == main && main_pic.is_none() {
                 main_pic = Some(pics.len());
@@ -2222,7 +2418,12 @@ impl SequenceRenderer {
                 && !c.adjustment
                 && c.reframe.is_none();
             match across {
-                None => self.layer_of(c, t, &Shift::default(), &mut pics),
+                None => {
+                    // a clip carried on across a Move's cut on another track: from where it was
+                    // to where it goes
+                    let sh = self.carried(&clips, i, track, &moving, t).unwrap_or_default();
+                    self.layer_of(c, t, &sh, &mut pics)
+                }
                 Some((a, b, k, tn)) => {
                     let kind = tn.kind;
                     let k = k.clamp(0.0, 1.0);
@@ -2232,45 +2433,88 @@ impl SequenceRenderer {
                         None => (k, k * k * (3.0 - 2.0 * k)),
                     };
                     let (w, h) = (self.seq.size.0.max(1) as f32, self.seq.size.1.max(1) as f32);
-                    let look = crate::transitions::look(kind, k, e, w / h, tn.colour);
-                    // a stinger's cut: where it switches (otherwise halfway)
-                    let look = match (kind, tn.source) {
-                        (TransitionKind::Stinger, Some(_)) if tn.cut_ms > 0 => {
-                            let cut = tn.cut_ms as f32 / tn.duration_ms.max(1) as f32;
-                            let at_b = k >= cut;
-                            crate::transitions::Look {
-                                a: if at_b { crate::transitions::Side { opacity: 0.0, ..Shift::default() } } else { Shift::default() },
-                                b: if at_b { Shift::default() } else { crate::transitions::Side { opacity: 0.0, ..Shift::default() } },
-                                ..look
+                    let mut look = crate::transitions::look(kind, k, e, w / h, tn.colour);
+                    let window = tn.window(b.start_ms);
+                    let source = tn.source.and_then(|id| media_of(&self.media, id)).cloned();
+                    match kind {
+                        // a luma matte: its own softness; with no picture picked, by the next's own
+                        // brightness
+                        TransitionKind::LumaMatte => {
+                            if let Some(l) = look.b.luma.as_mut() {
+                                l.soft = tn.soft.unwrap_or(0.1);
+                                if source.is_none() {
+                                    (l.of, l.bright_first) = (crate::transitions::LumaOf::Own, true);
+                                }
                             }
                         }
-                        _ => look,
-                    };
-                    let draw = |this: &mut Self, side: &Shift, clip: &Clip, pics: &mut Vec<Pic>| {
-                        if side.shown() {
-                            this.layer_of(clip, t, side, pics);
+                        // the medium played over it hides the switch: at its cut point (else its
+                        // middle), the next picture taking over behind it
+                        TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::Composition
+                            if source.is_some() =>
+                        {
+                            let played = self.over_length(&tn, source.as_ref());
+                            let cut = if tn.cut_ms > 0 { tn.cut_ms.min(played) } else { played / 2 };
+                            let at_b = t >= window.0 + cut;
+                            let shown = Shift::default;
+                            let hidden = || crate::transitions::Side { opacity: 0.0, ..Shift::default() };
+                            look.a = if at_b { hidden() } else { shown() };
+                            look.b = if at_b { shown() } else { hidden() };
                         }
-                    };
-                    if look.a_on_top {
-                        draw(self, &look.b, &b, &mut pics);
-                        draw(self, &look.a, &a, &mut pics);
+                        // toward the pointer where it was at the cut (a take's), else the middle
+                        TransitionKind::SmartZoom => {
+                            if let Some((fx, fy)) = self
+                                .pointer_in_frame(&a, b.start_ms.saturating_sub(1))
+                                .or_else(|| self.pointer_in_frame(&b, b.start_ms))
+                            {
+                                for side in [&mut look.a, &mut look.b] {
+                                    side.dx += (0.5 - fx) * (side.grow - 1.0);
+                                    side.dy += (0.5 - fy) * (side.grow - 1.0);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    // a morph cut: the frame before flowing into the frame after
+                    if kind == TransitionKind::MorphCut
+                        && let Some(m) = self.morph(&a, &b, window)
+                    {
+                        let mut drawn = Vec::new();
+                        self.layer_of(&b, t, &Shift::default(), &mut drawn);
+                        if let Some(mut p) = drawn.into_iter().next() {
+                            p.picture = Picture::Rgba(m.frame(k));
+                            p.size = m.size();
+                            p.premultiplied = false;
+                            p.unpremultiply = false;
+                            p.uv = (0.0, 0.0, 1.0, 1.0);
+                            p.turn = 0.0;
+                            pics.push(p);
+                        }
                     } else {
-                        draw(self, &look.a, &a, &mut pics);
-                        draw(self, &look.b, &b, &mut pics);
+                        let order =
+                            if look.a_on_top { [(&look.b, &b), (&look.a, &a)] } else { [(&look.a, &a), (&look.b, &b)] };
+                        for (side, clip) in order {
+                            if side.shown() {
+                                let from = pics.len();
+                                self.layer_of(clip, t, side, &mut pics);
+                                if let Some(l) = side.luma {
+                                    self.luma_reveal(&l, &tn, source.as_ref(), window, t, &mut pics[from..]);
+                                }
+                            }
+                        }
                     }
                     for o in &look.over {
                         pics.push(self.colour_over(o));
                     }
                     // a medium played over it (a stinger, a composition or scene): its picture
-                    // over the switch, from its start
-                    if kind.needs_source()
-                        && kind != TransitionKind::LumaMatte
-                        && let Some(src) = tn.source
-                        && let Some(m) = media_of(&self.media, src).cloned()
+                    // over the switch, from its start, at its own pace
+                    if matches!(kind, TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::Composition)
+                        && let Some(m) = &source
                     {
-                        let (s0, _) = tn.window(b.start_ms);
-                        let over = Clip::new(m.id, s0, tn.duration_ms.min(m.duration_ms.max(1)));
-                        self.layer_of(&over, t, &Shift::default(), &mut pics);
+                        let mut over = Clip::new(m.id, window.0, self.over_length(&tn, Some(m)).max(1));
+                        over.id = derived_id(b.id, 1);
+                        if t < over.end_ms() {
+                            self.layer_of(&over, t, &Shift::default(), &mut pics);
+                        }
                     }
                 }
             }
@@ -2531,6 +2775,33 @@ impl SequenceRenderer {
 pub use crate::sound::sound_to;
 
 /// A picture as the compositor draws it (its mask and curves from the renderer's tables).
+/// An id made from another (the picture a transition plays over its cut, kept apart from the
+/// clip's own decoding).
+fn derived_id(of: Id, n: u128) -> Id {
+    Id(uuid::Uuid::from_u128(of.0.as_u128() ^ (0x7a3c_91e5_0000_0000_0000_0000_0000_0000 + n)))
+}
+
+/// A number for a transition's matte read (its kind, length and medium).
+fn uuid_of(tn: &crate::sequence::Transition, m: Id) -> uuid::Uuid {
+    uuid::Uuid::from_u128(m.0.as_u128() ^ ((tn.duration_ms as u128) << 64))
+}
+
+/// RGBA resized (nearest) from `from` to `to`.
+fn resized(px: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+    let (fw, fh, tw, th) = (from.0.max(1) as usize, from.1.max(1) as usize, to.0 as usize, to.1 as usize);
+    let mut out = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        for x in 0..tw {
+            let i = ((y * fh / th.max(1)) * fw + x * fw / tw.max(1)) * 4;
+            let o = (y * tw + x) * 4;
+            if i + 4 <= px.len() {
+                out[o..o + 4].copy_from_slice(&px[i..i + 4]);
+            }
+        }
+    }
+    out
+}
+
 fn layer_of<'a>(
     p: &'a Pic,
     masks: &'a HashMap<u64, crate::mask::MaskImage>,
@@ -2565,6 +2836,7 @@ fn layer_of<'a>(
         mask: p.mask.and_then(|id| masks.get(&id)),
         cam_bg: p.matte.as_ref().and_then(|(id, look)| masks.get(id).map(|m| (m, look))),
         unpremultiply: p.unpremultiply,
+        linear: p.linear,
         grade: p.grade.as_ref(),
         curves: p.curves.and_then(|id| curves.get(&id)),
     }

@@ -14,6 +14,9 @@ use crate::zoom::View;
 /// Floats in the shader's uniform block (`U`).
 const U_LEN: usize = 124;
 
+/// The blend number of a layer mixed in linear light (past the blend modes').
+const LINEAR_MIX: f32 = 14.0;
+
 /// One draw: its uniforms, the texture it samples, its mask (by [`crate::mask::MaskImage::id`])
 /// and its curves (by [`crate::grade::CurveTable::id`]).
 type Draw = ([f32; U_LEN], Tex, Option<u64>, Option<u64>);
@@ -294,9 +297,14 @@ fn limit_matte(c: vec3<f32>) -> f32 {
     return select(m, 1.0 - m, u.lim_a.y > 0.5);
 }
 
-// the separable blend modes (straight colours, sRGB-encoded): b under, s over
+// the separable blend modes (straight colours, sRGB-encoded): b under, s over; and lighter
+// colour, whichever of the two is brighter (as a whole colour, not channel by channel)
 fn blended(m: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     let one = vec3(1.0);
+    if (m == 13u) {
+        let y = vec3(0.2126, 0.7152, 0.0722);
+        return select(b, s, dot(s, y) > dot(b, y));
+    }
     let screen = b + s - b * s;
     switch m {
         case 1u: { return b * s; }
@@ -336,6 +344,15 @@ fn composite(o: vec4<f32>, pos: vec2<f32>) -> vec4<f32> {
     let lin = u.out_size.z > 0.5;
     var cb = select(vec3(0.0), back.rgb / max(ab, 1e-5), ab > 0.0);
     var cs = select(vec3(0.0), o.rgb / max(o.a, 1e-5), o.a > 0.0);
+    // mixed in linear light (a film dissolve): the two weighed as light, encoded again
+    if (m == 14u) {
+        if (lin) {
+            return o;
+        }
+        let a = o.a + ab * (1.0 - o.a);
+        let l = (o.a * to_linear(cs) + (1.0 - o.a) * ab * to_linear(cb)) / max(a, 1e-5);
+        return vec4(to_srgb(l) * a, a);
+    }
     if (lin) {
         cb = to_srgb(cb);
         cs = to_srgb(cs);
@@ -682,6 +699,9 @@ pub struct Layer<'a> {
     /// The picture comes premultiplied (a frame drawn by another compositor) and is drawn as a
     /// picture (filter, key, masks).
     pub unpremultiply: bool,
+    /// Mixed with what's under it in linear light, as light adds (a film dissolve), in a
+    /// compositor that otherwise mixes sRGB-encoded colours.
+    pub linear: bool,
     /// Its grade (picture layers): the wheels, and its curves baked ([`crate::grade::table`]).
     pub grade: Option<&'a crate::grade::Grade>,
     pub curves: Option<&'a crate::grade::CurveTable>,
@@ -1756,11 +1776,17 @@ impl Compositor {
                     .clone(),
                 None => None,
             };
-            let pipelines = self
-                .cam_bg
-                .get_or_insert_with(|| crate::cam_background::Pipelines::new(&self.device, wgpu::TextureFormat::Rgba16Float));
+            let pipelines = self.cam_bg.get_or_insert_with(|| {
+                crate::cam_background::Pipelines::new(&self.device, wgpu::TextureFormat::Rgba16Float)
+            });
             let state = self.cam_bg_states.entry(i).or_default();
-            let mask = crate::cam_background::Mask { bytes: &m.alpha, size: m.size, rotation: 0, mirrored: false, serial: m.id };
+            let mask = crate::cam_background::Mask {
+                bytes: &m.alpha,
+                size: m.size,
+                rotation: 0,
+                mirrored: false,
+                serial: m.id,
+            };
             let out = crate::cam_background::draw(
                 &self.device,
                 &self.queue,
@@ -1827,7 +1853,10 @@ impl Compositor {
                         u[26..28].copy_from_slice(&[nx, ny]);
                         u[43] = offset;
                     }
-                    u[64..66].copy_from_slice(&[l.blend.index() as f32, if l.mask.is_some() { 1.0 } else { 0.0 }]);
+                    u[64..66].copy_from_slice(&[
+                        if l.linear { LINEAR_MIX } else { l.blend.index() as f32 },
+                        if l.mask.is_some() { 1.0 } else { 0.0 },
+                    ]);
                     u[76] = if l.unpremultiply { 1.0 } else { 0.0 };
                     u[77..79].copy_from_slice(&[l.size.0 as f32, l.size.1 as f32]);
                     if let Some(g) = l.grade.filter(|_| !l.premultiplied) {

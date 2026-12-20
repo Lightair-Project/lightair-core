@@ -521,191 +521,9 @@ pub struct ShapeStyle {
 }
 
 /// How a clip arrives from the clip before it on its track: the one set of transitions Live's
-/// scene changes and the Editor's cuts share (`crate::transitions` draws them).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TransitionKind {
-    #[default]
-    Crossfade,
-    DipToBlack,
-    DipToWhite,
-    DipToColour,
-    FilmDissolve,
-    AdditiveDissolve,
-    LumaFade,
-    BrighterWins,
-    Slide,
-    SlideRight,
-    SlideUp,
-    SlideDown,
-    Push,
-    Cover,
-    Uncover,
-    Split,
-    Swap,
-    WhipPan,
-    Wipe,
-    DiagonalWipe,
-    BarnDoor,
-    Clock,
-    Iris,
-    Blinds,
-    Checkerboard,
-    ZigZag,
-    Radial,
-    Spiral,
-    GradientWipe,
-    ShapeWipe,
-    Zoom,
-    ZoomOut,
-    ZoomThrough,
-    CrossZoom,
-    PunchIn,
-    Move,
-    SmartZoom,
-    Spin,
-    SpinBlur,
-    Flip,
-    Cube,
-    PageTurn,
-    PageCurl,
-    Fold,
-    Door,
-    Tumble,
-    Blur,
-    DirectionalBlur,
-    LightLeak,
-    Flash,
-    FlareSweep,
-    Glow,
-    Glitch,
-    DataMosh,
-    Pixelate,
-    RgbSplit,
-    TapeStop,
-    Scanlines,
-    InkBleed,
-    Burn,
-    Ripple,
-    Shatter,
-    Halftone,
-    MorphCut,
-    Stinger,
-    Scene,
-    LumaMatte,
-    Composition,
-}
-
-impl TransitionKind {
-    /// Every transition, by name, kind by kind.
-    pub const ALL: [(&'static str, TransitionKind); 68] = [
-        ("Crossfade", TransitionKind::Crossfade),
-        ("Dip to black", TransitionKind::DipToBlack),
-        ("Dip to white", TransitionKind::DipToWhite),
-        ("Dip to colour", TransitionKind::DipToColour),
-        ("Film dissolve", TransitionKind::FilmDissolve),
-        ("Additive dissolve", TransitionKind::AdditiveDissolve),
-        ("Luma fade", TransitionKind::LumaFade),
-        ("Brighter wins", TransitionKind::BrighterWins),
-        ("Slide left", TransitionKind::Slide),
-        ("Slide right", TransitionKind::SlideRight),
-        ("Slide up", TransitionKind::SlideUp),
-        ("Slide down", TransitionKind::SlideDown),
-        ("Push", TransitionKind::Push),
-        ("Cover", TransitionKind::Cover),
-        ("Uncover", TransitionKind::Uncover),
-        ("Split", TransitionKind::Split),
-        ("Swap", TransitionKind::Swap),
-        ("Whip pan", TransitionKind::WhipPan),
-        ("Wipe", TransitionKind::Wipe),
-        ("Diagonal wipe", TransitionKind::DiagonalWipe),
-        ("Barn door", TransitionKind::BarnDoor),
-        ("Clock", TransitionKind::Clock),
-        ("Iris", TransitionKind::Iris),
-        ("Blinds", TransitionKind::Blinds),
-        ("Checkerboard", TransitionKind::Checkerboard),
-        ("Zig-zag", TransitionKind::ZigZag),
-        ("Radial", TransitionKind::Radial),
-        ("Spiral", TransitionKind::Spiral),
-        ("Gradient wipe", TransitionKind::GradientWipe),
-        ("Shape wipe", TransitionKind::ShapeWipe),
-        ("Zoom in", TransitionKind::Zoom),
-        ("Zoom out", TransitionKind::ZoomOut),
-        ("Zoom through", TransitionKind::ZoomThrough),
-        ("Cross zoom", TransitionKind::CrossZoom),
-        ("Punch-in", TransitionKind::PunchIn),
-        ("Move", TransitionKind::Move),
-        ("Smart zoom", TransitionKind::SmartZoom),
-        ("Spin", TransitionKind::Spin),
-        ("Spin blur", TransitionKind::SpinBlur),
-        ("Flip", TransitionKind::Flip),
-        ("Cube", TransitionKind::Cube),
-        ("Page turn", TransitionKind::PageTurn),
-        ("Page curl", TransitionKind::PageCurl),
-        ("Fold", TransitionKind::Fold),
-        ("Door", TransitionKind::Door),
-        ("Tumble", TransitionKind::Tumble),
-        ("Blur", TransitionKind::Blur),
-        ("Directional blur", TransitionKind::DirectionalBlur),
-        ("Light leak", TransitionKind::LightLeak),
-        ("Flash", TransitionKind::Flash),
-        ("Flare sweep", TransitionKind::FlareSweep),
-        ("Glow", TransitionKind::Glow),
-        ("Glitch", TransitionKind::Glitch),
-        ("Data mosh", TransitionKind::DataMosh),
-        ("Pixelate", TransitionKind::Pixelate),
-        ("RGB split", TransitionKind::RgbSplit),
-        ("Tape stop", TransitionKind::TapeStop),
-        ("Scanlines", TransitionKind::Scanlines),
-        ("Ink bleed", TransitionKind::InkBleed),
-        ("Burn", TransitionKind::Burn),
-        ("Ripple", TransitionKind::Ripple),
-        ("Shatter", TransitionKind::Shatter),
-        ("Halftone", TransitionKind::Halftone),
-        ("Morph cut", TransitionKind::MorphCut),
-        ("Stinger", TransitionKind::Stinger),
-        ("Scene", TransitionKind::Scene),
-        ("Luma matte", TransitionKind::LumaMatte),
-        ("Composition", TransitionKind::Composition),
-    ];
-
-    /// The kinds, in the order the Transitions panel shows them.
-    pub const SECTIONS: [&'static str; 9] = ["Dissolves", "Slides and pushes", "Wipes", "Zooms and moves", "Turns and 3D", "Light and lens", "Glitch", "Stylised", "Overlays and your own"];
-
-    pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|(_, k)| *k == self).map_or("Transition", |(n, _)| n)
-    }
-
-    /// The kind it's listed under.
-    pub fn section(self) -> &'static str {
-        match self {
-            TransitionKind::Crossfade | TransitionKind::DipToBlack | TransitionKind::DipToWhite | TransitionKind::DipToColour | TransitionKind::FilmDissolve | TransitionKind::AdditiveDissolve | TransitionKind::LumaFade | TransitionKind::BrighterWins => "Dissolves",
-            TransitionKind::Slide | TransitionKind::SlideRight | TransitionKind::SlideUp | TransitionKind::SlideDown | TransitionKind::Push | TransitionKind::Cover | TransitionKind::Uncover | TransitionKind::Split | TransitionKind::Swap | TransitionKind::WhipPan => "Slides and pushes",
-            TransitionKind::Wipe | TransitionKind::DiagonalWipe | TransitionKind::BarnDoor | TransitionKind::Clock | TransitionKind::Iris | TransitionKind::Blinds | TransitionKind::Checkerboard | TransitionKind::ZigZag | TransitionKind::Radial | TransitionKind::Spiral | TransitionKind::GradientWipe | TransitionKind::ShapeWipe => "Wipes",
-            TransitionKind::Zoom | TransitionKind::ZoomOut | TransitionKind::ZoomThrough | TransitionKind::CrossZoom | TransitionKind::PunchIn | TransitionKind::Move | TransitionKind::SmartZoom => "Zooms and moves",
-            TransitionKind::Spin | TransitionKind::SpinBlur | TransitionKind::Flip | TransitionKind::Cube | TransitionKind::PageTurn | TransitionKind::PageCurl | TransitionKind::Fold | TransitionKind::Door | TransitionKind::Tumble => "Turns and 3D",
-            TransitionKind::Blur | TransitionKind::DirectionalBlur | TransitionKind::LightLeak | TransitionKind::Flash | TransitionKind::FlareSweep | TransitionKind::Glow => "Light and lens",
-            TransitionKind::Glitch | TransitionKind::DataMosh | TransitionKind::Pixelate | TransitionKind::RgbSplit | TransitionKind::TapeStop | TransitionKind::Scanlines => "Glitch",
-            TransitionKind::InkBleed | TransitionKind::Burn | TransitionKind::Ripple | TransitionKind::Shatter | TransitionKind::Halftone | TransitionKind::MorphCut => "Stylised",
-            TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::LumaMatte | TransitionKind::Composition => "Overlays and your own",
-        }
-    }
-
-    /// One of the transitions added with the catalogue (20 December 2026).
-    pub fn is_new(self) -> bool {
-        matches!(self, TransitionKind::DipToColour | TransitionKind::FilmDissolve | TransitionKind::AdditiveDissolve | TransitionKind::LumaFade | TransitionKind::BrighterWins | TransitionKind::Push | TransitionKind::Cover | TransitionKind::Uncover | TransitionKind::Split | TransitionKind::Swap | TransitionKind::WhipPan | TransitionKind::DiagonalWipe | TransitionKind::BarnDoor | TransitionKind::Clock | TransitionKind::Iris | TransitionKind::Blinds | TransitionKind::Checkerboard | TransitionKind::ZigZag | TransitionKind::Radial | TransitionKind::Spiral | TransitionKind::GradientWipe | TransitionKind::ShapeWipe | TransitionKind::ZoomThrough | TransitionKind::CrossZoom | TransitionKind::PunchIn | TransitionKind::SmartZoom | TransitionKind::SpinBlur | TransitionKind::Flip | TransitionKind::Cube | TransitionKind::PageTurn | TransitionKind::PageCurl | TransitionKind::Fold | TransitionKind::Door | TransitionKind::Tumble | TransitionKind::DirectionalBlur | TransitionKind::LightLeak | TransitionKind::Flash | TransitionKind::FlareSweep | TransitionKind::Glow | TransitionKind::Glitch | TransitionKind::DataMosh | TransitionKind::Pixelate | TransitionKind::RgbSplit | TransitionKind::TapeStop | TransitionKind::Scanlines | TransitionKind::InkBleed | TransitionKind::Burn | TransitionKind::Ripple | TransitionKind::Shatter | TransitionKind::Halftone | TransitionKind::MorphCut | TransitionKind::LumaMatte | TransitionKind::Composition)
-    }
-
-    /// One of Live's own (its scene changes had it first).
-    pub fn from_live(self) -> bool {
-        matches!(self, TransitionKind::Move | TransitionKind::Stinger | TransitionKind::Scene)
-    }
-
-    /// It plays a medium of its own (a stinger's video, a composition or scene, a matte).
-    pub fn needs_source(self) -> bool {
-        matches!(self, TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::LumaMatte | TransitionKind::Composition)
-    }
-}
+/// scene changes and the Editor's cuts share (`crate::transitions` draws them; the list is the
+/// model's, so Live's scene changes can name one too).
+pub use lightair_model::TransitionLook as TransitionKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Transition {
@@ -720,15 +538,21 @@ pub struct Transition {
     /// The colour a dip goes through (0xRRGGBB; `None`: the kind's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colour: Option<u32>,
-    /// What the sound does across it.
-    #[serde(default, skip_serializing_if = "is_default")]
+    /// What the sound does across it. Saved unless it does nothing; a transition saved without
+    /// it does nothing to the sound (one saved before cross-fading came in keeps its sound as it
+    /// was), while a new one cross-fades ([`TransitionSound::default`]).
+    #[serde(default = "TransitionSound::none", skip_serializing_if = "TransitionSound::is_none")]
     pub sound: TransitionSound,
     /// A medium it plays or reads (a stinger's video, a luma matte, a composition).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Id>,
-    /// Where a stinger hides the cut (ms into it).
+    /// Where the medium it plays hides the cut (ms into it; 0: its middle): a stinger's, a
+    /// scene's or a composition's.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cut_ms: u64,
+    /// A luma matte's edge, a fraction of the brightness range (`None`: 0.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft: Option<f32>,
 }
 
 /// Where a transition sits over its cut.
@@ -777,8 +601,9 @@ impl TransitionEase {
 /// What the sound does across a transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransitionSound {
-    /// The sounds either side cross-fade over the transition's length.
-    #[serde(default = "yes")]
+    /// The sounds either side cross-fade over the transition's length (off when it isn't
+    /// saved, so a project from before keeps its sound).
+    #[serde(default)]
     pub crossfade: bool,
     /// The next clip's sound leads the picture (a J cut, negative) or the clip before's sound
     /// runs on past it (an L cut, positive), in ms.
@@ -789,9 +614,21 @@ pub struct TransitionSound {
     pub whoosh: Option<Id>,
 }
 
+/// A new transition's sound: the two sides cross-fade.
 impl Default for TransitionSound {
     fn default() -> Self {
         TransitionSound { crossfade: true, offset_ms: 0, whoosh: None }
+    }
+}
+
+impl TransitionSound {
+    /// Nothing done to the sound: what a transition saved without its sound has.
+    pub fn none() -> Self {
+        TransitionSound { crossfade: false, offset_ms: 0, whoosh: None }
+    }
+
+    fn is_none(&self) -> bool {
+        *self == TransitionSound::none()
     }
 }
 
@@ -1244,10 +1081,13 @@ pub enum BlendMode {
     Exclusion,
     /// Linear dodge: the two added.
     Add,
+    /// Whichever of the two is brighter, pixel by pixel (as a whole colour: lighten picks the
+    /// brighter of each channel apart).
+    LighterColour,
 }
 
 impl BlendMode {
-    pub const ALL: [(&'static str, BlendMode); 13] = [
+    pub const ALL: [(&'static str, BlendMode); 14] = [
         ("Normal", BlendMode::Normal),
         ("Multiply", BlendMode::Multiply),
         ("Screen", BlendMode::Screen),
@@ -1261,6 +1101,7 @@ impl BlendMode {
         ("Difference", BlendMode::Difference),
         ("Exclusion", BlendMode::Exclusion),
         ("Add", BlendMode::Add),
+        ("Lighter colour", BlendMode::LighterColour),
     ];
 
     pub fn name(self) -> &'static str {
@@ -1662,7 +1503,8 @@ impl Clip {
 
     /// Where one of its markers is on the timeline (`None`: trimmed out of what it plays).
     pub fn marker_time(&self, m: &ClipMarker) -> Option<u64> {
-        (m.at_ms >= self.in_ms && m.at_ms < self.out_ms).then(|| self.start_ms + self.rel_of((m.at_ms - self.in_ms) as f64).round() as u64)
+        (m.at_ms >= self.in_ms && m.at_ms < self.out_ms)
+            .then(|| self.start_ms + self.rel_of((m.at_ms - self.in_ms) as f64).round() as u64)
     }
 
     /// Its volume at timeline time `t` (its volume keys, straight between, or its volume).
@@ -3020,10 +2862,7 @@ impl Sequence {
             };
             vafter.push(VolumeKey { at_ms: 0, volume: loud, bend });
             vafter.extend(
-                cl.volume_keys
-                    .iter()
-                    .filter(|k| k.at_ms > cut)
-                    .map(|k| VolumeKey { at_ms: k.at_ms - cut, ..*k }),
+                cl.volume_keys.iter().filter(|k| k.at_ms > cut).map(|k| VolumeKey { at_ms: k.at_ms - cut, ..*k }),
             );
         }
         let (abefore, aafter) = cl.split_keys(cut);
@@ -4379,7 +4218,11 @@ impl Project {
         if !self.proxies {
             return Vec::new();
         }
-        self.media.iter().filter(|m| m.wants_proxy() && (self.media_used(m.id) || m.proxy_choice().is_some()) && m.proxy().is_none()).cloned().collect()
+        self.media
+            .iter()
+            .filter(|m| m.wants_proxy() && (self.media_used(m.id) || m.proxy_choice().is_some()) && m.proxy().is_none())
+            .cloned()
+            .collect()
     }
 
     /// The fonts any canvas's text names, each face once.

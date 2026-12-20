@@ -1102,7 +1102,22 @@ fn across_cuts(seq: SeqRef<'_>, c: &Clip) -> Clip {
         let Some(tn) = v.transition else { continue };
         let Some(prev) = seq.before(v.id) else { continue };
         let (s0, e0) = tn.window(v.start_ms);
-        let off = tn.sound.offset_ms;
+        // how far the sound after the cut can start early: as much of its file as there is
+        // before its in point (the least of its picture's and its sound's)
+        let room = seq
+            .seq
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .filter(|x| same(v, x) && x.start_ms == v.start_ms)
+            .map(|x| (x.in_ms as f64 / x.speed.max(0.05) as f64) as u64)
+            .min()
+            .unwrap_or(0);
+        // a J cut leads by no more than that, so no gap opens before it
+        let off = match tn.sound.offset_ms {
+            o if o < 0 => -(((-o) as u64).min(room) as i64),
+            o => o,
+        };
         // it's the clip after the cut
         if same(v, c) && c.start_ms == v.start_ms {
             if off != 0 {
@@ -1111,7 +1126,8 @@ fn across_cuts(seq: SeqRef<'_>, c: &Clip) -> Clip {
             if tn.sound.crossfade {
                 let early = v.start_ms.saturating_sub(s0);
                 shift_start(&mut out, -(early as i64));
-                out.fade_in_ms = out.fade_in_ms.max(e0 - s0);
+                // over what it overlaps (all of the transition when there's room before it)
+                out.fade_in_ms = out.fade_in_ms.max(e0.saturating_sub(out.start_ms));
             }
         }
         // it's the clip before the cut

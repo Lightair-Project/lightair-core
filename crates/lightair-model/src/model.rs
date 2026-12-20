@@ -1961,6 +1961,8 @@ pub enum TransitionKind {
     /// Plays a scene over the switch (an animated graphic, a branded wipe); the scenes swap
     /// underneath halfway.
     Scene,
+    /// One of the shared catalogue's (the Editor's too: an iris, a page curl, a glitch…).
+    Look(crate::TransitionLook),
 }
 
 impl TransitionKind {
@@ -1977,7 +1979,13 @@ impl TransitionKind {
             Self::Dip => "Dip",
             Self::Stinger => "Stinger",
             Self::Scene => "Scene",
+            Self::Look(l) => l.name(),
         }
+    }
+
+    /// The shared catalogue's transitions Live offers as well as its own eight.
+    pub fn looks() -> impl Iterator<Item = TransitionKind> {
+        crate::TransitionLook::ALL.into_iter().filter(|(_, l)| l.for_live()).map(|(_, l)| Self::Look(l))
     }
 
     /// Whether `direction` applies.

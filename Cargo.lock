@@ -2335,6 +2335,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny-skia",
  "tracing",
+ "uuid",
  "wgpu",
  "windows",
 ]

@@ -68,8 +68,16 @@ pub fn effect(dir: &Path, kind: &str) -> PathBuf {
     dir.join(format!("{kind}.png"))
 }
 
+/// The `i`th transition's frame (`TransitionKind::ALL`), named by its kind so a longer list
+/// doesn't show another's.
+/// What marks a folder of thumbnails made (another name when what's in it changes: the 68
+/// transitions, named by kind).
+const DONE: &str = "done-2";
+
 pub fn transition(dir: &Path, i: usize, frame: usize) -> PathBuf {
-    dir.join(format!("tr-{i}-{frame}.png"))
+    let kind =
+        TransitionKind::ALL.get(i).map_or_else(|| format!("{i}"), |(n, _)| n.to_lowercase().replace([' ', '-'], "_"));
+    dir.join(format!("tr-{kind}-{frame}.png"))
 }
 
 pub fn animation(dir: &Path, slot: Slot, i: usize, frame: usize) -> PathBuf {
@@ -83,7 +91,7 @@ pub fn effects() -> Vec<&'static catalog::EffectDef> {
 
 /// Whether they're all made.
 pub fn ready(dir: &Path) -> bool {
-    dir.join("done").exists()
+    dir.join(DONE).exists()
 }
 
 fn stop(rgb: u32, at: f32) -> GradientStop {
@@ -249,7 +257,44 @@ pub fn make(dir: &Path) -> Result<(), String> {
             }
         }
     }
-    std::fs::write(dir.join("done"), b"").map_err(|e| e.to_string())
+    std::fs::write(dir.join(DONE), b"").map_err(|e| e.to_string())
+}
+
+/// `kind` across the cut between `before` and `after` (two clips of a project, with its
+/// `media`), as a card plays it: [`FRAMES`] frames through it at its default length, saved as `<out>/<key>-<n>.png`. For the Transitions panel's hover, on the project's
+/// own pictures ([`SIZE`], as the cards').
+pub fn transition_on(
+    media: &[Media],
+    before: &Clip,
+    after: &Clip,
+    kind: TransitionKind,
+    out: &Path,
+    key: &str,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let len = 1_000u64;
+    // the two clips end to end, the cut at 2 s (as much of each as there is)
+    let mut a = before.clone();
+    let keep_a = a.len_ms().min(2_000);
+    let trim = a.len_ms() - keep_a;
+    a.in_ms += (trim as f64 * a.speed.max(0.05) as f64) as u64;
+    a.start_ms = 0;
+    a.transition = None;
+    let cut = keep_a;
+    let mut b = after.clone();
+    b.start_ms = cut;
+    b.transition = Some(Transition::new(kind, len));
+    let mut seq = Sequence::new(SIZE, 30);
+    seq.tracks = vec![Track { clips: vec![a, b], ..Track::empty(TrackKind::Video) }];
+    let mut r = SequenceRenderer::new(SeqRef::new(media, &seq)).map_err(|e| e.to_string())?;
+    let mut paths = Vec::with_capacity(FRAMES);
+    for f in 0..FRAMES {
+        let t = cut - len / 2 + ((f as f32 + 0.5) / FRAMES as f32 * len as f32) as u64;
+        let path = out.join(format!("{key}-{f}.png"));
+        save(r.frame(t), &path)?;
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]

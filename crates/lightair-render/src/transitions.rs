@@ -35,6 +35,63 @@ pub struct Side {
     pub brightness: f32,
     /// Mixed with what's under it this way (`None`: as it is).
     pub blend: Option<BlendMode>,
+    /// Mixed with what's under it in linear light, as light adds (a film dissolve).
+    pub linear: bool,
+    /// Shown only where a picture is bright (or dark) enough, the edge moving through its
+    /// brightness (a luma fade, a luma matte).
+    pub luma: Option<Luma>,
+}
+
+/// A reveal through a picture's brightness: at 0 nothing of the side shows, at 1 all of it; in
+/// between, the parts past the edge (the brightest first, or the darkest), the edge `soft`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Luma {
+    pub of: LumaOf,
+    pub at: f32,
+    /// The edge's softness, a fraction of the brightness range (0.01..1).
+    pub soft: f32,
+    pub bright_first: bool,
+}
+
+/// Whose brightness a [`Luma`] reveal goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LumaOf {
+    /// The side's own picture.
+    Own,
+    /// The transition's own picture or video (a luma matte's, picked in the Inspector).
+    Matte,
+}
+
+impl Luma {
+    /// How much of `rgba` (`size`) shows, drawn `width` wide at most: by its brightness, or, for
+    /// a video matte (`direct`), its brightness is how much shows (white shows it), the edge
+    /// softened. Its alpha and size.
+    pub fn mask(&self, rgba: &[u8], size: (u32, u32), width: u32, direct: bool) -> Option<(Vec<u8>, (u32, u32))> {
+        let (sw, sh) = (size.0.max(1) as usize, size.1.max(1) as usize);
+        if rgba.len() < sw * sh * 4 {
+            return None;
+        }
+        let mw = (width as usize).min(sw).max(1);
+        let mh = ((mw * sh) / sw).max(1);
+        let s = self.soft.clamp(0.01, 1.0);
+        let mut alpha = vec![0u8; mw * mh];
+        for y in 0..mh {
+            for x in 0..mw {
+                let i = ((y * sh / mh) * sw + x * sw / mw) * 4;
+                let v = (0.2126 * rgba[i] as f32 + 0.7152 * rgba[i + 1] as f32 + 0.0722 * rgba[i + 2] as f32) / 255.0;
+                let a = if direct { ((v - 0.5 + s / 2.0) / s).clamp(0.0, 1.0) } else { self.alpha(v) };
+                alpha[y * mw + x] = (a * 255.0).round() as u8;
+            }
+        }
+        Some((alpha, (mw as u32, mh as u32)))
+    }
+
+    /// How much of a pixel `y` bright (0..1) shows.
+    pub fn alpha(&self, y: f32) -> f32 {
+        let x = if self.bright_first { y } else { 1.0 - y };
+        let s = self.soft.clamp(0.01, 1.0);
+        ((x - (1.0 - self.at.clamp(0.0, 1.0) * (1.0 + s))) / s).clamp(0.0, 1.0)
+    }
 }
 
 impl Default for Side {
@@ -52,6 +109,8 @@ impl Default for Side {
             effects: Vec::new(),
             brightness: 0.0,
             blend: None,
+            linear: false,
+            luma: None,
         }
     }
 }
@@ -180,16 +239,23 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
             let (a, b) = switch(d(), d());
             Look { a, b, over: vec![Over { colour: c, opacity: bell(k), ..Over::default() }], ..Look::default() }
         }
-        K::FilmDissolve => both(Side { brightness: 0.06 * bell(k), ..d() }, Side { opacity: smooth(k), brightness: 0.06 * bell(k), ..d() }),
+        // mixed as light mixes (in linear light, not the encoded values): the middle brighter,
+        // as film's is
+        K::FilmDissolve => both(d(), Side { opacity: k, linear: true, ..d() }),
         K::AdditiveDissolve => both(
             Side::faded((2.0 - 2.0 * k).min(1.0)),
             Side { opacity: (2.0 * k).min(1.0), blend: Some(BlendMode::Add), ..d() },
         ),
-        K::LumaFade => both(
+        // the next picture appears by its brightness: its brightest parts first, its darkest last
+        K::LumaFade => {
+            both(d(), Side { luma: Some(Luma { of: LumaOf::Own, at: k, soft: 0.3, bright_first: true }), ..d() })
+        }
+        // the brighter of the two, pixel by pixel (as a whole colour), each faded in and out at
+        // its end: the middle is exactly the brighter of each pixel
+        K::BrighterWins => both(
             Side::faded((2.0 - 2.0 * k).min(1.0)),
-            Side { opacity: (2.0 * k).min(1.0), blend: if half { None } else { Some(BlendMode::Lighten) }, ..d() },
+            Side { opacity: (2.0 * k).min(1.0), blend: Some(BlendMode::LighterColour), ..d() },
         ),
-        K::BrighterWins => both(Side::faded((2.0 - 2.0 * k).min(1.0)), Side { opacity: (2.0 * k).min(1.0), blend: Some(BlendMode::Lighten), ..d() }),
         // ---- slides and pushes
         K::Slide => both(Side { dx: -e, ..d() }, Side { dx: 1.0 - e, ..d() }),
         K::SlideRight => both(Side { dx: e, ..d() }, Side { dx: e - 1.0, ..d() }),
@@ -205,7 +271,10 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
             // the old picture parts from the middle
             let gap = e * 0.5;
             let a = Side {
-                masks: vec![rect((0.5 - gap) / 2.0, 0.5, 0.5 - gap, 1.2), Mask { mode: MaskMode::Add, ..rect(1.0 - (0.5 - gap) / 2.0, 0.5, 0.5 - gap, 1.2) }],
+                masks: vec![
+                    rect((0.5 - gap) / 2.0, 0.5, 0.5 - gap, 1.2),
+                    Mask { mode: MaskMode::Add, ..rect(1.0 - (0.5 - gap) / 2.0, 0.5, 0.5 - gap, 1.2) },
+                ],
                 ..d()
             };
             Look { a, b: d(), a_on_top: true, ..Look::default() }
@@ -233,7 +302,13 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
         K::Spiral => both(d(), Side { masks: vec![path(wedge(e, 0.0, 0.3 + 1.7 * e, aspect))], ..d() }),
         K::Iris => {
             let r = 1.6 * e;
-            both(d(), Side { masks: vec![Mask { feather: 0.02, ..mask(MaskShape::Ellipse, 0.5, 0.5, r, r * aspect) }], ..d() })
+            both(
+                d(),
+                Side {
+                    masks: vec![Mask { feather: 0.02, ..mask(MaskShape::Ellipse, 0.5, 0.5, r, r * aspect) }],
+                    ..d()
+                },
+            )
         }
         K::Blinds => {
             let n = 8;
@@ -248,7 +323,12 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
                     let late = ((i + j) % 2) as f32 * 0.5;
                     let s = ((k - late) * 2.0).clamp(0.0, 1.0);
                     if s > 0.0 {
-                        masks.push(rect((i as f32 + 0.5) / cols as f32, (j as f32 + 0.5) / rows as f32, s / cols as f32, s / rows as f32));
+                        masks.push(rect(
+                            (i as f32 + 0.5) / cols as f32,
+                            (j as f32 + 0.5) / rows as f32,
+                            s / cols as f32,
+                            s / rows as f32,
+                        ));
                     }
                 }
             }
@@ -264,7 +344,10 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
             pts.push((-0.1, 1.1));
             both(d(), Side { masks: vec![path(pts)], ..d() })
         }
-        K::GradientWipe => both(d(), Side { masks: vec![Mask { feather: 0.25, ..rect(-0.35 + 0.85 * e, 0.5, 1.4 * e + 0.3, 1.2) }], ..d() }),
+        K::GradientWipe => both(
+            d(),
+            Side { masks: vec![Mask { feather: 0.25, ..rect(-0.35 + 0.85 * e, 0.5, 1.4 * e + 0.3, 1.2) }], ..d() },
+        ),
         K::ShapeWipe => {
             // a star growing from the middle
             let r = 1.5 * e;
@@ -279,20 +362,32 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
         }
         // ---- zooms and moves
         K::Zoom => both(Side { grow: 1.0 + 0.15 * k, ..d() }, Side { opacity: k, grow: 1.25 - 0.25 * k, ..d() }),
-        K::ZoomOut => both(Side { opacity: 1.0 - e, grow: 1.0 - 0.4 * e, ..d() }, Side { grow: 1.0 + 0.3 * (1.0 - e), ..d() }),
+        K::ZoomOut => {
+            both(Side { opacity: 1.0 - e, grow: 1.0 - 0.4 * e, ..d() }, Side { grow: 1.0 + 0.3 * (1.0 - e), ..d() })
+        }
         K::ZoomThrough | K::SmartZoom => {
             let (a, b) = switch(
                 Side { grow: 1.0 + 2.0 * smooth(k * 2.0), blur: 0.6 * smooth(k * 2.0), ..d() },
-                Side { grow: 1.0 + 2.0 * (1.0 - smooth(k * 2.0 - 1.0)), blur: 0.6 * (1.0 - smooth(k * 2.0 - 1.0)), ..d() },
+                Side {
+                    grow: 1.0 + 2.0 * (1.0 - smooth(k * 2.0 - 1.0)),
+                    blur: 0.6 * (1.0 - smooth(k * 2.0 - 1.0)),
+                    ..d()
+                },
             );
             both(a, b)
         }
         K::CrossZoom => {
             let blur = 0.8 * bell(k);
-            both(Side { grow: 1.0 + 1.5 * e, blur, ..d() }, Side { opacity: smooth((k - 0.3) / 0.4), grow: 2.5 - 1.5 * e, blur, ..d() })
+            both(
+                Side { grow: 1.0 + 1.5 * e, blur, ..d() },
+                Side { opacity: smooth((k - 0.3) / 0.4), grow: 2.5 - 1.5 * e, blur, ..d() },
+            )
         }
         K::PunchIn => {
-            let (a, b) = switch(Side { grow: 1.0 + 0.3 * smooth(k * 2.0), ..d() }, Side { grow: 1.15 - 0.15 * smooth(k * 2.0 - 1.0), ..d() });
+            let (a, b) = switch(
+                Side { grow: 1.0 + 0.3 * smooth(k * 2.0), ..d() },
+                Side { grow: 1.15 - 0.15 * smooth(k * 2.0 - 1.0), ..d() },
+            );
             both(a, b)
         }
         // ---- turns and 3D
@@ -308,7 +403,10 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
             )
         }
         K::Flip => {
-            let (a, b) = switch(Side { tilt: (0.0, 90.0 * smooth(k * 2.0)), ..d() }, Side { tilt: (0.0, -90.0 * (1.0 - smooth(k * 2.0 - 1.0))), ..d() });
+            let (a, b) = switch(
+                Side { tilt: (0.0, 90.0 * smooth(k * 2.0)), ..d() },
+                Side { tilt: (0.0, -90.0 * (1.0 - smooth(k * 2.0 - 1.0))), ..d() },
+            );
             both(a, b)
         }
         K::Cube => both(
@@ -316,19 +414,39 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
             Side { tilt: (0.0, 90.0 * (1.0 - e)), dx: 0.5 * (1.0 - e), grow: 1.0 - 0.15 * bell(k), ..d() },
         ),
         K::PageTurn => Look {
-            a: Side { tilt: (0.0, -100.0 * e), dx: -0.5 * e, brightness: -0.3 * e, opacity: if e > 0.95 { 0.0 } else { 1.0 }, ..d() },
+            a: Side {
+                tilt: (0.0, -100.0 * e),
+                dx: -0.5 * e,
+                brightness: -0.3 * e,
+                opacity: if e > 0.95 { 0.0 } else { 1.0 },
+                ..d()
+            },
             b: d(),
             a_on_top: true,
             ..Look::default()
         },
         K::PageCurl => Look {
-            a: Side { masks: vec![Mask { feather: 0.04, rotation: 12.0, ..rect(0.5 - e * 0.6, 0.5, 1.4 - 1.2 * e, 1.6) }], brightness: -0.1 * e, ..d() },
+            a: Side {
+                masks: vec![Mask { feather: 0.04, rotation: 12.0, ..rect(0.5 - e * 0.6, 0.5, 1.4 - 1.2 * e, 1.6) }],
+                brightness: -0.1 * e,
+                ..d()
+            },
             b: d(),
             a_on_top: true,
             ..Look::default()
         },
-        K::Fold => Look { a: Side { tilt: (90.0 * e, 0.0), dy: 0.25 * e, brightness: -0.4 * e, ..d() }, b: d(), a_on_top: true, ..Look::default() },
-        K::Door => Look { a: Side { tilt: (0.0, 85.0 * e), dx: -0.35 * e, brightness: -0.3 * e, ..d() }, b: d(), a_on_top: true, ..Look::default() },
+        K::Fold => Look {
+            a: Side { tilt: (90.0 * e, 0.0), dy: 0.25 * e, brightness: -0.4 * e, ..d() },
+            b: d(),
+            a_on_top: true,
+            ..Look::default()
+        },
+        K::Door => Look {
+            a: Side { tilt: (0.0, 85.0 * e), dx: -0.35 * e, brightness: -0.3 * e, ..d() },
+            b: d(),
+            a_on_top: true,
+            ..Look::default()
+        },
         K::Tumble => Look {
             a: Side { spin: 70.0 * e, dy: 1.3 * e * e, dx: 0.15 * e, grow: 1.0 - 0.2 * e, ..d() },
             b: d(),
@@ -342,22 +460,44 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
         }
         K::DirectionalBlur => {
             let haze = bell(k);
-            both(Side { blur: haze * 0.8, dx: -0.08 * e, ..d() }, Side { opacity: e, blur: haze * 0.8, dx: 0.08 * (1.0 - e), ..d() })
+            both(
+                Side { blur: haze * 0.8, dx: -0.08 * e, ..d() },
+                Side { opacity: e, blur: haze * 0.8, dx: 0.08 * (1.0 - e), ..d() },
+            )
         }
         K::LightLeak => Look {
             a: d(),
             b: Side::faded(smooth(k)),
-            over: vec![Over { colour: 0xFF9A3C, opacity: 0.85 * bell(k), blend: BlendMode::Screen, mask: Some(Mask { feather: 0.35, ..mask(MaskShape::Ellipse, 0.2 + 0.6 * k, 0.4, 0.9, 1.4) }) }],
+            over: vec![Over {
+                colour: 0xFF9A3C,
+                opacity: 0.85 * bell(k),
+                blend: BlendMode::Screen,
+                mask: Some(Mask { feather: 0.35, ..mask(MaskShape::Ellipse, 0.2 + 0.6 * k, 0.4, 0.9, 1.4) }),
+            }],
             ..Look::default()
         },
         K::Flash => {
             let (a, b) = switch(d(), d());
-            Look { a, b, over: vec![Over { colour: 0xFFFFFF, opacity: bell(k).powf(1.5), blend: BlendMode::Add, mask: None }], ..Look::default() }
+            Look {
+                a,
+                b,
+                over: vec![Over { colour: 0xFFFFFF, opacity: bell(k).powf(1.5), blend: BlendMode::Add, mask: None }],
+                ..Look::default()
+            }
         }
         K::FlareSweep => Look {
             a: d(),
             b: Side::faded(smooth(k)),
-            over: vec![Over { colour: 0xFFF2C8, opacity: 0.9 * bell(k), blend: BlendMode::Screen, mask: Some(Mask { feather: 0.2, rotation: -20.0, ..mask(MaskShape::Ellipse, -0.2 + 1.4 * k, 0.5, 0.18, 1.6) }) }],
+            over: vec![Over {
+                colour: 0xFFF2C8,
+                opacity: 0.9 * bell(k),
+                blend: BlendMode::Screen,
+                mask: Some(Mask {
+                    feather: 0.2,
+                    rotation: -20.0,
+                    ..mask(MaskShape::Ellipse, -0.2 + 1.4 * k, 0.5, 0.18, 1.6)
+                }),
+            }],
             ..Look::default()
         },
         K::Glow => {
@@ -367,14 +507,21 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
         // ---- glitch
         K::Glitch => {
             let b_ = bell(k);
-            let fxs = vec![fx("fx.vhs", &[("amount", b_), ("tracking", b_), ("bleed", 0.6 * b_)]), fx("fx.chroma", &[("amount", b_), ("angle", 0.0)])];
+            let fxs = vec![
+                fx("fx.vhs", &[("amount", b_), ("tracking", b_), ("bleed", 0.6 * b_)]),
+                fx("fx.chroma", &[("amount", b_), ("angle", 0.0)]),
+            ];
             let jitter = if (k * 37.0).fract() > 0.5 { 0.02 * b_ } else { -0.02 * b_ };
-            let (a, b) = switch(Side { effects: fxs.clone(), dx: jitter, ..d() }, Side { effects: fxs, dx: -jitter, ..d() });
+            let (a, b) =
+                switch(Side { effects: fxs.clone(), dx: jitter, ..d() }, Side { effects: fxs, dx: -jitter, ..d() });
             both(a, b)
         }
         K::DataMosh => {
             let px = fx("fx.pixelate", &[("block_size", 2.0 + 46.0 * bell(k))]);
-            both(Side { effects: vec![px.clone()], ..d() }, Side { opacity: smooth((k - 0.25) / 0.5), effects: vec![px], ..d() })
+            both(
+                Side { effects: vec![px.clone()], ..d() },
+                Side { opacity: smooth((k - 0.25) / 0.5), effects: vec![px], ..d() },
+            )
         }
         K::Pixelate => {
             let px = fx("fx.pixelate", &[("block_size", 2.0 + 62.0 * bell(k))]);
@@ -387,7 +534,15 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
         }
         K::TapeStop => {
             let (a, b) = switch(
-                Side { effects: vec![fx("fx.vhs", &[("amount", smooth(k * 2.0)), ("tracking", smooth(k * 2.0)), ("bleed", 0.5)])], brightness: -0.5 * smooth(k * 2.0), grow: 1.0 + 0.05 * smooth(k * 2.0), ..d() },
+                Side {
+                    effects: vec![fx(
+                        "fx.vhs",
+                        &[("amount", smooth(k * 2.0)), ("tracking", smooth(k * 2.0)), ("bleed", 0.5)],
+                    )],
+                    brightness: -0.5 * smooth(k * 2.0),
+                    grow: 1.0 + 0.05 * smooth(k * 2.0),
+                    ..d()
+                },
                 Side { brightness: -0.5 * (1.0 - smooth(k * 2.0 - 1.0)), ..d() },
             );
             both(a, b)
@@ -400,15 +555,32 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
         // ---- stylised
         K::InkBleed => {
             let blobs = [(0.3, 0.4, 1.0), (0.65, 0.55, 0.8), (0.5, 0.25, 0.6), (0.45, 0.75, 0.7)];
-            let masks = blobs.iter().map(|(x, y, s)| Mask { feather: 0.08, ..mask(MaskShape::Ellipse, *x, *y, 2.2 * e * s, 2.2 * e * s * aspect) }).collect();
+            let masks = blobs
+                .iter()
+                .map(|(x, y, s)| Mask {
+                    feather: 0.08,
+                    ..mask(MaskShape::Ellipse, *x, *y, 2.2 * e * s, 2.2 * e * s * aspect)
+                })
+                .collect();
             both(d(), Side { masks, ..d() })
         }
         K::Burn => {
             let r = 1.8 * e;
             Look {
                 a: d(),
-                b: Side { masks: vec![Mask { feather: 0.05, ..mask(MaskShape::Ellipse, 0.55, 0.45, r, r * aspect) }], ..d() },
-                over: vec![Over { colour: 0xFF5A1A, opacity: 0.7 * bell(k), blend: BlendMode::Add, mask: Some(Mask { feather: 0.12, ..mask(MaskShape::Ellipse, 0.55, 0.45, r + 0.05, (r + 0.05) * aspect) }) }],
+                b: Side {
+                    masks: vec![Mask { feather: 0.05, ..mask(MaskShape::Ellipse, 0.55, 0.45, r, r * aspect) }],
+                    ..d()
+                },
+                over: vec![Over {
+                    colour: 0xFF5A1A,
+                    opacity: 0.7 * bell(k),
+                    blend: BlendMode::Add,
+                    mask: Some(Mask {
+                        feather: 0.12,
+                        ..mask(MaskShape::Ellipse, 0.55, 0.45, r + 0.05, (r + 0.05) * aspect)
+                    }),
+                }],
                 ..Look::default()
             }
         }
@@ -430,12 +602,20 @@ pub fn look(kind: TransitionKind, k: f32, e: f32, aspect: f32, colour: Option<u3
         },
         K::Halftone => {
             // (none at its very ends, so nothing jumps there)
-            let h: Vec<ClipEffect> =
-                if bell(k) > 0.08 { vec![fx("fx.halftone", &[("dot_size", 2.0 + 22.0 * bell(k)), ("angle", 0.4), ("colored", 1.0)])] } else { Vec::new() };
+            let h: Vec<ClipEffect> = if bell(k) > 0.08 {
+                vec![fx("fx.halftone", &[("dot_size", 2.0 + 22.0 * bell(k)), ("angle", 0.4), ("colored", 1.0)])]
+            } else {
+                Vec::new()
+            };
             both(Side { effects: h.clone(), ..d() }, Side { opacity: smooth(k), effects: h, ..d() })
         }
         // ---- overlays: the switch under them (the renderer draws the overlay's own picture)
-        K::Stinger | K::Scene | K::Composition | K::LumaMatte => {
+        // a picture's or video's brightness reveals the next (its darkest first); the renderer
+        // reads it, and its softness, from the transition (none picked: by the next's own)
+        K::LumaMatte => {
+            both(d(), Side { luma: Some(Luma { of: LumaOf::Matte, at: k, soft: 0.1, bright_first: false }), ..d() })
+        }
+        K::Stinger | K::Scene | K::Composition => {
             let (a, b) = switch(d(), d());
             both(a, b)
         }
