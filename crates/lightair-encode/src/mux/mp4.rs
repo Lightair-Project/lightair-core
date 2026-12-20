@@ -767,6 +767,13 @@ impl Mp4Writer {
                 _ => {}
             }
             colr(o, &v.color, self.mov);
+            // HDR10: the mastering display and the content's light levels
+            if let Some(hdr) = v.hdr {
+                bx(o, b"mdcv", |o| o.bytes(&hdr.mastering_display()));
+                if hdr.max_cll > 0 {
+                    bx(o, b"clli", |o| o.bytes(&hdr.content_light_level()));
+                }
+            }
             bx(o, b"pasp", |o| {
                 o.u32(1);
                 o.u32(1);

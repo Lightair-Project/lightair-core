@@ -44,8 +44,8 @@ pub mod windows;
 
 pub use encoder::{AudioEncode, VideoEncode};
 pub use format::{
-    AlphaMode, AudioCodec, AudioFormat, Color, H264Profile, Packet, Pcm, ProRes, SubtitleCodec, SubtitleFormat,
-    TrackFormat, VideoCodec, VideoFormat,
+    AlphaMode, AudioCodec, AudioFormat, Color, H264Profile, HdrMetadata, Packet, Pcm, ProRes, SubtitleCodec,
+    SubtitleFormat, TrackFormat, VideoCodec, VideoFormat,
 };
 pub use mux::{Container, Finished, Recorder, RecorderOptions, TrackSpec};
 pub use nal::NalLayout;

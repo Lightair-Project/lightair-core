@@ -1586,6 +1586,10 @@ pub struct RecordingSettings {
     /// The recording's range; `None` follows its canvas's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<ColourRange>,
+    /// An HDR canvas's recordings tone-mapped to an SDR Rec.709 copy instead of keeping HDR
+    /// (Settings › Recording's Dynamic range, hdr.md).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sdr_copy: bool,
 }
 
 /// The sample format of multitrack audio files.
@@ -1650,6 +1654,7 @@ impl Default for RecordingSettings {
             keyframe_ms: None,
             prores: ProResFlavour::Standard,
             range: None,
+            sdr_copy: false,
         }
     }
 }

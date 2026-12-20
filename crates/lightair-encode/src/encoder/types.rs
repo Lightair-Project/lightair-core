@@ -87,6 +87,9 @@ pub struct VideoSettings {
     pub spatial_aq: Option<bool>,
     /// Keep an alpha channel (Apple's HEVC and ProRes 4444 only). `None`: no alpha.
     pub alpha: Option<AlphaMode>,
+    /// HDR10's metadata, written with a PQ picture (`color.transfer` 16); `None`: none. Apple's
+    /// encoders write it; Windows' don't yet.
+    pub hdr: Option<crate::format::HdrMetadata>,
     /// How well the alpha plane is kept, 0.0 to 1.0; `None`: the encoder's own.
     pub alpha_quality: Option<f32>,
 }
@@ -117,6 +120,7 @@ impl VideoSettings {
             spatial_aq: None,
             alpha: None,
             alpha_quality: None,
+            hdr: None,
         }
     }
 

@@ -96,6 +96,53 @@ impl VideoCodec {
 /// in lightair-render works without the encoders).
 pub use lightair_media::Color;
 
+/// HDR10's static metadata, written beside a PQ picture (HEVC's SEI, AV1's metadata OBUs): the
+/// mastering display's colour volume and the content's light levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HdrMetadata {
+    /// The mastering display's peak and lowest luminance, nits and 0.0001 nits.
+    pub max_nits: u32,
+    pub min_ten_thousandths: u32,
+    /// The brightest pixel and the brightest frame's average, nits (0: not known).
+    pub max_cll: u16,
+    pub max_fall: u16,
+}
+
+impl HdrMetadata {
+    /// A canvas mastered for `peak_nits` on a Display P3 (D65) display: what most HDR10 masters
+    /// say, the content's light level its peak.
+    pub fn mastered_for(peak_nits: u32) -> HdrMetadata {
+        HdrMetadata {
+            max_nits: peak_nits.clamp(100, 10_000),
+            min_ten_thousandths: 50,
+            max_cll: peak_nits.clamp(100, 10_000) as u16,
+            max_fall: 0,
+        }
+    }
+
+    /// The mastering display colour volume as ITU-T H.265's SEI lays it out (and CoreVideo's
+    /// `MasteringDisplayColorVolume`): Display P3's primaries (green, blue, red) and D65 white in
+    /// 0.00002 units, then the peak and lowest luminance in 0.0001 nits, all big-endian.
+    pub fn mastering_display(&self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        let xy = |x: f64, y: f64| [(x / 0.00002).round() as u16, (y / 0.00002).round() as u16];
+        let points = [xy(0.265, 0.690), xy(0.150, 0.060), xy(0.680, 0.320), xy(0.3127, 0.3290)];
+        for (i, v) in points.iter().flatten().enumerate() {
+            out[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        out[16..20].copy_from_slice(&(self.max_nits.saturating_mul(10_000)).to_be_bytes());
+        out[20..24].copy_from_slice(&self.min_ten_thousandths.to_be_bytes());
+        out
+    }
+
+    /// MaxCLL then MaxFALL, big-endian (H.265's content light level SEI, CoreVideo's
+    /// `ContentLightLevelInfo`).
+    pub fn content_light_level(&self) -> [u8; 4] {
+        let (a, b) = (self.max_cll.to_be_bytes(), self.max_fall.to_be_bytes());
+        [a[0], a[1], b[0], b[1]]
+    }
+}
+
 /// How an encoder that keeps alpha takes it: the colour already multiplied by the alpha, or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AlphaMode {
@@ -134,6 +181,8 @@ pub struct VideoFormat {
     pub alpha_config: Vec<u8>,
     /// HEVC with alpha: the colour isn't premultiplied by the alpha (an `almo` box says so).
     pub alpha_straight: bool,
+    /// HDR10's static metadata (MP4's `mdcv` and `clli` boxes), with a PQ picture.
+    pub hdr: Option<HdrMetadata>,
 }
 
 impl VideoFormat {
@@ -163,6 +212,7 @@ impl VideoFormat {
             alpha: false,
             alpha_config: Vec::new(),
             alpha_straight: false,
+            hdr: None,
         })
     }
 
@@ -188,6 +238,7 @@ impl VideoFormat {
             alpha: false,
             alpha_config: Vec::new(),
             alpha_straight: false,
+            hdr: None,
         }
     }
 

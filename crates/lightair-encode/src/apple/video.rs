@@ -168,6 +168,9 @@ pub struct VideoSettings {
     /// Keep an alpha channel: HEVC (8-bit, macOS: `HEVCWithAlpha`) and ProRes 4444 with BGRA
     /// or [`InputFormat::Ayuv16`] input. `None`: the picture has no alpha.
     pub alpha: Option<AlphaMode>,
+    /// HDR10's metadata, written with a PQ picture (`color.transfer` 16); `None`: none. Apple's
+    /// encoders write it; Windows' don't yet.
+    pub hdr: Option<crate::format::HdrMetadata>,
     /// How well the alpha plane is kept, 0.0 to 1.0 (HEVC with alpha); `None`: the encoder's own.
     pub alpha_quality: Option<f32>,
 }
@@ -198,6 +201,7 @@ impl VideoSettings {
             spatial_aq: None,
             alpha: None,
             alpha_quality: None,
+            hdr: None,
         }
     }
 
@@ -627,6 +631,18 @@ fn make_session(
         set(s, kVTCompressionPropertyKey_ColorPrimaries, primaries);
         set(s, kVTCompressionPropertyKey_TransferFunction, transfer);
         set(s, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
+        // HDR10's static metadata, as SEI in the stream
+        if let Some(hdr) = settings.hdr.filter(|_| settings.color.transfer == 16) {
+            use objc2_video_toolbox::{
+                kVTCompressionPropertyKey_ContentLightLevelInfo, kVTCompressionPropertyKey_MasteringDisplayColorVolume,
+            };
+            let mastering = CFData::from_bytes(&hdr.mastering_display());
+            let light = CFData::from_bytes(&hdr.content_light_level());
+            let _ = set(s, kVTCompressionPropertyKey_MasteringDisplayColorVolume, &mastering);
+            if hdr.max_cll > 0 {
+                let _ = set(s, kVTCompressionPropertyKey_ContentLightLevelInfo, &light);
+            }
+        }
     }
     apply_bitrate(s, settings, kbps);
     // offline HEVC (exports, proxies): the media engine's faster mode, about 1.6 times the
@@ -815,7 +831,8 @@ unsafe fn video_format(settings: &VideoSettings, d: &CMFormatDescription) -> Opt
             f.alpha_straight = settings.alpha == Some(AlphaMode::Straight);
             Some(f)
         }
-        Ok(f) => Some(f),
+        // HDR10's metadata: VideoToolbox gives it in the format, not in the stream
+        Ok(f) => Some(VideoFormat { hdr: settings.hdr.filter(|_| settings.color.transfer == 16), ..f }),
         Err(e) => {
             tracing::warn!(error = %e, "the encoder's parameter sets didn't parse");
             None
