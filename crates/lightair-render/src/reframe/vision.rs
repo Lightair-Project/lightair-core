@@ -290,3 +290,117 @@ pub fn person_matte(rgba: &[u8], width: usize, height: usize, care: Care) -> Opt
     unsafe { CVPixelBufferRelease(pb) };
     out
 }
+
+/// kCVPixelFormatType_OneComponent32Float.
+const ONE_COMPONENT_32F: u32 = u32::from_be_bytes(*b"L00f");
+
+/// A one-component mask buffer (8-bit or 32-bit float) as coverage 0..1, with its size.
+unsafe fn mask_of(buffer: *mut CVBuffer) -> Option<(Vec<f32>, usize, usize)> {
+    if buffer.is_null() {
+        return None;
+    }
+    let format = unsafe { CVPixelBufferGetPixelFormatType(buffer) };
+    if (format != ONE_COMPONENT_8 && format != ONE_COMPONENT_32F)
+        || unsafe { CVPixelBufferLockBaseAddress(buffer, 1) } != 0
+    {
+        return None;
+    }
+    let (w, h) = unsafe { (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer)) };
+    let stride = unsafe { CVPixelBufferGetBytesPerRow(buffer) };
+    let base = unsafe { CVPixelBufferGetBaseAddress(buffer) };
+    let mut out = None;
+    if !base.is_null() && w > 0 && h > 0 {
+        let mut m = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let row = unsafe { base.add(y * stride) };
+            if format == ONE_COMPONENT_8 {
+                m.extend(unsafe { std::slice::from_raw_parts(row, w) }.iter().map(|v| *v as f32 / 255.0));
+            } else {
+                m.extend(unsafe { std::slice::from_raw_parts(row as *const f32, w) }.iter().map(|v| v.clamp(0.0, 1.0)));
+            }
+        }
+        out = Some((m, w, h));
+    }
+    unsafe { CVPixelBufferUnlockBaseAddress(buffer, 1) };
+    out
+}
+
+/// The foreground's separate things in an RGBA picture (Apple's subject lifting, macOS 14 and
+/// later: people and what they hold or have in front of them, a microphone, a mug), each as its
+/// own coverage mask (0..1, row by row) at Vision's size. Empty when Vision can't say.
+pub fn foreground_instances(rgba: &[u8], width: usize, height: usize) -> Vec<(Vec<f32>, usize, usize)> {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return Vec::new();
+    }
+    let (Some(request_class), Some(handler_class), Some(array_class), Some(dict_class), Some(set_class)) = (
+        AnyClass::get(c"VNGenerateForegroundInstanceMaskRequest"),
+        AnyClass::get(c"VNImageRequestHandler"),
+        AnyClass::get(c"NSArray"),
+        AnyClass::get(c"NSDictionary"),
+        AnyClass::get(c"NSIndexSet"),
+    ) else {
+        return Vec::new();
+    };
+    let mut bgra = vec![0u8; width * height * 4];
+    for (d, s) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+    }
+    let mut pb: *mut CVBuffer = std::ptr::null_mut();
+    let made = unsafe {
+        CVPixelBufferCreateWithBytes(
+            std::ptr::null(),
+            width,
+            height,
+            BGRA,
+            bgra.as_mut_ptr() as *mut c_void,
+            width * 4,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &mut pb,
+        )
+    };
+    if made != 0 || pb.is_null() {
+        return Vec::new();
+    }
+    let out = autoreleasepool(|_| unsafe {
+        let request: *mut AnyObject = msg_send![request_class, new];
+        let options: *mut AnyObject = msg_send![dict_class, dictionary];
+        let handler: *mut AnyObject = msg_send![handler_class, alloc];
+        let handler: *mut AnyObject = msg_send![handler, initWithCVPixelBuffer: pb, options: options];
+        let mut found = Vec::new();
+        if !request.is_null() && !handler.is_null() {
+            let requests: *mut AnyObject = msg_send![array_class, arrayWithObject: request];
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let ok: bool = msg_send![handler, performRequests: requests, error: &mut error];
+            let results: *mut AnyObject = if ok { msg_send![request, results] } else { std::ptr::null_mut() };
+            let n: usize = if results.is_null() { 0 } else { msg_send![results, count] };
+            if n > 0 {
+                let obs: *mut AnyObject = msg_send![results, objectAtIndex: 0usize];
+                let all: *mut AnyObject = msg_send![obs, allInstances];
+                if !all.is_null() {
+                    // (NSNotFound ends the walk)
+                    let mut i: usize = msg_send![all, firstIndex];
+                    while i != usize::MAX && i as isize != isize::MAX {
+                        let one: *mut AnyObject = msg_send![set_class, indexSetWithIndex: i];
+                        let mut error: *mut AnyObject = std::ptr::null_mut();
+                        let buffer: *mut CVBuffer = msg_send![obs, generateMaskForInstances: one, error: &mut error];
+                        if let Some(m) = mask_of(buffer) {
+                            found.push(m);
+                        }
+                        i = msg_send![all, indexGreaterThanIndex: i];
+                    }
+                }
+            }
+        }
+        if !handler.is_null() {
+            let _: () = msg_send![handler, release];
+        }
+        if !request.is_null() {
+            let _: () = msg_send![request, release];
+        }
+        found
+    });
+    unsafe { CVPixelBufferRelease(pb) };
+    out
+}

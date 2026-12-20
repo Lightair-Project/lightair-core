@@ -29,7 +29,7 @@ pub type Found = (Arc<Vec<u8>>, (u32, u32), u64);
 pub const WIDTH: u32 = 640;
 
 /// A matte file's first bytes.
-const MAGIC: &[u8; 8] = b"LAMATTE1";
+const MAGIC: &[u8; 8] = b"LAMATTE2";
 
 /// The matte's size for a picture of `size`: [`WIDTH`] wide at most, even sides.
 pub fn size_of(size: (u32, u32)) -> (u32, u32) {
@@ -91,7 +91,52 @@ fn segment(rgba: &[u8], w: usize, h: usize, careful: bool) -> Option<Vec<f32>> {
     use crate::reframe::vision::Care;
     let care = if careful { Care::Accurate } else { Care::Balanced };
     let (m, mw, mh) = crate::reframe::vision::person_matte(rgba, w, h, care)?;
-    Some(resample(&m, mw, mh, w, h))
+    let mut person = resample(&m, mw, mh, w, h);
+    if careful {
+        keep_what_they_hold(rgba, w, h, &mut person);
+    }
+    Some(person)
+}
+
+/// What the person holds or has in front of them (a microphone, a mug, a product held up) kept
+/// with them: the foreground's separate things (Apple's subject lifting) that reach into the
+/// person, added to their coverage. Person segmentation alone counts them as background, so a
+/// microphone in front of the face would be cut away or blurred.
+#[cfg(target_os = "macos")]
+fn keep_what_they_hold(rgba: &[u8], w: usize, h: usize, person: &mut [f32]) {
+    let things = crate::reframe::vision::foreground_instances(rgba, w, h);
+    if things.is_empty() {
+        return;
+    }
+    // near the person: within about a fortieth of the width of where they are
+    let solid: Vec<f32> = person.iter().map(|v| if *v > 0.5 { 1.0 } else { 0.0 }).collect();
+    let near = box_mean(&solid, w, h, (w / 40).max(2));
+    let body: usize = solid.iter().filter(|v| **v > 0.0).count().max(1);
+    for (m, mw, mh) in things {
+        let bytes: Vec<u8> = m.iter().map(|v| (v * 255.0 + 0.5) as u8).collect();
+        let thing = resample(&bytes, mw, mh, w, h);
+        let (mut size, mut touching, mut over) = (0usize, 0usize, 0usize);
+        for i in 0..w * h {
+            if thing[i] > 0.5 {
+                size += 1;
+                if near[i] > 0.0 {
+                    touching += 1;
+                }
+                if solid[i] > 0.0 {
+                    over += 1;
+                }
+            }
+        }
+        // kept: it reaches into the person, and isn't a big thing behind them (most of it is
+        // the person, or it's small next to them)
+        let reaches = touching * 10 >= size.max(1);
+        let modest = size <= body * 2 || over * 2 >= size;
+        if size > 0 && reaches && modest {
+            for (p, t) in person.iter_mut().zip(&thing) {
+                *p = p.max(*t);
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -224,7 +269,7 @@ pub fn file_for(media: &Media, (from, to): (u64, u64)) -> PathBuf {
         media.path.hash(&mut h);
         format!("{:016x}", h.finish())
     });
-    crate::sound::cache().join("mattes").join(format!("{name}-{from}-{to}.matte"))
+    crate::sound::cache().join("mattes").join(format!("{name}-{from}-{to}-2.matte"))
 }
 
 /// The frames of `media` from `from_ms` to `to_ms` studied, a step a frame at the file's own
