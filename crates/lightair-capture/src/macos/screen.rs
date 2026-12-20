@@ -11,7 +11,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_foundation::{CFRetained, CFUUID, CGRect};
-use objc2_core_graphics::kCGColorSpaceSRGB;
+use objc2_core_graphics::{kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceSRGB};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
@@ -445,6 +445,14 @@ fn configuration(config: &Config, size: (u32, u32)) -> Retained<SCStreamConfigur
         c.setPixelFormat(config.format.fourcc());
         if config.format == crate::PixelFormat::Bgra {
             c.setColorSpaceName(kCGColorSpaceSRGB);
+        }
+        if config.format == crate::PixelFormat::RgbaF16 {
+            // HDR as the display shows it (macOS 15 and later; earlier, the same format in SDR)
+            let responds: bool = msg_send![&c, respondsToSelector: objc2::sel!(setCaptureDynamicRange:)];
+            if responds {
+                c.setCaptureDynamicRange(objc2_screen_capture_kit::SCCaptureDynamicRange::HDRLocalDisplay);
+            }
+            c.setColorSpaceName(kCGColorSpaceExtendedLinearSRGB);
         }
         c.setShowsCursor(config.cursor);
         c.setQueueDepth(config.queue_depth.clamp(3, 8) as isize);

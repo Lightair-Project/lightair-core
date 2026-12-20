@@ -68,9 +68,11 @@ pub enum PixelFormat {
     Nv12Video,
     /// The same, full range (`420f`).
     Nv12Full,
-    /// 16-bit float RGBA, linear scRGB (Windows: Desktop Duplication of an HDR display, or a
-    /// Windows Graphics Capture asked for it). The engine draws it as it is.
-    #[cfg(windows)]
+    /// 16-bit float RGBA, linear light with BT.709's primaries, past 1 for HDR: for an HDR
+    /// canvas. Windows: scRGB (1.0 is 80 nits) from Desktop Duplication of an HDR display, or a
+    /// Windows Graphics Capture asked for it. macOS: a screen captured in HDR
+    /// (ScreenCaptureKit's local display dynamic range, extended linear sRGB: 1.0 is SDR white;
+    /// the pixel buffer is tagged with the linear transfer).
     RgbaF16,
 }
 
@@ -81,14 +83,15 @@ impl PixelFormat {
             PixelFormat::Bgra => u32::from_be_bytes(*b"BGRA"),
             PixelFormat::Nv12Video => u32::from_be_bytes(*b"420v"),
             PixelFormat::Nv12Full => u32::from_be_bytes(*b"420f"),
-            #[cfg(windows)]
             PixelFormat::RgbaF16 => u32::from_be_bytes(*b"RGhA"),
         }
     }
 
     /// The format with this Core Video four-character code, if it's one of these.
     pub fn from_fourcc(code: u32) -> Option<PixelFormat> {
-        [PixelFormat::Bgra, PixelFormat::Nv12Video, PixelFormat::Nv12Full].into_iter().find(|f| f.fourcc() == code)
+        [PixelFormat::Bgra, PixelFormat::Nv12Video, PixelFormat::Nv12Full, PixelFormat::RgbaF16]
+            .into_iter()
+            .find(|f| f.fourcc() == code)
     }
 }
 

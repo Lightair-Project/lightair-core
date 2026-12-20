@@ -52,10 +52,44 @@ pub(crate) fn host_ns(time: CMTime, clock: Option<&Clock>) -> Option<i64> {
 pub(crate) fn frame_of(sample: &CMSampleBuffer, clock: Option<&Clock>) -> Option<Frame> {
     let buffer = unsafe { sample.image_buffer() }?;
     CVPixelBufferGetIOSurface(Some(&buffer))?;
-    let format = PixelFormat::from_fourcc(CVPixelBufferGetPixelFormatType(&buffer))?;
+    let code = CVPixelBufferGetPixelFormatType(&buffer);
+    let Some(format) = PixelFormat::from_fourcc(code) else {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let text: String = code.to_be_bytes().iter().map(|&b| b as char).collect();
+            tracing::warn!(format = text, "capture: pictures in a format Lightair doesn't take are dropped");
+        }
+        return None;
+    };
+    if format == PixelFormat::RgbaF16 {
+        // extended linear sRGB (as the capture was asked for): tagged so, for the engine
+        tag_linear(&buffer);
+    }
     let size = (CVPixelBufferGetWidth(&buffer) as u32, CVPixelBufferGetHeight(&buffer) as u32);
     let host_ns = host_ns(unsafe { sample.presentation_time_stamp() }, clock).unwrap_or_else(now_ns);
     Some(Frame { buffer, host_ns, size, format, content: None, content_scale: None, scale: None })
+}
+
+/// Tags a float picture as linear light with BT.709's primaries (how a 16-bit float screen
+/// capture comes), so whatever draws it reads it so.
+fn tag_linear(buffer: &objc2_core_video::CVPixelBuffer) {
+    use objc2_core_video::{
+        CVAttachmentMode, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
+        kCVImageBufferTransferFunction_Linear, kCVImageBufferTransferFunctionKey,
+    };
+    // SAFETY: CoreVideo's constants, set on a buffer this capture owns
+    unsafe {
+        buffer.set_attachment(
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_Linear.as_ref(),
+            CVAttachmentMode::ShouldPropagate,
+        );
+        buffer.set_attachment(
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref(),
+            CVAttachmentMode::ShouldPropagate,
+        );
+    }
 }
 
 /// The host clock now, in nanoseconds (`mach_absolute_time`, as the engine's clock reads it).
