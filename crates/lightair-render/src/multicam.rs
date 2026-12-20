@@ -143,15 +143,9 @@ impl Project {
     /// first. Its id.
     pub fn make_multicam(&mut self, name: &str, media: &[Id]) -> Result<Option<Id>, MediaError> {
         let picked: Vec<Media> = media.iter().filter_map(|id| self.media(*id).cloned()).collect();
-        let Some(first) = picked.first() else { return Ok(None) };
-        let reference = envelope(first)?;
-        let mut starts: Vec<i64> = vec![0];
-        for m in &picked[1..] {
-            let e = envelope(m)?;
-            starts.push(match (&reference, &e) {
-                (Some(r), Some(e)) => line_up(r, e),
-                _ => 0,
-            });
+        let starts = Self::sound_starts(&picked)?;
+        if picked.is_empty() {
+            return Ok(None);
         }
         // every offset from the earliest start
         let earliest = *starts.iter().min().unwrap_or(&0);
@@ -164,6 +158,23 @@ impl Project {
         let id = mc.id;
         self.multicams.push(mc);
         Ok(Some(id))
+    }
+
+    /// Where each of `picked` starts against the first by sound (ms, the first at 0; a medium
+    /// without sound starts with it): what Line up by Sound uses, and what an angle without
+    /// timecode falls back to.
+    pub fn sound_starts(picked: &[Media]) -> Result<Vec<i64>, MediaError> {
+        let Some(first) = picked.first() else { return Ok(Vec::new()) };
+        let reference = envelope(first)?;
+        let mut starts: Vec<i64> = vec![0];
+        for m in &picked[1..] {
+            let e = envelope(m)?;
+            starts.push(match (&reference, &e) {
+                (Some(r), Some(e)) => line_up(r, e),
+                _ => 0,
+            });
+        }
+        Ok(starts)
     }
 }
 
