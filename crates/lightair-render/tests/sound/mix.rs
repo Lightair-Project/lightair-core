@@ -96,7 +96,7 @@ fn a_fade_and_volume_keys_move_every_sample_not_every_millisecond() {
         (
             "volume keys",
             one("/fade/1.dc", 0, |c| {
-                c.volume_keys = vec![VolumeKey { at_ms: 0, volume: 0.0 }, VolumeKey { at_ms: 100, volume: 1.0 }]
+                c.volume_keys = vec![VolumeKey { at_ms: 0, volume: 0.0, bend: 0.0 }, VolumeKey { at_ms: 100, volume: 1.0, bend: 0.0 }]
             }),
         ),
     ];

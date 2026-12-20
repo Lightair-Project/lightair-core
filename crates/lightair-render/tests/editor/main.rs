@@ -11,6 +11,7 @@ mod compounds;
 mod documents;
 mod dubbing;
 mod ducking;
+mod envelope;
 mod keys;
 mod loudness;
 mod marks;

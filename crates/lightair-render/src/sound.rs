@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn volume_keys_make_a_curve() {
         let mut c = Clip::new(Id::nil(), 1_000, 4_000);
-        c.volume_keys = vec![VolumeKey { at_ms: 1_000, volume: 1.0 }, VolumeKey { at_ms: 3_000, volume: 0.2 }];
+        c.volume_keys = vec![VolumeKey { at_ms: 1_000, volume: 1.0, bend: 0.0 }, VolumeKey { at_ms: 3_000, volume: 0.2, bend: 0.0 }];
         assert_eq!(c.volume_at(1_500), 1.0, "before the first key");
         assert!((c.volume_at(3_000) - 0.6).abs() < 1e-4, "halfway, in a straight line");
         assert_eq!(c.volume_at(4_500), 0.2);
