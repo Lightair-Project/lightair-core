@@ -1,7 +1,7 @@
 //! RTMP and RTMPS out: the encoded picture and sound to a platform's
 //! ingest (Twitch, YouTube, Kick, Facebook, a custom server). H.264 and AAC in FLV tags over the
-//! RTMP chunk stream; HEVC in Enhanced RTMP's video tags (FourCC `hvc1`, announced in
-//! `connect`'s `fourCcList`); TLS 1.2/1.3 for `rtmps://` with the system-independent Mozilla
+//! RTMP chunk stream; HEVC and AV1 in Enhanced RTMP's video tags (FourCCs `hvc1` and
+//! `av01`, announced in `connect`'s `fourCcList`); TLS 1.2/1.3 for `rtmps://` with the system-independent Mozilla
 //! roots.
 //!
 //! **Several picture tracks in one stream** ([`RtmpSender::start_multitrack`]: renditions of one
@@ -346,6 +346,9 @@ pub enum RtmpVideo {
     Avc,
     /// HEVC in Enhanced RTMP's video tags (FourCC `hvc1`).
     Hevc,
+    /// AV1 in Enhanced RTMP's video tags (FourCC `av01`): the decoder configuration is the
+    /// `av1C` record, each picture one temporal unit's OBUs without the temporal delimiter.
+    Av1,
 }
 
 /// The FourCC Enhanced RTMP names a codec by.
@@ -353,6 +356,7 @@ fn fourcc(codec: RtmpVideo) -> &'static [u8; 4] {
     match codec {
         RtmpVideo::Avc => b"avc1",
         RtmpVideo::Hevc => b"hvc1",
+        RtmpVideo::Av1 => b"av01",
     }
 }
 
@@ -403,7 +407,8 @@ fn video_tag(codec: RtmpVideo, keyframe: bool, packet: u8, cts_ms: i32, payload:
             v
         }
     };
-    if packet == 1 || (codec == RtmpVideo::Avc && track.is_none()) {
+    // (AV1's coded frames carry no composition time: its pictures show in decode order)
+    if (packet == 1 && codec != RtmpVideo::Av1) || (codec == RtmpVideo::Avc && track.is_none()) {
         out.extend(&cts_ms.to_be_bytes()[1..]);
     }
     out.extend(payload);
@@ -734,8 +739,14 @@ impl RtmpSender {
         // each NAL with a 4-byte length; parameter sets and access unit delimiters travel in
         // the config or not at all (H.264: SPS, PPS, AUD; HEVC: VPS, SPS, PPS, AUD)
         let mut avcc = Vec::with_capacity(data.len() + 16);
-        for nal in split_nals(data, format) {
+        // (AV1: the temporal unit's OBUs as they are)
+        let nals = if codec == RtmpVideo::Av1 { Vec::new() } else { split_nals(data, format) };
+        if codec == RtmpVideo::Av1 {
+            avcc.extend(data);
+        }
+        for nal in nals {
             let leave = match codec {
+                RtmpVideo::Av1 => false,
                 RtmpVideo::Avc => matches!(nal.first().map(|b| b & 0x1F), Some(7..=9)),
                 RtmpVideo::Hevc => matches!(nal.first().map(|b| (b >> 1) & 0x3F), Some(32..=35)),
             };
@@ -844,6 +855,7 @@ impl RtmpSender {
             dropped: c.dropped.load(Ordering::Relaxed),
             error: c.error.lock().clone(),
             retry_in: c.retry_at.lock().map(|t| t.saturating_duration_since(std::time::Instant::now())),
+            ..Default::default()
         }
     }
 

@@ -10,13 +10,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures::SinkExt;
+use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use srt_tokio::SrtSocket;
+use srt_tokio::{SrtListener, SrtSocket};
 use tokio::sync::mpsc;
 
 use crate::ts::PACKET;
@@ -132,6 +132,9 @@ struct Counters {
     stop: AtomicBool,
     /// How long each picture's last datagram waited before the socket took it.
     send_times: Mutex<Vec<Duration>>,
+    /// A listener: its port is open, and how many players are connected.
+    listening: AtomicBool,
+    players: AtomicU32,
 }
 
 /// What the sender has done.
@@ -144,6 +147,20 @@ pub struct SenderStats {
     pub error: Option<String>,
     /// While away: how long until the next attempt (the reconnect backoff).
     pub retry_in: Option<Duration>,
+    /// A listener (see [`SrtSender::listen`]): its port is open.
+    pub listening: bool,
+    /// A listener: the players connected now.
+    pub players: u32,
+}
+
+/// Where a listening destination waits for players.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrtListenTarget {
+    /// The UDP port, on every network interface.
+    pub port: u16,
+    /// Players must use it, and the stream is encrypted (AES-128); empty: open to anyone.
+    pub passphrase: String,
+    pub latency: Duration,
 }
 
 /// Sends transport stream packets to the desktop. Dropping it closes the connection.
@@ -175,6 +192,34 @@ impl SrtSender {
                 }
             };
             rt.block_on(run(target, rx, c));
+        })?;
+        Ok(SrtSender {
+            tx,
+            counters,
+            pending: Vec::with_capacity(DATAGRAM),
+            unit: Vec::new(),
+            seen: 0,
+            waiting_key: true,
+        })
+    }
+
+    /// A listener: opens `target.port` and sends the same packets to every player that connects
+    /// in (the first and the ones after it). [`SrtSender::stats`] says `listening` once the port
+    /// is open and how many `players` are there; `connected` is whether there is one. A player
+    /// that joins starts at a keyframe.
+    pub fn listen(target: SrtListenTarget) -> std::io::Result<SrtSender> {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let counters = Arc::new(Counters::default());
+        let c = counters.clone();
+        std::thread::Builder::new().name("lightair-srt-listen".into()).spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    *c.error.lock() = Some(e.to_string());
+                    return;
+                }
+            };
+            rt.block_on(run_listen(target, rx, c));
         })?;
         Ok(SrtSender {
             tx,
@@ -293,6 +338,8 @@ impl SrtSender {
             dropped: c.dropped.load(Ordering::Relaxed),
             error: c.error.lock().clone(),
             retry_in: c.retry_at.lock().map(|t| t.saturating_duration_since(Instant::now())),
+            listening: c.listening.load(Ordering::Relaxed),
+            players: c.players.load(Ordering::Relaxed),
         }
     }
 
@@ -399,6 +446,104 @@ async fn run(target: SrtTarget, mut rx: mpsc::Receiver<(Bytes, Option<Instant>)>
         }
         c.connected.store(false, Ordering::Relaxed);
         tokio::time::sleep(wait(&mut backoff)).await;
+    }
+}
+
+/// A listening destination: binds the port (again, after a wait, if it can't), accepts players,
+/// and hands each datagram to every player's own queue (a slow player loses datagrams, the others
+/// don't wait for it).
+async fn run_listen(target: SrtListenTarget, mut rx: mpsc::Receiver<(Bytes, Option<Instant>)>, c: Arc<Counters>) {
+    let mut backoff = crate::backoff::Backoff::default();
+    while !c.stop.load(Ordering::Relaxed) {
+        let mut builder = SrtListener::builder()
+            .latency(target.latency)
+            .set(|o| o.sender.buffer_size = srt_tokio::options::ByteCount(SEND_BUFFER));
+        if !target.passphrase.is_empty() {
+            builder = builder.encryption(16, target.passphrase.clone());
+        }
+        let (mut listener, mut incoming) = match builder.bind(target.port).await {
+            Ok(l) => l,
+            Err(e) => {
+                *c.error.lock() = Some(format!("Couldn't open port {}: {e}", target.port));
+                let d = backoff.next(Instant::now());
+                *c.retry_at.lock() = Some(Instant::now() + d);
+                tokio::time::sleep(d).await;
+                continue;
+            }
+        };
+        *c.error.lock() = None;
+        *c.retry_at.lock() = None;
+        c.listening.store(true, Ordering::Relaxed);
+        tracing::debug!(port = target.port, "SRT listening");
+        let mut players: Vec<mpsc::Sender<Bytes>> = Vec::new();
+        let (gone_tx, mut gone_rx) = mpsc::unbounded_channel::<()>();
+        loop {
+            if c.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::select! {
+                request = incoming.incoming().next() => {
+                    let Some(request) = request else { break };
+                    let accepted = tokio::time::timeout(Duration::from_secs(3), request.accept(None)).await;
+                    let Ok(Ok(mut socket)) = accepted else { continue };
+                    let (ptx, mut prx) = mpsc::channel::<Bytes>(QUEUE);
+                    players.push(ptx);
+                    c.players.store(players.len() as u32, Ordering::Relaxed);
+                    c.connections.fetch_add(1, Ordering::Release);
+                    c.connected.store(true, Ordering::Relaxed);
+                    // the new player starts at a keyframe
+                    c.keyframe.store(true, Ordering::Relaxed);
+                    let gone = gone_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(datagram) = prx.recv().await {
+                            if socket.send((Instant::now(), datagram)).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = tokio::time::timeout(CLOSE_WAIT, socket.close_and_finish()).await;
+                        let _ = gone.send(());
+                    });
+                }
+                Some(()) = gone_rx.recv() => {}
+                got = tokio::time::timeout(Duration::from_millis(200), rx.recv()) => {
+                    match got {
+                        Ok(Some((datagram, frame_end))) => {
+                            let n = datagram.len() as u64;
+                            for p in &players {
+                                // (a player whose queue is full loses the datagram)
+                                let _ = p.try_send(datagram.clone());
+                            }
+                            if !players.is_empty() {
+                                c.sent_bytes.fetch_add(n, Ordering::Relaxed);
+                            }
+                            if let Some(queued) = frame_end {
+                                let mut times = c.send_times.lock();
+                                if times.len() < 1024 {
+                                    times.push(queued.elapsed());
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            players.clear();
+                            let _ = tokio::time::timeout(CLOSE_WAIT + target.latency, listener.close()).await;
+                            c.listening.store(false, Ordering::Relaxed);
+                            c.connected.store(false, Ordering::Relaxed);
+                            c.players.store(0, Ordering::Relaxed);
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            players.retain(|p| !p.is_closed());
+            c.players.store(players.len() as u32, Ordering::Relaxed);
+            c.connected.store(!players.is_empty(), Ordering::Relaxed);
+        }
+        players.clear();
+        listener.close().await;
+        c.listening.store(false, Ordering::Relaxed);
+        c.connected.store(false, Ordering::Relaxed);
+        c.players.store(0, Ordering::Relaxed);
     }
 }
 

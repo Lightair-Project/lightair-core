@@ -1748,6 +1748,49 @@ pub struct StreamOptions {
     /// encode, as usual.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enhanced: Option<EnhancedBroadcasting>,
+    /// A second server to switch to when this one stops (RTMP/RTMPS); `None`: no backup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<Backup>,
+    /// An SRT destination that waits for a player to connect in, instead of connecting out
+    /// (`srt://` servers); `None`: Lightair connects to the server (a caller).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub srt_listen: Option<SrtListen>,
+}
+
+/// A destination's backup stream (failover): a second connection kept ready beside the main
+/// one. Its stream key is kept in the credential store like the main one's (none saved: the
+/// main one's, which is what YouTube's backup address takes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Backup {
+    /// The backup's server address.
+    pub server: String,
+    /// How long the main stream may be down before the backup is used, seconds.
+    pub after_s: u32,
+    /// Go back to the main stream once it has been healthy for 30 seconds.
+    pub go_back: bool,
+}
+
+impl Default for Backup {
+    fn default() -> Self {
+        Self { server: String::new(), after_s: 10, go_back: true }
+    }
+}
+
+/// An SRT destination in listener mode: Lightair opens `port` and sends to the players that
+/// connect in. The passphrase (optional) is kept in the credential store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SrtListen {
+    pub port: u16,
+    /// How long players hold frames before showing them, milliseconds.
+    pub latency_ms: u32,
+}
+
+impl Default for SrtListen {
+    fn default() -> Self {
+        Self { port: 9000, latency_ms: 250 }
+    }
 }
 
 /// Enhanced Broadcasting on a destination (Twitch): what to ask its configuration service for.
@@ -1772,6 +1815,8 @@ impl Default for StreamOptions {
             delay: None,
             account_key: AccountKey::default(),
             enhanced: None,
+            backup: None,
+            srt_listen: None,
         }
     }
 }
