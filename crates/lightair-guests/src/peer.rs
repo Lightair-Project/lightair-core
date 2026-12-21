@@ -11,6 +11,10 @@
 //! guest's candidates are added as they come; a new offer on the same connection (an ICE
 //! restart, after either side's network changed) is answered without hanging up.
 //!
+//! The program goes back to a guest whose page asked for it as a video track of its own
+//! (`program`): one encode for every guest, each connection pacing and dropping what its guest's
+//! link can't carry, on a task apart from the sound's.
+//!
 //! Pictures are put together from RTP here (out-of-order packets reordered, lost ones asked for
 //! again by NACK, a new keyframe asked for when a picture can't be finished) and handed on as
 //! H.264 access units in Annex B, or VP8 frames decoded here (`vp8`); the sound is decoded to
@@ -37,10 +41,12 @@ use rtc::rtp::packetizer::Depacketizer;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
+use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::statistics::StatsSelector;
 use serde_json::{Value, json};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
@@ -94,6 +100,12 @@ pub(crate) struct State {
     pub stats: parking_lot::Mutex<CallStats>,
     /// When the connection first came up, and how long that took from the offer.
     pub connected_after: parking_lot::Mutex<Option<Duration>>,
+    /// The program goes back on this connection as video (its page asked for it).
+    pub video: AtomicBool,
+    /// What the guest's link carries for the program picture, as estimated (kbit/s).
+    pub video_kbps: AtomicU32,
+    /// Pictures were dropped before reaching the connection's sender (it was behind).
+    pub video_behind: AtomicBool,
 }
 
 /// What a connection tells its owner (the guests protocol's side of it), on the runtime's
@@ -136,6 +148,8 @@ impl Handle {
 pub(crate) struct PeerRef {
     pub state: Arc<State>,
     audio: tokio::sync::mpsc::Sender<Vec<f32>>,
+    /// The program's pictures, when the page asked for them.
+    video: Option<tokio::sync::mpsc::Sender<Arc<crate::program::Frame>>>,
     control: tokio::sync::mpsc::UnboundedSender<String>,
     pc: Arc<dyn PeerConnection>,
     ctx: Arc<Context>,
@@ -146,6 +160,22 @@ impl PeerRef {
     /// Interleaved stereo at 48 kHz for the guest to hear (dropped if the connection is behind).
     pub fn send_audio(&self, samples: Vec<f32>) {
         let _ = self.audio.try_send(samples);
+    }
+
+    /// A picture of the program, if this guest takes it (dropped when their sender is behind:
+    /// it starts again from a keyframe).
+    pub fn send_video(&self, frame: &Arc<crate::program::Frame>) {
+        if let Some(v) = &self.video
+            && self.state.connected.load(Ordering::Relaxed)
+            && v.try_send(frame.clone()).is_err()
+        {
+            self.state.video_behind.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the program goes back to this guest as video now.
+    pub fn takes_video(&self) -> bool {
+        self.video.is_some() && self.state.video.load(Ordering::Relaxed) && self.state.connected.load(Ordering::Relaxed)
     }
 
     /// A message for the page on the control channel (in order; held until the channel opens).
@@ -224,6 +254,8 @@ pub(crate) struct Context {
     pub events: Option<Events>,
     /// The local log of calls' routes, a line added when the call ends.
     pub log: Option<std::path::PathBuf>,
+    /// The program's pictures, shared by every guest (`None`: no program goes back as video).
+    pub program: Option<Arc<crate::program::Feed>>,
 }
 
 /// How long ICE may gather candidates before the answer goes without the rest.
@@ -251,17 +283,19 @@ fn opus_fmtp(offer: &str) -> String {
     line
 }
 
+/// H.264 at `profile` (its `profile-level-id`), packetization mode 1.
+fn h264_codec(profile: &str) -> RTCRtpCodec {
+    RTCRtpCodec {
+        mime_type: MIME_TYPE_H264.to_owned(),
+        clock_rate: 90_000,
+        channels: 0,
+        sdp_fmtp_line: format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile}"),
+        rtcp_feedback: vec![],
+    }
+}
+
 fn codecs(offer: &str) -> (Vec<RTCRtpCodecParameters>, RTCRtpCodecParameters) {
-    let h264 = |profile: &str, payload_type: u8| RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: MIME_TYPE_H264.to_owned(),
-            clock_rate: 90_000,
-            channels: 0,
-            sdp_fmtp_line: format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile}"),
-            rtcp_feedback: vec![],
-        },
-        payload_type,
-    };
+    let h264 = |profile: &str, payload_type: u8| RTCRtpCodecParameters { rtp_codec: h264_codec(profile), payload_type };
     // every browser sends constrained baseline; main and high where it has them; VP8 after
     // H.264 (decoded in software), for browsers without H.264
     let vp8 = RTCRtpCodecParameters {
@@ -503,6 +537,40 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
         .map_err(e)?,
     );
     let sender = pc.add_track(Arc::clone(&back) as Arc<dyn TrackLocal>).await.map_err(e)?;
+    // the program as video, sent only (the page's `recvonly` section takes it)
+    let program = match &ctx.program {
+        Some(feed) if crate::program::asked_for(&offer) => {
+            let ssrc = random_u32() | 1;
+            let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+                "lightair".into(),
+                "lightair-program".into(),
+                "lightair-program".into(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() },
+                    codec: h264_codec("42e01f"),
+                    ..Default::default()
+                }],
+            )));
+            let init = RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Sendonly,
+                streams: vec![],
+                send_encodings: vec![],
+            };
+            let made = pc.add_transceiver_from_track(Arc::clone(&track) as Arc<dyn TrackLocal>, Some(init)).await;
+            match made {
+                Ok(t) => match t.sender().await {
+                    Ok(Some(sender)) => Some((crate::program::Out { track, sender, ssrc }, feed.clone())),
+                    _ => None,
+                },
+                Err(err) => {
+                    tracing::info!(%err, "guests: the program can't go back as video on this call");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let offer = RTCSessionDescription::offer(offer).map_err(e)?;
     if let Err(err) = pc.set_remote_description(offer).await {
         let _ = pc.close().await;
@@ -562,7 +630,14 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     let link = Link { pc: pc.clone(), back, sender, ssrc, payload_type };
     let (s, c) = (state.clone(), ctx.clone());
     tokio::spawn(async move { run(link, audio_rx, stop_rx, s, c, port).await });
-    let peer = PeerRef { state, audio: audio_tx, control: control_tx, pc, ctx, port };
+    // the program's pictures on a task of their own, never in the sound's way
+    let video = program.map(|(out, feed)| {
+        let (tx, rx) = tokio::sync::mpsc::channel(crate::program::QUEUED);
+        state.video.store(true, Ordering::Relaxed);
+        tokio::spawn(crate::program::send(out, rx, state.clone(), feed));
+        tx
+    });
+    let peer = PeerRef { state, audio: audio_tx, video, control: control_tx, pc, ctx, port };
     Ok((sdp, Handle { peer, _stop: stop_tx }))
 }
 
@@ -1065,7 +1140,7 @@ fn has_idr(unit: &[u8]) -> bool {
     false
 }
 
-fn random_u32() -> u32 {
+pub(crate) fn random_u32() -> u32 {
     let mut b = [0u8; 4];
     let _ = getrandom::fill(&mut b);
     u32::from_le_bytes(b)

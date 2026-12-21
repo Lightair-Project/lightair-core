@@ -7,7 +7,6 @@
 //! | `POST /join/<link>/knock` `{"name", "session"?}` | Joins the lobby: a session secret back (`409`: someone else is on this link) |
 //! | `GET /join/<link>/state` | The lobby: `waiting`, `admitted` or `declined` |
 //! | `POST /join/<link>/offer` (SDP) | Once admitted: the WebRTC answer (`201`, SDP) |
-//! | `GET /join/<link>/program` | Once connected: the program picture (JPEG; `204` while there's none) |
 //! | `POST /join/<link>/leave` | Leaves |
 //!
 //! Every request after the knock carries the session in `X-Lightair-Session`. An unknown,
@@ -487,6 +486,7 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
                 udp_port: if port == 0 { 0 } else { port.saturating_add(1 + slot as u16) },
                 router: inner.router(),
                 log: inner.route_log_file(),
+                program: None,
                 changed: Arc::new(move || {
                     if let Some(i) = weak.upgrade() {
                         mark_connected(&i, &k);
@@ -514,20 +514,6 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
                     tracing::info!(%e, "guests: a guest's offer couldn't be answered");
                     Answer::bare(400)
                 }
-            }
-        }
-        ("GET", "program") => {
-            let Some(g) = inv.guest.as_mut().filter(|g| ours(g)) else { return Answer::bare(404) };
-            g.seen = now;
-            let live = g.admitted && g.peer.as_ref().is_some_and(|p| p.state.connected.load(Ordering::Relaxed));
-            drop(state);
-            if !live {
-                return Answer::bare(403);
-            }
-            inner.picture_wanted.store(inner.now_ms().max(1), Ordering::Relaxed);
-            match inner.picture.lock().clone() {
-                Some(jpeg) => Answer { status: 200, kind: "image/jpeg", body: jpeg.to_vec(), extra: String::new() },
-                None => Answer::bare(204),
             }
         }
         ("POST", "leave") => {

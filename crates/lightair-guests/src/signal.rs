@@ -308,7 +308,7 @@ fn admit_with(inner: &Arc<Inner>, key: &str, ice: Vec<peer::IceServer>) {
         "ice": ice.iter().map(peer::IceServer::to_json).collect::<Vec<_>>(),
         "policy": if hide { "relay" } else { "all" },
         "preset": preset.label(),
-        "returnVideo": false,
+        "returnVideo": inner.config.return_video,
         "echo": echo.to_json(),
     }));
 }
@@ -400,6 +400,8 @@ fn offer(inner: &Arc<Inner>, key: &str, gid: &str, msg: &Value) {
         router: inner.router(),
         log: inner.route_log_file(),
         events: Some(events),
+        // the program as video when the page asked for it (its offer says)
+        program: inner.config.return_video.then(|| inner.program.clone()),
     };
     inner.runtime().spawn(async move {
         let made = peer::answer(sdp, ctx).await;
