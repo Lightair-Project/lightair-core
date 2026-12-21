@@ -381,7 +381,9 @@ impl Media {
                 out.push(m);
             }
         }
-        for stem in stems {
+        // a guest's sound as heard on the call, when their own voice is in the take: kept aside
+        let aside = crate::guests::call_sounds_aside(folder, &studio_take);
+        for stem in stems.into_iter().filter(|s| !aside.contains(s)) {
             if let Ok(mut m) = Media::from_file(&stem) {
                 m.name = crate::export::studio_take_track_name(&studio_take, &stem);
                 out.push(m);
@@ -397,8 +399,13 @@ impl Media {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        // (and a guest's sound as heard on the call, when their own voice is in the take)
+        let calls = crate::guests::call_sounds_aside(folder, &take)
+            .into_iter()
+            .map(|f| (f.clone(), format!("{} (on the call)", crate::export::studio_take_track_name(&take, &f))));
         crate::export::raw_extra_sounds(&take, folder)
             .into_iter()
+            .chain(calls)
             .filter_map(|(file, name)| {
                 let mut m = Media::from_file(&file).ok()?;
                 m.name = name;
@@ -1719,6 +1726,11 @@ impl Track {
         }
     }
 
+    /// A remote guest's own track (`crate::guests`): their picture's is never the main track.
+    pub fn is_guests(&self) -> bool {
+        self.extra.contains_key("guest")
+    }
+
     /// Whether `start..end` is free on this track (ignoring `except`).
     pub fn free(&self, start: u64, end: u64, except: Option<Id>) -> bool {
         self.clips.iter().filter(|c| Some(c.id) != except).all(|c| end <= c.start_ms || start >= c.end_ms())
@@ -2466,7 +2478,9 @@ impl Sequence {
         }
         // the bottom-most free video track (the main one), the top-most free audio track
         let found = match kind {
-            TrackKind::Video => self.tracks.iter().rposition(|t| t.kind == kind && t.free(start, end, None)),
+            TrackKind::Video => {
+                self.tracks.iter().rposition(|t| t.kind == kind && !t.is_guests() && t.free(start, end, None))
+            }
             TrackKind::Audio => self.tracks.iter().position(|t| t.kind == kind && t.free(start, end, None)),
         };
         if let Some(i) = found {
@@ -2537,7 +2551,8 @@ impl Sequence {
 
     /// The main track: the bottom video track (where the magnet keeps clips end to end).
     pub fn main_track(&self) -> Option<usize> {
-        self.tracks.iter().rposition(|t| t.kind == TrackKind::Video)
+        // (a remote guest's own picture track, under the take's, is never the main one)
+        self.tracks.iter().rposition(|t| t.kind == TrackKind::Video && !t.is_guests())
     }
 
     /// Track `t`'s clips end to end from the start, in their order (the magnet).
@@ -3109,6 +3124,11 @@ impl SeqMut<'_> {
         track: Option<usize>,
         look_dir: Option<&Path>,
     ) -> Vec<Id> {
+        // a raw recording's guests' files: each at its own time, on tracks of their own
+        // (crate::guests), after the take's own parts
+        let take = parts.iter().any(|p| p.media.as_ref().is_some_and(|m| m.studio_take.is_some()));
+        let (guests, parts): (Vec<Part>, Vec<Part>) =
+            parts.into_iter().partition(|p| take && p.media.as_ref().is_some_and(|m| m.guest().is_some()));
         let len = parts.iter().filter_map(|p| p.media.as_ref()).map(|m| m.duration_ms).max().unwrap_or(5_000);
         let mut start: Option<u64> = None;
         let mut pictures = 0;
@@ -3170,6 +3190,11 @@ impl SeqMut<'_> {
                     }
                 }
             }
+        }
+        if !guests.is_empty() {
+            let from = start.unwrap_or(at.unwrap_or(0));
+            let host = placed_all.clone();
+            placed_all.extend(self.place_guests(guests, from, &host));
         }
         // a studio_take's camera recordings are its camera (the layouts track arranges them)
         self.mark_take_cameras(&placed_all);
@@ -3315,7 +3340,7 @@ impl SeqMut<'_> {
     pub fn append(&mut self, media: Id) -> Option<Id> {
         let kind = Sequence::kind_for(self.media(media)?);
         let t = match kind {
-            TrackKind::Video => self.tracks.iter().rposition(|t| t.kind == kind),
+            TrackKind::Video => self.main_track(),
             TrackKind::Audio => self.tracks.iter().position(|t| t.kind == kind),
         };
         let end = t.and_then(|t| self.tracks[t].clips.last().map(Clip::end_ms)).unwrap_or(0);

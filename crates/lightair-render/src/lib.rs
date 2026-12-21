@@ -33,6 +33,7 @@ pub mod frames;
 pub mod fx;
 pub mod generate;
 pub mod grade;
+pub mod guests;
 pub mod highlight;
 pub mod keycaps;
 pub mod keys;
