@@ -2479,3 +2479,14 @@ fn a_compare_held_as_the_app_leaves_is_let_go() {
     assert_eq!(*session.hot().preview_bypass.lock(), None, "let go when the app left");
     session.close();
 }
+
+#[test]
+fn lives_background_forms_leave_out_the_editors_refine_edges() {
+    for kind in crate::background::KINDS {
+        let d = lightair_model::catalog::def(kind).unwrap();
+        let form = crate::effects::controls_json(d);
+        let keys: Vec<&str> = form.as_array().unwrap().iter().filter_map(|c| c["key"].as_str()).collect();
+        assert!(!keys.contains(&"bg_refine"), "{kind}: {keys:?}");
+        assert!(keys.contains(&"bg_quality"), "{kind}: its own settings are there: {keys:?}");
+    }
+}

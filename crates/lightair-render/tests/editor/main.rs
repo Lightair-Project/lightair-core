@@ -5,6 +5,7 @@
 //! backend of its own (`backend.rs`): no files. Picture tests skip themselves without a GPU.
 
 mod backend;
+mod background;
 
 mod canvases;
 mod compounds;
