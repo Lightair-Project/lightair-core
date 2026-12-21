@@ -2148,13 +2148,31 @@ impl SequenceRenderer {
         let own = (oc.0 - od.0 / 2.0, oc.1 - od.1 / 2.0, od.0, od.1);
         // the bubble's corners are the camera clip's own (Compose tab; none set: a circle)
         let round = if clip.radius > 0.0 { clip.radius } else { 0.5 };
-        let mut arr = l.arrange_with((fw, fh), aspect, round);
+        // which camera it is (A first), of how many
+        let cameras = self.seq.cameras();
+        let me = cameras.iter().position(|m| *m == clip.media).unwrap_or(0);
+        let n = cameras.len().max(1);
+        let arrange = |l: &crate::edit::CamLayout, at: u64| {
+            let custom = l.custom.and_then(|id| self.seq.custom_layout(id));
+            l.arrange_at((fw, fh), aspect, round, n, at, custom)
+        };
+        let mut arr = arrange(l, t);
         let k = l.arrived(t);
         if k < 1.0
             && let Some(prev) = i.checked_sub(1).map(|p| &layouts[p]).filter(|p| p.end_ms == l.start_ms)
         {
-            arr = crate::edit::mix_arranged(&prev.arrange_with((fw, fh), aspect, round), &arr, k, own);
+            arr = crate::edit::mix_arranged(&arrange(prev, l.start_ms.saturating_sub(1)), &arr, k, own);
         }
+        // following the speaker: a change of who's talking glides too
+        if let Some(f) = &l.follow
+            && let Some(cut) = f.cuts.iter().rev().find(|c| c.0 <= t && c.0 > l.start_ms)
+        {
+            let k = crate::edit::ease(((t - cut.0) as f32 / l.move_ms.max(1) as f32).clamp(0.0, 1.0), l.ease);
+            if k < 1.0 {
+                arr = crate::edit::mix_arranged(&arrange(l, cut.0.saturating_sub(1)), &arr, k, own);
+            }
+        }
+        let place = arr.camera(me);
         let tr = clip.transform_at(t);
         let mut c = clip.clone();
         // its own moves and crop give way to the layout's
@@ -2164,7 +2182,7 @@ impl SequenceRenderer {
         }
         let centre = |(x, y, w, h): crate::edit::Rect| (x + w / 2.0 - fw / 2.0, y + h / 2.0 - fh / 2.0);
         if camera {
-            let (_, _, w, h) = arr.camera;
+            let (_, _, w, h) = place.rect;
             // its picture covers the box: cut to the box's shape, as large as it needs
             let a = media.width.max(1) as f32 / media.height.max(1) as f32;
             let (_, _, bw, bh) = fit(a, 0.0, 0.0, fw, fh);
@@ -2176,7 +2194,7 @@ impl SequenceRenderer {
                 let f = a / ta;
                 ((0.0, (1.0 - f) / 2.0, 0.0, (1.0 - f) / 2.0), h / (bh * f).max(1e-3))
             };
-            let (x, y) = centre(arr.camera);
+            let (x, y) = centre(place.rect);
             c.crop = crop;
             // the layout places it; the clip's own transform (Compose tab, its keys) goes on top,
             // as a move, a scale and a turn from there
@@ -2185,12 +2203,23 @@ impl SequenceRenderer {
                 y: y + tr.y,
                 scale: scale * tr.scale,
                 rotation: tr.rotation,
-                opacity: tr.opacity * arr.camera_opacity,
+                opacity: tr.opacity * place.opacity,
             };
-            c.radius = arr.radius;
+            c.radius = place.radius;
             c.frame = None;
+            if place.border.is_some() {
+                c.border = place.border;
+            }
         } else {
-            let b = arr.screen?;
+            // a layout of cameras alone: the screen stays where it is, fading out
+            let Some(b) = arr.screen else {
+                if arr.screen_shown >= 0.999 {
+                    return None;
+                }
+                let mut c = clip.clone();
+                c.transform.opacity *= arr.screen_shown;
+                return Some(c);
+            };
             // a take's screen in a box: cut to its card, its corners the card's
             let ((cl, ct, cr, cb), radius) = self.take_card(media).unwrap_or(((0.0, 0.0, 0.0, 0.0), 0.0));
             let k = arr.boxed;
@@ -2199,13 +2228,36 @@ impl SequenceRenderer {
             // its picture fitted inside the box, keeping its shape
             let (_, _, w, _) = fit(drawn.0 / drawn.1.max(1e-3), b.0, b.1, b.2, b.3);
             let (x, y) = centre(b);
-            c.transform = crate::sequence::Transform { x, y, scale: tr.scale * w / drawn.0.max(1e-3), ..tr };
+            c.transform = crate::sequence::Transform {
+                x,
+                y,
+                scale: tr.scale * w / drawn.0.max(1e-3),
+                opacity: tr.opacity * arr.screen_shown,
+                ..tr
+            };
             if k > 0.0 {
                 c.crop = crop;
                 c.radius = c.radius.max(radius * k);
             }
         }
         Some(c)
+    }
+
+    /// How large camera `media` is shown by the layouts track at `t` (its box's area; 0 unseen).
+    fn camera_area(&self, media: Id, t: u64) -> Option<f32> {
+        let layouts = &self.seq.layouts;
+        let i = layouts
+            .iter()
+            .position(|l| l.start_ms <= t && t < l.end_ms)
+            .or_else(|| layouts.iter().rposition(|l| l.end_ms <= t))?;
+        let l = &layouts[i];
+        let cameras = self.seq.cameras();
+        let me = cameras.iter().position(|m| *m == media)?;
+        let custom = l.custom.and_then(|id| self.seq.custom_layout(id));
+        let size = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        let a = l.arrange_at(size, self.screen_aspect_at(t), 0.5, cameras.len().max(1), t, custom);
+        let s = a.camera(me);
+        Some(if s.opacity > 0.001 { s.rect.2 * s.rect.3 } else { 0.0 })
     }
 
     /// Whether the take's camera gets smaller while the zoom track zooms in at `t` (the look of
@@ -2359,6 +2411,24 @@ impl SequenceRenderer {
             .rev()
             .map(|(i, tr)| (i, tr.clips.clone()))
             .collect();
+        // the layouts track: a camera shown larger is drawn first, so smaller ones sit over it
+        // (a bubble over a full frame, whatever the tracks' order)
+        let mut tracks = tracks;
+        if !self.seq.layouts.is_empty() {
+            let area = |clips: &Vec<Clip>| {
+                clips
+                    .iter()
+                    .find(|c| c.start_ms <= t && t < c.end_ms() && c.role == Some(TakeRole::Camera))
+                    .and_then(|c| self.camera_area(c.media, t))
+            };
+            let at: Vec<usize> = (0..tracks.len()).filter(|i| area(&tracks[*i].1).is_some()).collect();
+            let mut by: Vec<(f32, (usize, Vec<Clip>))> =
+                at.iter().map(|i| (area(&tracks[*i].1).unwrap_or(0.0), tracks[*i].clone())).collect();
+            by.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (slot, (_, e)) in at.iter().zip(by) {
+                tracks[*slot] = e;
+            }
+        }
         let mut pics: Vec<Pic> = Vec::new();
         // the main track's first picture (what a blurred background is made of)
         let mut main_pic: Option<usize> = None;

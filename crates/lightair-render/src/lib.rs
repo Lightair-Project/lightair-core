@@ -65,6 +65,7 @@ pub mod sequence;
 pub mod shapes;
 pub mod sound;
 pub mod speech;
+pub mod speaker;
 pub mod speedup;
 pub mod splice;
 pub mod stabilise;

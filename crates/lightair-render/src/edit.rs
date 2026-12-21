@@ -166,25 +166,53 @@ impl Default for ZoomFeel {
 }
 
 /// What a stretch of the layouts track shows (`Sequence::layouts`): the layouts Live's screen
-/// recording scenes have (`lightair_model::screen_layouts`), and the camera standing in a corner.
+/// recording scenes have (`lightair_model::screen_layouts`), the camera standing in a corner, the
+/// layouts made for several cameras (docs/plans/camera-layouts-track.md, multi-camera), and one
+/// of the project's own ([`CustomLayout`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutKind {
-    /// The screen alone (the camera hidden).
+    /// The screen alone (the cameras hidden).
     Screen,
-    /// The camera in a bubble in a corner, over the screen.
+    /// A camera in a bubble in a corner, over the screen.
     Bubble,
-    /// The screen and the camera side by side.
+    /// The screen and a camera side by side.
     SideBySide,
-    /// The camera across the whole frame.
+    /// A camera across the whole frame.
     Camera,
-    /// The camera standing in a corner, its background keyed out (its clip's key).
+    /// A camera standing in a corner, its background keyed out (its clip's key).
     Cutout,
+    /// Two cameras in bubbles, one in each bottom corner, over the screen.
+    TwoBubbles,
+    /// Two cameras side by side, no screen.
+    Duo,
+    /// The screen large, two cameras stacked beside it.
+    DuoScreen,
+    /// A camera across the frame, another in a bubble over it.
+    Pip,
+    /// Three or four cameras in a grid (three: the screen in the fourth cell).
+    Grid,
+    /// Every camera in one line.
+    Row,
+    /// One of the project's own layouts ([`CamLayout::custom`]).
+    Yours,
 }
 
 impl LayoutKind {
-    pub const ALL: [LayoutKind; 5] =
-        [LayoutKind::Screen, LayoutKind::Bubble, LayoutKind::SideBySide, LayoutKind::Camera, LayoutKind::Cutout];
+    pub const ALL: [LayoutKind; 12] = [
+        LayoutKind::Screen,
+        LayoutKind::Bubble,
+        LayoutKind::TwoBubbles,
+        LayoutKind::SideBySide,
+        LayoutKind::Duo,
+        LayoutKind::DuoScreen,
+        LayoutKind::Camera,
+        LayoutKind::Pip,
+        LayoutKind::Grid,
+        LayoutKind::Row,
+        LayoutKind::Cutout,
+        LayoutKind::Yours,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -193,8 +221,48 @@ impl LayoutKind {
             LayoutKind::SideBySide => "Side by side",
             LayoutKind::Camera => "Camera",
             LayoutKind::Cutout => "Cutout",
+            LayoutKind::TwoBubbles => "Two bubbles",
+            LayoutKind::Duo => "Duo",
+            LayoutKind::DuoScreen => "Duo + screen",
+            LayoutKind::Pip => "Picture in picture",
+            LayoutKind::Grid => "Grid",
+            LayoutKind::Row => "Row",
+            LayoutKind::Yours => "Yours",
         }
     }
+
+    /// How many cameras it needs before it's offered.
+    pub fn needs(self) -> usize {
+        match self {
+            LayoutKind::Screen | LayoutKind::Yours => 0,
+            LayoutKind::Bubble | LayoutKind::SideBySide | LayoutKind::Camera | LayoutKind::Cutout => 1,
+            LayoutKind::TwoBubbles | LayoutKind::Duo | LayoutKind::DuoScreen | LayoutKind::Pip | LayoutKind::Row => 2,
+            LayoutKind::Grid => 3,
+        }
+    }
+
+    /// Its places for cameras, by name, with `cameras` cameras in the canvas (a custom layout's
+    /// are its own: [`CustomLayout::places`]).
+    pub fn places(self, cameras: usize) -> Vec<String> {
+        let named = |n: &[&str]| n.iter().map(|s| s.to_string()).collect();
+        match self {
+            LayoutKind::Screen | LayoutKind::Yours => Vec::new(),
+            LayoutKind::Bubble => named(&["Bubble"]),
+            LayoutKind::SideBySide => named(&["Beside"]),
+            LayoutKind::Camera => named(&["Full"]),
+            LayoutKind::Cutout => named(&["Corner"]),
+            LayoutKind::TwoBubbles | LayoutKind::Duo => named(&["Left", "Right"]),
+            LayoutKind::DuoScreen => named(&["Top", "Bottom"]),
+            LayoutKind::Pip => named(&["Full", "Bubble"]),
+            LayoutKind::Grid => (1..=cameras.clamp(3, 4)).map(|i| i.to_string()).collect(),
+            LayoutKind::Row => (1..=cameras.max(2)).map(|i| i.to_string()).collect(),
+        }
+    }
+}
+
+/// A camera's letter: A for the first, B for the second…
+pub fn camera_letter(i: usize) -> char {
+    (b'A' + (i.min(25)) as u8) as char
 }
 
 /// A corner of the frame.
@@ -207,7 +275,7 @@ pub enum Corner {
     BottomRight,
 }
 
-/// How a layout places the camera and the screen. Fractions are of the frame's height.
+/// How a layout places the cameras and the screen. Fractions are of the frame's height.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CamStyle {
@@ -227,21 +295,34 @@ pub struct CamStyle {
 
 impl Default for CamStyle {
     fn default() -> Self {
-        CamStyle {
-            corner: Corner::BottomRight,
-            size: 0.22,
-            margin: 0.04,
-            camera_left: false,
-            split: 0.62,
-            gap: 0.03,
-        }
+        CamStyle { corner: Corner::BottomRight, size: 0.22, margin: 0.04, camera_left: false, split: 0.62, gap: 0.03 }
     }
 }
 
-/// One stretch of the layouts track (timeline time): from `start_ms` to `end_ms` the take's
-/// camera and screen are arranged as `kind`. Arriving from a stretch that ends where it starts,
+/// Follow the speaker on a stretch: its first place shows whoever is talking, worked out from
+/// each camera's own sound track ([`crate::speaker::follow`]), as cuts made when it's turned on.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Follow {
+    /// Each camera's sound track (by camera, A first): the track whose level says it talks.
+    #[serde(default)]
+    pub mics: Vec<lightair_model::Id>,
+    /// Who's on from when (timeline ms, camera), in order; before the first, the first.
+    #[serde(default)]
+    pub cuts: Vec<(u64, u8)>,
+}
+
+impl Follow {
+    /// The camera talking at `t`.
+    pub fn at(&self, t: u64) -> Option<u8> {
+        let i = self.cuts.partition_point(|c| c.0 <= t);
+        self.cuts.get(i.saturating_sub(1)).map(|c| c.1)
+    }
+}
+
+/// One stretch of the layouts track (timeline time): from `start_ms` to `end_ms` the canvas's
+/// cameras and screen are arranged as `kind`. Arriving from a stretch that ends where it starts,
 /// they glide from that arrangement over `move_ms`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CamLayout {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -254,6 +335,15 @@ pub struct CamLayout {
     /// 0 a smooth glide, 1 a small overshoot that settles.
     #[serde(default)]
     pub ease: i64,
+    /// Which camera each place shows (A is 0); places past its end show the cameras in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cams: Vec<u8>,
+    /// Its first place follows whoever talks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
+    /// [`LayoutKind::Yours`]: which of the project's layouts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<lightair_model::Id>,
 }
 
 fn move_in() -> u64 {
@@ -263,75 +353,339 @@ fn move_in() -> u64 {
 /// A box on the frame (x, y, w, h), in the frame's pixels.
 pub type Rect = (f32, f32, f32, f32);
 
-/// Where a layout puts the camera and the screen on a frame.
+/// One camera's place on the frame: its box (its picture covers it, cut to its shape), its
+/// corners' radius (a fraction of the box's short side: 0.5 a circle on a square), how much it
+/// shows, and a border (colour, width in px).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Arranged {
-    /// The camera's box (its picture covers it, cut to its shape).
-    pub camera: Rect,
-    /// Its corners' radius, as a fraction of the box's short side (0.5: a circle on a square).
+pub struct Slot {
+    pub rect: Rect,
     pub radius: f32,
-    pub camera_opacity: f32,
+    pub opacity: f32,
+    pub border: Option<(u32, f32)>,
+}
+
+/// Where a layout puts the cameras and the screen on a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arranged {
+    /// By camera (A first): where each is; a camera the layout doesn't show is in its `rest`
+    /// box, unseen.
+    pub cameras: Vec<Slot>,
     /// The screen's box (its picture fitted inside, keeping its shape); `None`: where its clip
     /// puts it.
     pub screen: Option<Rect>,
     /// How far the screen is in a box of its own (0..1): a take's screen is then cut to its
     /// card (the backdrop around it left out).
     pub boxed: f32,
+    /// How much of the screen shows (0: a layout of cameras alone, the screen faded out).
+    pub screen_shown: f32,
+}
+
+impl Arranged {
+    /// Camera `i`'s place (unseen, in a corner, when there's none).
+    pub fn camera(&self, i: usize) -> Slot {
+        self.cameras.get(i).copied().unwrap_or(Slot {
+            rect: (0.0, 0.0, 1.0, 1.0),
+            radius: 0.5,
+            opacity: 0.0,
+            border: None,
+        })
+    }
+}
+
+/// A slot of a layout of your own: what it shows and where (fractions of the frame).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomSlot {
+    pub shows: SlotShows,
+    /// x, y, width, height as fractions of the frame.
+    pub rect: (f32, f32, f32, f32),
+    #[serde(default)]
+    pub shape: SlotShape,
+    /// A border (colour 0xRRGGBB, width as a fraction of the frame's height).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<(u32, f32)>,
+    /// 0 none, 1 soft, 2 strong.
+    #[serde(default)]
+    pub shadow: u8,
+    /// The picture fitted inside the slot (true) or covering it (false).
+    #[serde(default)]
+    pub fit: bool,
+}
+
+/// What a slot of your own layout shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotShows {
+    Screen,
+    /// Camera A is 0.
+    Camera(u8),
+    /// Whoever Follow the speaker picks (else camera A).
+    Speaker,
+    /// A picture file.
+    Picture(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotShape {
+    Square,
+    #[default]
+    Rounded,
+    Circle,
+}
+
+/// A layout of your own, made in the Layout maker: its slots for each shape of frame it has
+/// been set out for ("16:9", "9:16", "1:1"); a frame of another shape uses the nearest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomLayout {
+    pub id: lightair_model::Id,
+    pub name: String,
+    pub ratios: Vec<(String, Vec<CustomSlot>)>,
+}
+
+impl CustomLayout {
+    /// The slots for a frame of `aspect` (w/h): the set out for the nearest shape.
+    pub fn slots(&self, aspect: f32) -> &[CustomSlot] {
+        let ratio = |r: &str| {
+            let mut p = r.split(':').filter_map(|n| n.trim().parse::<f32>().ok());
+            match (p.next(), p.next()) {
+                (Some(a), Some(b)) if b > 0.0 => a / b,
+                _ => 16.0 / 9.0,
+            }
+        };
+        self.ratios
+            .iter()
+            .min_by(|a, b| (ratio(&a.0).ln() - aspect.ln()).abs().total_cmp(&(ratio(&b.0).ln() - aspect.ln()).abs()))
+            .map_or(&[][..], |r| &r.1[..])
+    }
+
+    /// Its places for cameras (its Camera and Speaker slots), by name.
+    pub fn places(&self, aspect: f32) -> Vec<String> {
+        self.slots(aspect)
+            .iter()
+            .filter_map(|s| match &s.shows {
+                SlotShows::Camera(i) => Some(format!("Camera {}", camera_letter(*i as usize))),
+                SlotShows::Speaker => Some("Speaker".to_string()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl CamLayout {
     /// A new stretch of `kind` with the default style and move.
     pub fn new(start_ms: u64, end_ms: u64, kind: LayoutKind) -> CamLayout {
-        CamLayout { start_ms, end_ms, kind, style: CamStyle::default(), move_ms: move_in(), ease: 0 }
+        CamLayout {
+            start_ms,
+            end_ms,
+            kind,
+            style: CamStyle::default(),
+            move_ms: move_in(),
+            ease: 0,
+            cams: Vec::new(),
+            follow: None,
+            custom: None,
+        }
     }
 
-    /// Where it puts the camera and the screen on a `frame` (w, h) for a screen of `aspect`
-    /// (w/h), a bubble round (its corners the camera clip's own: [`CamLayout::arrange_with`]).
+    /// Which camera each place shows at `t`, with `cameras` cameras and `places` places: the
+    /// chosen ones (one camera in one place only), the first place the speaker's when it
+    /// follows, the rest in order.
+    pub fn assignment(&self, t: u64, cameras: usize, places: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::with_capacity(places);
+        let speaker = self.follow.as_ref().and_then(|f| f.at(t)).map(|c| c as usize).filter(|c| *c < cameras);
+        for p in 0..places {
+            let want = if p == 0 && speaker.is_some() { speaker } else { self.cams.get(p).map(|c| *c as usize) };
+            let pick =
+                want.filter(|c| *c < cameras && !out.contains(c)).or_else(|| (0..cameras).find(|c| !out.contains(c)));
+            match pick {
+                Some(c) => out.push(c),
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Where it puts the cameras and the screen on a `frame` (w, h) for a screen of `aspect`
+    /// (w/h), with one camera, a bubble round.
     pub fn arrange(&self, frame: (f32, f32), aspect: f32) -> Arranged {
-        self.arrange_with(frame, aspect, 0.5)
+        self.arrange_at(frame, aspect, 0.5, 1, self.start_ms, None)
     }
 
-    /// As [`CamLayout::arrange`], the bubble's corners `bubble_radius` (a fraction of its side:
-    /// 0.5 a circle), the camera clip's own.
-    pub fn arrange_with(&self, frame: (f32, f32), aspect: f32, bubble_radius: f32) -> Arranged {
+    /// Where it puts `cameras` cameras and the screen on a `frame` (w, h) at `t` (whoever's
+    /// talking when it follows), for a screen of `aspect` (w/h); a bubble's corners
+    /// `bubble_radius` (a fraction of its side: 0.5 a circle); `custom`: the layout of your own
+    /// it names.
+    pub fn arrange_at(
+        &self,
+        frame: (f32, f32),
+        aspect: f32,
+        bubble_radius: f32,
+        cameras: usize,
+        t: u64,
+        custom: Option<&CustomLayout>,
+    ) -> Arranged {
         let (w, h) = frame;
         let s = &self.style;
         let fit = |aspect: f32, (x, y, bw, bh): Rect| -> Rect {
             let (fw, fh) = if bw / bh.max(1e-3) > aspect { (bh * aspect, bh) } else { (bw, bw / aspect.max(1e-3)) };
             (x + (bw - fw) / 2.0, y + (bh - fh) / 2.0, fw, fh)
         };
-        let corner = |bw: f32, bh: f32, margin: f32| -> Rect {
-            let left = matches!(s.corner, Corner::TopLeft | Corner::BottomLeft);
-            let top = matches!(s.corner, Corner::TopLeft | Corner::TopRight);
+        let in_corner = |corner: Corner, bw: f32, bh: f32, margin: f32| -> Rect {
+            let left = matches!(corner, Corner::TopLeft | Corner::BottomLeft);
+            let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
             (if left { margin } else { w - margin - bw }, if top { margin } else { h - margin - bh }, bw, bh)
         };
+        let mirror = |c: Corner| match c {
+            Corner::TopLeft => Corner::TopRight,
+            Corner::TopRight => Corner::TopLeft,
+            Corner::BottomLeft => Corner::BottomRight,
+            Corner::BottomRight => Corner::BottomLeft,
+        };
         let d = (s.size.clamp(0.05, 0.6) * h).max(1.0);
-        let bubble = corner(d, d, s.margin.clamp(0.0, 0.3) * h);
-        let bubble_radius = bubble_radius.clamp(0.0, 0.5);
-        let (camera, radius, camera_opacity, screen) = match self.kind {
-            LayoutKind::Screen => (bubble, bubble_radius, 0.0, None),
-            LayoutKind::Bubble => (bubble, bubble_radius, 1.0, None),
+        let m = s.margin.clamp(0.0, 0.3) * h;
+        let g = s.gap.clamp(0.0, 0.2) * h;
+        let br = bubble_radius.clamp(0.0, 0.5);
+        let bubble = in_corner(s.corner, d, d, m);
+        let slot = |rect: Rect, radius: f32| Slot { rect, radius, opacity: 1.0, border: None };
+        // the places (in order) and the screen
+        let (places, screen): (Vec<Slot>, Option<Rect>) = match self.kind {
+            LayoutKind::Screen => (Vec::new(), None),
+            LayoutKind::Bubble => (vec![slot(bubble, br)], None),
             LayoutKind::SideBySide => {
-                let g = s.gap.clamp(0.0, 0.2) * h;
                 let inner = (w - 3.0 * g).max(2.0);
                 let sw = inner * s.split.clamp(0.2, 0.85);
                 let cw = inner - sw;
                 let (sx, cx) = if s.camera_left { (2.0 * g + cw, g) } else { (g, 2.0 * g + sw) };
                 let screen = fit(aspect, (sx, g, sw, h - 2.0 * g));
-                // the camera as tall as the screen, beside it
-                ((cx, screen.1, cw, screen.3), 0.06, 1.0, Some(screen))
+                (vec![slot((cx, screen.1, cw, screen.3), 0.06)], Some(screen))
             }
-            LayoutKind::Camera => ((0.0, 0.0, w, h), 0.0, 1.0, None),
+            LayoutKind::Camera => (vec![slot((0.0, 0.0, w, h), 0.0)], None),
             LayoutKind::Cutout => {
                 let ch = h * (s.size.clamp(0.05, 0.6) * 2.6).clamp(0.3, 0.9);
                 let cw = ch * 0.75;
                 let left = matches!(s.corner, Corner::TopLeft | Corner::BottomLeft);
-                let m = s.margin.clamp(0.0, 0.3) * h;
-                ((if left { m } else { w - m - cw }, h - ch, cw, ch), 0.0, 1.0, None)
+                (vec![slot((if left { m } else { w - m - cw }, h - ch, cw, ch), 0.0)], None)
+            }
+            LayoutKind::TwoBubbles => {
+                let c = if matches!(s.corner, Corner::TopLeft | Corner::TopRight) {
+                    Corner::TopLeft
+                } else {
+                    Corner::BottomLeft
+                };
+                (vec![slot(in_corner(c, d, d, m), br), slot(in_corner(mirror(c), d, d, m), br)], None)
+            }
+            LayoutKind::Duo => {
+                let cw = (w - 3.0 * g) / 2.0;
+                (vec![slot((g, g, cw, h - 2.0 * g), 0.04), slot((2.0 * g + cw, g, cw, h - 2.0 * g), 0.04)], None)
+            }
+            LayoutKind::DuoScreen => {
+                let inner = (w - 3.0 * g).max(2.0);
+                let sw = inner * s.split.clamp(0.2, 0.85);
+                let cw = inner - sw;
+                let (sx, cx) = if s.camera_left { (2.0 * g + cw, g) } else { (g, 2.0 * g + sw) };
+                let screen = fit(aspect, (sx, g, sw, h - 2.0 * g));
+                let ch = (h - 3.0 * g) / 2.0;
+                (vec![slot((cx, g, cw, ch), 0.06), slot((cx, 2.0 * g + ch, cw, ch), 0.06)], Some(screen))
+            }
+            LayoutKind::Pip => {
+                let bw = d * 16.0 / 9.0;
+                (vec![slot((0.0, 0.0, w, h), 0.0), slot(in_corner(s.corner, bw, d, m), 0.12)], None)
+            }
+            LayoutKind::Grid => {
+                let (cw, ch) = ((w - 3.0 * g) / 2.0, (h - 3.0 * g) / 2.0);
+                let cell = |i: usize| (g + (i % 2) as f32 * (cw + g), g + (i / 2) as f32 * (ch + g), cw, ch);
+                let n = cameras.clamp(3, 4);
+                let places = (0..n).map(|i| slot(cell(i), 0.04)).collect();
+                // three cameras: the screen in the fourth cell
+                (places, (n == 3).then(|| fit(aspect, cell(3))))
+            }
+            LayoutKind::Row => {
+                let n = cameras.max(1);
+                let tw = (w - (n as f32 + 1.0) * g) / n as f32;
+                let th = (tw * 1.3).min(h - 2.0 * g);
+                let y = (h - th) / 2.0;
+                ((0..n).map(|i| slot((g + i as f32 * (tw + g), y, tw, th), 0.06)).collect(), None)
+            }
+            LayoutKind::Yours => {
+                let Some(c) = custom else { return self.rest(frame, cameras, bubble, br) };
+                let mut places = Vec::new();
+                let mut screen = None;
+                for sl in c.slots(w / h.max(1.0)) {
+                    let r = (sl.rect.0 * w, sl.rect.1 * h, sl.rect.2 * w, sl.rect.3 * h);
+                    match sl.shows {
+                        SlotShows::Screen => screen = Some(if sl.fit { fit(aspect, r) } else { r }),
+                        SlotShows::Camera(_) | SlotShows::Speaker => {
+                            let radius = match sl.shape {
+                                SlotShape::Square => 0.0,
+                                SlotShape::Rounded => 0.12,
+                                SlotShape::Circle => 0.5,
+                            };
+                            let border = sl.border.map(|(rgb, f)| (rgb, f * h));
+                            places.push(Slot { rect: r, radius, opacity: 1.0, border });
+                        }
+                        SlotShows::Picture(_) => {}
+                    }
+                }
+                (places, screen)
             }
         };
-        let boxed = if screen.is_some() { 1.0 } else { 0.0 };
-        Arranged { camera, radius, camera_opacity, screen, boxed }
+        // a layout of your own: its Camera slots ask for their camera, its Speaker slot follows
+        let assignment = match (self.kind, custom) {
+            (LayoutKind::Yours, Some(c)) => {
+                let mut taken: Vec<usize> = Vec::new();
+                let speaker = self.follow.as_ref().and_then(|f| f.at(t)).map(|c| c as usize);
+                let wanted: Vec<Option<usize>> = c
+                    .slots(w / h.max(1.0))
+                    .iter()
+                    .filter_map(|sl| match sl.shows {
+                        SlotShows::Camera(i) => Some(Some(i as usize)),
+                        SlotShows::Speaker => Some(speaker.or(Some(0))),
+                        _ => None,
+                    })
+                    .collect();
+                wanted
+                    .into_iter()
+                    .filter_map(|want| {
+                        let pick = want
+                            .filter(|c| *c < cameras && !taken.contains(c))
+                            .or_else(|| (0..cameras).find(|c| !taken.contains(c)))?;
+                        taken.push(pick);
+                        Some(pick)
+                    })
+                    .collect()
+            }
+            _ => self.assignment(t, cameras, places.len()),
+        };
+        let mut arr = self.rest(frame, cameras, bubble, br);
+        for (p, cam) in assignment.into_iter().enumerate() {
+            if let (Some(slot), Some(c)) = (places.get(p), arr.cameras.get_mut(cam)) {
+                *c = *slot;
+            }
+        }
+        arr.boxed = if screen.is_some() { 1.0 } else { 0.0 };
+        arr.screen = screen;
+        // cameras alone: the screen fades out behind them
+        let alone = match self.kind {
+            LayoutKind::Duo | LayoutKind::Row => true,
+            LayoutKind::Grid => cameras >= 4,
+            LayoutKind::Yours => {
+                custom.is_some_and(|c| !c.slots(w / h.max(1.0)).iter().any(|s| s.shows == SlotShows::Screen))
+            }
+            _ => false,
+        };
+        arr.screen_shown = if alone { 0.0 } else { 1.0 };
+        arr
+    }
+
+    /// Every camera unseen in the bubble's place (where one that isn't shown waits), the screen
+    /// where its clip puts it.
+    fn rest(&self, _frame: (f32, f32), cameras: usize, bubble: Rect, radius: f32) -> Arranged {
+        Arranged {
+            cameras: vec![Slot { rect: bubble, radius, opacity: 0.0, border: None }; cameras.max(1)],
+            screen: None,
+            boxed: 0.0,
+            screen_shown: 1.0,
+        }
     }
 
     /// How far into its glide in it is at `t` (timeline ms), eased: 1 once it's arrived.
@@ -340,31 +694,54 @@ impl CamLayout {
             return 1.0;
         }
         let k = (t.saturating_sub(self.start_ms) as f32 / self.move_ms as f32).clamp(0.0, 1.0);
-        match self.ease {
-            // a small overshoot that settles
-            1 => {
-                let (c1, c3) = (1.2_f32, 2.2_f32);
-                1.0 + c3 * (k - 1.0).powi(3) + c1 * (k - 1.0).powi(2)
-            }
-            _ => k * k * (3.0 - 2.0 * k),
-        }
+        ease(k, self.ease)
     }
 }
 
-/// `a` at 0 to `b` at 1 (`screen` boxes: `None` is `own`, the screen where its clip puts it).
+/// An eased 0..1: smooth (0), or a small overshoot that settles (1).
+pub fn ease(k: f32, how: i64) -> f32 {
+    match how {
+        1 => {
+            let (c1, c3) = (1.2_f32, 2.2_f32);
+            1.0 + c3 * (k - 1.0).powi(3) + c1 * (k - 1.0).powi(2)
+        }
+        _ => k * k * (3.0 - 2.0 * k),
+    }
+}
+
+/// `a` at 0 to `b` at 1 (`screen` boxes: `None` is `own`, the screen where its clip puts it). A
+/// camera arriving where none was seen grows in its new place; one leaving fades where it was.
 pub fn mix_arranged(a: &Arranged, b: &Arranged, k: f32, own: Rect) -> Arranged {
     let r =
         |p: Rect, q: Rect| (p.0 + (q.0 - p.0) * k, p.1 + (q.1 - p.1) * k, p.2 + (q.2 - p.2) * k, p.3 + (q.3 - p.3) * k);
+    let kc = k.clamp(0.0, 1.0);
     let screen = match (a.screen, b.screen) {
         (None, None) => None,
         (p, q) => Some(r(p.unwrap_or(own), q.unwrap_or(own))),
     };
+    let n = a.cameras.len().max(b.cameras.len());
+    let cameras = (0..n)
+        .map(|i| {
+            let (p, q) = (a.camera(i), b.camera(i));
+            // seen in only one: it stays in that place and fades in or out there
+            let (from, to) = match (p.opacity > 0.001, q.opacity > 0.001) {
+                (false, true) => (q.rect, q.rect),
+                (true, false) => (p.rect, p.rect),
+                _ => (p.rect, q.rect),
+            };
+            Slot {
+                rect: r(from, to),
+                radius: p.radius + (q.radius - p.radius) * kc,
+                opacity: (p.opacity + (q.opacity - p.opacity) * kc).clamp(0.0, 1.0),
+                border: if kc < 0.5 { p.border } else { q.border },
+            }
+        })
+        .collect();
     Arranged {
-        camera: r(a.camera, b.camera),
-        radius: a.radius + (b.radius - a.radius) * k.clamp(0.0, 1.0),
-        camera_opacity: (a.camera_opacity + (b.camera_opacity - a.camera_opacity) * k).clamp(0.0, 1.0),
+        cameras,
         screen,
-        boxed: a.boxed + (b.boxed - a.boxed) * k.clamp(0.0, 1.0),
+        boxed: a.boxed + (b.boxed - a.boxed) * kc,
+        screen_shown: a.screen_shown + (b.screen_shown - a.screen_shown) * kc,
     }
 }
 

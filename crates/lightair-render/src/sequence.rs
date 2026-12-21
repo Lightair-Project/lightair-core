@@ -1771,6 +1771,10 @@ pub struct Sequence {
     /// their clips put them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layouts: Vec<crate::edit::CamLayout>,
+    /// Layouts of your own (made in the Layout maker), by id: a stretch of
+    /// [`crate::edit::LayoutKind::Yours`] names one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_layouts: Vec<crate::edit::CustomLayout>,
     /// How it was last exported (the export panel opens with it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<crate::exporter::ExportSettings>,
@@ -2362,6 +2366,7 @@ impl Sequence {
             zooms: Vec::new(),
             zooms_hidden: false,
             layouts: Vec::new(),
+            custom_layouts: Vec::new(),
             export: None,
             youtube: None,
             language: None,
@@ -2614,6 +2619,26 @@ impl Sequence {
             .filter(|c| c.start_ms < at && at < c.end_ms() && (only.is_empty() || only.contains(&c.id)))
             .map(|c| c.id)
             .collect()
+    }
+
+    /// The canvas's cameras, A first: each medium shown by a clip marked as a take's camera, in
+    /// the order the tracks show them (top first), then by when.
+    pub fn cameras(&self) -> Vec<Id> {
+        let mut out: Vec<(usize, u64, Id)> = Vec::new();
+        for (ti, t) in self.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Video) {
+            for c in t.clips.iter().filter(|c| c.role == Some(TakeRole::Camera)) {
+                if !out.iter().any(|o| o.2 == c.media) {
+                    out.push((ti, c.start_ms, c.media));
+                }
+            }
+        }
+        out.sort_by_key(|o| (o.0, o.1));
+        out.into_iter().map(|o| o.2).collect()
+    }
+
+    /// The layout of your own called `id`.
+    pub fn custom_layout(&self, id: Id) -> Option<&crate::edit::CustomLayout> {
+        self.custom_layouts.iter().find(|c| c.id == id)
     }
 
     /// The clips linked with `clip` (itself included).
