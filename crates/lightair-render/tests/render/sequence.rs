@@ -434,6 +434,64 @@ fn a_take_comes_as_its_parts() {
     assert_eq!(unique.len(), 4, "four tracks: {tracks:?}");
 }
 
+/// What Live drew on a take's camera comes with its clip: its background (`"background"`) and
+/// the effects the Editor draws alike (the catalog's shaders, the Studio's grade, beauty and
+/// relight), each switched on or off as it was; the screen gets none of them.
+#[test]
+fn a_takes_camera_comes_with_the_looks_it_had_live() {
+    use lightair_render::sequence::TakeRole;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Raw.lightair-raw");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (Some(_), Some(_)) =
+        (solid(&folder, "screen.mp4", (640, 360), RED, 2), solid(&folder, "camera.mp4", (320, 180), BLUE, 2))
+    else {
+        return;
+    };
+    tone(&folder, "Audio - Mic.wav", 440.0, 2.0);
+    let take = serde_json::json!({
+        "duration_ms": 2000,
+        "video": [
+            {"name": "Screen", "kind": "screen", "file": "screen.mp4"},
+            {"name": "Camera", "kind": "camera", "file": "camera.mp4",
+             "background": {"mode": 1, "blur": 40.0, "quality": 2},
+             "effects": [
+                {"kind": "fx.vignette", "settings": {"amount": 0.7}, "on": false},
+                {"kind": "studio.grade", "settings": {"filter_preset": "Portra"}},
+                {"kind": "studio.beauty", "settings": {"smooth": 60}},
+                {"kind": "studio.light", "settings": {"light_preset": "Rembrandt"}},
+                {"kind": "studio.bg_blur", "settings": {"bg_blur": 40}},
+                {"kind": "studio.mirror", "settings": {}}
+             ]}
+        ],
+        "audio": ["Audio - Mic.wav"]
+    });
+    std::fs::write(folder.join("take.json"), serde_json::to_vec(&take).unwrap()).unwrap();
+    let mut project = Project::new("", (1920, 1080), 30);
+    let mut seq = project.first_mut();
+    seq.add_parts(Media::studio_take_layout(&folder), Some(0), None, None);
+    let clip_of = |file: &str| {
+        seq.tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .find(|c| seq.media(c.media).is_some_and(|m| m.path.ends_with(file)))
+            .unwrap_or_else(|| panic!("{file} on the timeline"))
+    };
+    let camera = clip_of("camera.mp4");
+    assert_eq!(camera.role, Some(TakeRole::Camera));
+    let bg = camera.background.as_ref().expect("its background blur");
+    assert_eq!((bg.look.mode, bg.look.blur, bg.look.quality, bg.look.refine), (1, 40.0, 2, false), "as it was live");
+    let effects: Vec<(&str, bool)> = camera.effects.iter().map(|e| (e.kind.as_str(), e.on)).collect();
+    assert_eq!(
+        effects,
+        [("fx.vignette", false), ("studio.grade", true), ("studio.beauty", true), ("studio.light", true)],
+        "the effects the Editor draws, in their order, on or off as they were"
+    );
+    assert_eq!(camera.effects[1].settings["filter_preset"], "Portra", "with their settings");
+    let screen = clip_of("screen.mp4");
+    assert!(screen.effects.is_empty() && screen.background.is_none(), "the screen's own: {:?}", screen.effects);
+}
+
 #[test]
 fn a_takes_scene_comes_back_as_layers_where_they_were() {
     use lightair_render::sequence::{Content, MediaKind};
