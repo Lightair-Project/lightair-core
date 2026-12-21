@@ -27,7 +27,7 @@ fn a_studio_grade_draws_the_colours_lives_grade_gives() {
     let mut c = source.map(|v| v as f32 / 255.0);
     studio_grade::apply(&studio_grade::preset("Portra").unwrap(), &mut c);
     let want = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
-    assert!(want.iter().zip(source).any(|(w, s)| (w - s as i32).abs() > 8), "the grade changes this colour: {want:?}");
+    assert!(want.iter().zip(source).any(|(w, s)| (w - s).abs() > 8), "the grade changes this colour: {want:?}");
     assert!(near(drawn, want, 6), "drawn {drawn:?}, Live's grade {want:?}");
 }
 
