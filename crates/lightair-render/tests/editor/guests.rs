@@ -1,13 +1,14 @@
 //! A raw recording's remote guests in the Editor: each guest's camera and voice on tracks of
 //! their own, named and coloured for them, each at its own time; their sound as heard on the
-//! call muted once their own voice is here; pauses lining their files up with the host's.
+//! call muted once their own voice is here; pauses lining their files up with the host's; a file
+//! added by hand lined up by whose it is, else by when it was made, else at the start.
 
 use std::path::Path;
 
 use lightair_model::Id;
-use lightair_render::guests::{GuestOf, guest_parts, stretches};
+use lightair_render::guests::{GuestOf, guest_parts, place_added, stretches};
 use lightair_render::sequence::{Media, Part, Project, TakeRole, TrackKind};
-use lightair_store::raw_guests::GuestKind;
+use lightair_store::raw_guests::{self, Added, GuestKind, Placed};
 
 use crate::project;
 
@@ -169,4 +170,102 @@ fn a_guests_file_still_coming_is_a_stand_in_from_their_start_to_the_recordings_e
     assert!(m.arriving() && g.name == "Maya Chen" && g.colour == Some(MAYA) && g.at_ms == Some(1_500), "{g:?}");
     // she records until the recording stops, through its pause: 95 s on the clock, less her 1.5 s
     assert_eq!(m.duration_ms, 93_500);
+}
+
+// ---------------------------------------------------------------- Add a guest's file…
+
+const STARTED: i64 = 1_766_325_600_000;
+
+/// A raw recording of 90 s with Maya, whose camera started 2.5 s in (her file not here).
+fn raw_with_maya() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path();
+    let write = |p: &Path, v: serde_json::Value| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, v.to_string()).unwrap();
+    };
+    write(
+        &f.join("take.json"),
+        serde_json::json!({"started_ms": STARTED, "duration_ms": 90_000,
+                           "guests": [{"key": "src-maya", "name": "Maya Chen", "colour": MAYA}]}),
+    );
+    write(
+        &f.join("guests/src-maya/raw-1766325600000/manifest.json"),
+        serde_json::json!({"tracks": [{"tag": 0, "kind": "camera", "container": "webm", "macStartedAt": STARTED + 2_500, "whole": false}],
+                           "pieces": []}),
+    );
+    dir
+}
+
+/// `bytes` copied in as Add a guest's file… does (`guests/added/<name>`), then lined up.
+fn add(folder: &Path, name: &str, bytes: &[u8]) -> (Placed, Added) {
+    let added = folder.join("guests/added");
+    std::fs::create_dir_all(&added).unwrap();
+    let file = added.join(name);
+    std::fs::write(&file, bytes).unwrap();
+    let placed = place_added(folder, &file);
+    let kept: Added = serde_json::from_slice(&std::fs::read(raw_guests::sidecar(&file)).unwrap()).unwrap();
+    (placed, kept)
+}
+
+#[test]
+fn a_guests_own_file_goes_where_their_track_started() {
+    let dir = raw_with_maya();
+    let (placed, kept) = add(dir.path(), "Our show - Maya Chen - camera.webm", b"not read");
+    assert_eq!(placed, Placed::ByGuest);
+    assert_eq!((kept.guest.as_deref(), kept.at_ms), (Some("src-maya"), 2_500));
+}
+
+/// A WebM of a moment of sound, made at `created_ms` (its `DateUTC`).
+fn webm_made_at(created_ms: i64) -> Vec<u8> {
+    fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.push(0x01);
+        out.extend_from_slice(&(body.len() as u64).to_be_bytes()[1..]);
+        out.extend_from_slice(body);
+        out
+    }
+    let since_2001_ns = (created_ms - 978_307_200_000) * 1_000_000;
+    let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &[el(&[0x42, 0x82], b"webm"), el(&[0x42, 0x87], &[4])].concat());
+    let info = el(
+        &[0x15, 0x49, 0xA9, 0x66],
+        &[
+            el(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
+            el(&[0x44, 0x61], &since_2001_ns.to_be_bytes()),
+            el(&[0x44, 0x89], &1_000f64.to_be_bytes()),
+        ]
+        .concat(),
+    );
+    let audio = el(&[0xE1], &[el(&[0xB5], &48_000f64.to_be_bytes()), el(&[0x9F], &[1])].concat());
+    let entry = el(
+        &[0xAE],
+        &[el(&[0xD7], &[1]), el(&[0x73, 0xC5], &[1]), el(&[0x83], &[2]), el(&[0x86], b"A_PCM/INT/LIT"), audio].concat(),
+    );
+    let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &entry);
+    let block = [&[0x81, 0, 0, 0x80][..], &[0; 96]].concat();
+    let cluster = el(&[0x1F, 0x43, 0xB6, 0x75], &[el(&[0xE7], &[0]), el(&[0xA3], &block)].concat());
+    [ebml, el(&[0x18, 0x53, 0x80, 0x67], &[info, tracks, cluster].concat())].concat()
+}
+
+#[test]
+fn a_file_of_no_guest_goes_where_it_says_it_was_made() {
+    let dir = raw_with_maya();
+    let (placed, kept) = add(dir.path(), "IMG_0042.webm", &webm_made_at(STARTED + 4_000));
+    assert_eq!(placed, Placed::ByFile);
+    assert_eq!((kept.guest, kept.at_ms), (None, 4_000));
+}
+
+#[test]
+fn a_file_that_says_nothing_of_when_goes_at_the_start() {
+    let dir = raw_with_maya();
+    let (placed, kept) = add(dir.path(), "recording.webm", b"not a file anything can read");
+    assert_eq!((placed, kept.at_ms), (Placed::AtStart, 0));
+}
+
+#[test]
+fn a_file_made_long_before_the_recording_isnt_lined_up_by_that() {
+    // its clock was wrong, or it's another day's: at the start, to be slid into place
+    let dir = raw_with_maya();
+    let (placed, _) = add(dir.path(), "IMG_0043.webm", &webm_made_at(STARTED - 86_400_000));
+    assert_eq!(placed, Placed::AtStart);
 }
