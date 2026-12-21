@@ -922,3 +922,7 @@ impl Inner {
         u.in_storage.iter().cloned().collect()
     }
 }
+
+#[cfg(test)]
+#[path = "tests/upload.rs"]
+mod tests;
