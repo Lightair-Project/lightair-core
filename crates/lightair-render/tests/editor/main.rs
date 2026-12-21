@@ -13,6 +13,7 @@ mod documents;
 mod dubbing;
 mod ducking;
 mod envelope;
+mod guests;
 mod keys;
 mod layouts;
 mod looks;
