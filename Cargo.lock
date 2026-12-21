@@ -2094,6 +2094,7 @@ dependencies = [
  "ring",
  "rtc",
  "rustls",
+ "rustls-platform-verifier",
  "serde_json",
  "time",
  "tokio",

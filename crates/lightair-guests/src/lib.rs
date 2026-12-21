@@ -19,6 +19,9 @@
 //! What comes in goes to the app's [`Sink`], by the key the app gave the invite (a source's id).
 
 mod channel;
+mod fetch;
+mod hostkey;
+mod hostsock;
 mod http;
 mod net;
 mod netcheck;
@@ -32,6 +35,7 @@ mod sps;
 mod storage;
 mod stun;
 mod tls;
+mod turn;
 mod upload;
 mod vp8;
 mod ws;
@@ -39,7 +43,10 @@ mod ws;
 pub use netcheck::{Nat, NetworkCheck};
 pub use portmap::{Protocol, Router};
 pub use peer::{CallStats, IceServer};
+pub use hostkey::set_secret_store;
 pub use signal::{Echo, EchoBy, PageReport};
+pub use storage::Storage;
+pub use turn::Relay;
 pub use upload::{UploadMode, UploadView};
 pub use vp8::Picture;
 
@@ -303,7 +310,13 @@ pub struct Config {
     /// ICE servers (STUN) for both sides.
     pub ice: Vec<String>,
     pub most_guests: usize,
+    /// lightair.app's signalling (`wss://lightair.app`, [`LIGHTAIR_APP`]): invites register there
+    /// and links point there. `None`: this network's server only (links to this computer).
+    pub signalling: Option<String>,
 }
+
+/// lightair.app's signalling. Not deployed yet: nothing uses it unless the app sets it.
+pub const LIGHTAIR_APP: &str = "wss://lightair.app";
 
 impl Default for Config {
     fn default() -> Config {
@@ -312,6 +325,7 @@ impl Default for Config {
             identity_dir: None,
             ice: STUN.iter().map(|s| s.to_string()).collect(),
             most_guests: MOST_GUESTS,
+            signalling: None,
         }
     }
 }
@@ -328,6 +342,10 @@ pub(crate) fn secret<const N: usize>() -> [u8; N] {
 
 pub(crate) fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub(crate) fn unb64_vec(text: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()
 }
 
 pub(crate) fn unb64<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -457,6 +475,14 @@ pub(crate) struct Inner {
     pub storage: Mutex<Option<storage::Storage>>,
     /// Guest connections that came through the same-network server's socket: (key, gid).
     pub local_gids: Mutex<Vec<(String, String)>>,
+    /// lightair.app's address for signalling (`wss://lightair.app`), if invites go through it,
+    /// and each invite's socket there.
+    pub signalling: Mutex<Option<String>>,
+    pub hosted: Mutex<std::collections::HashMap<String, hostsock::HostSocket>>,
+    host_key: Mutex<Option<Arc<hostkey::HostKey>>>,
+    pending: Mutex<Option<Vec<String>>>,
+    /// The host's relay, if set.
+    pub relay: Mutex<Option<Relay>>,
     network_watched: AtomicBool,
     network_stop: Arc<AtomicBool>,
 }
@@ -534,20 +560,97 @@ impl Inner {
         signal::restart_all(self);
     }
 
-    /// TURN logins for one call from the host's relay, if one is set.
+    /// TURN logins for one call from the host's relay, if one is set (an HTTPS request: never
+    /// on the app's thread). None if the relay didn't answer: the call goes direct.
     pub fn relay_logins(&self) -> Vec<peer::IceServer> {
-        Vec::new()
+        let Some(relay) = self.relay.lock().clone() else { return Vec::new() };
+        match relay.logins() {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(%e, "guests: the relay gave no login for this call");
+                Vec::new()
+            }
+        }
     }
 
     /// Whether the host has a relay set.
     pub fn relay_configured(&self) -> bool {
-        false
+        self.relay.lock().is_some()
     }
 
     /// The host's storage's origin (`https://host`), when guests' recordings go there: the page
     /// may connect to it.
     pub fn upload_origin(&self) -> Option<String> {
-        None
+        self.storage.lock().as_ref().and_then(Storage::origin)
+    }
+
+    /// This Mac's key for lightair.app (made on first use).
+    pub fn host_key(&self) -> Result<Arc<hostkey::HostKey>, String> {
+        let mut k = self.host_key.lock();
+        if let Some(k) = k.as_ref() {
+            return Ok(k.clone());
+        }
+        let made = Arc::new(hostkey::HostKey::load_or_make(self.config.identity_dir.as_deref())?);
+        *k = Some(made.clone());
+        Ok(made)
+    }
+
+    /// The invite's settings as lightair.app keeps them (§2.3).
+    pub fn invite_message(&self, key: &str) -> Option<serde_json::Value> {
+        let state = self.state.lock();
+        let inv = state.invites.iter().find(|i| i.key == key)?;
+        let expires_at = (!inv.settings.reusable).then(|| {
+            signal::now_ms() + inv.expires.saturating_duration_since(Instant::now()).as_millis() as u64
+        });
+        let stun: Vec<&String> = self.config.ice.iter().filter(|u| u.starts_with("stun:") && u.len() <= 200).take(4).collect();
+        Some(serde_json::json!({
+            "t": "invite", "show": state.show.chars().take(80).collect::<String>(), "host": state.host,
+            "guest": inv.settings.label, "preset": inv.settings.preset.label(), "expiresAt": expires_at,
+            "uploadOrigin": self.upload_origin(), "relay": self.relay_configured(), "stun": stun,
+        }))
+    }
+
+    fn revokes_file(&self) -> Option<PathBuf> {
+        self.config.identity_dir.as_ref().map(|d| d.join("guests-pending-revokes.json"))
+    }
+
+    /// Invites (by id at lightair.app) whose revoke hasn't reached it yet.
+    pub fn pending_revokes(&self) -> Vec<String> {
+        let mut p = self.pending.lock();
+        if p.is_none() {
+            let kept = self
+                .revokes_file()
+                .and_then(|f| std::fs::read(f).ok())
+                .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+                .unwrap_or_default();
+            *p = Some(kept);
+        }
+        p.clone().unwrap_or_default()
+    }
+
+    fn keep_pending(&self, list: &[String]) {
+        if let Some(f) = self.revokes_file() {
+            let _ = std::fs::create_dir_all(f.parent().unwrap_or(std::path::Path::new(".")));
+            let _ = std::fs::write(f, serde_json::to_vec(list).unwrap_or_default());
+        }
+    }
+
+    /// An invite to revoke at lightair.app (kept until it's done).
+    pub fn add_pending_revoke(&self, h: String) {
+        let mut list = self.pending_revokes();
+        if !list.contains(&h) {
+            list.push(h);
+        }
+        self.keep_pending(&list);
+        *self.pending.lock() = Some(list);
+    }
+
+    /// lightair.app revoked the invite `h`.
+    pub fn revoke_done(&self, h: &str) {
+        let mut list = self.pending_revokes();
+        list.retain(|x| x != h);
+        self.keep_pending(&list);
+        *self.pending.lock() = Some(list);
     }
 
     /// The router to open guests' ports on, if the last check found one that answers.
@@ -558,7 +661,7 @@ impl Inner {
 
     /// Ends what's out of date: expired links, lobby guests whose page went away, connections
     /// that ended without their page trying again. Stops the server once no link is left.
-    pub fn housekeep(&self) {
+    pub fn housekeep(self: &Arc<Self>) {
         let now = Instant::now();
         let mut changed = Vec::new();
         let mut state = self.state.lock();
@@ -597,6 +700,7 @@ impl Inner {
         }
         channel::tick(self);
         upload::share(self);
+        storage::fetch_round(self);
     }
 }
 
@@ -607,6 +711,7 @@ pub struct Guests {
 
 impl Guests {
     pub fn new(config: Config, sink: Arc<dyn Sink>) -> Guests {
+        let signalling = config.signalling.clone();
         Guests {
             inner: Arc::new(Inner {
                 config,
@@ -628,6 +733,11 @@ impl Guests {
                 uploads: Mutex::new(upload::Uploads::default()),
                 storage: Mutex::new(None),
                 local_gids: Mutex::new(Vec::new()),
+                signalling: Mutex::new(signalling),
+                hosted: Mutex::new(std::collections::HashMap::new()),
+                host_key: Mutex::new(None),
+                pending: Mutex::new(None),
+                relay: Mutex::new(None),
                 network_watched: AtomicBool::new(false),
                 network_stop: Arc::new(AtomicBool::new(false)),
             }),
@@ -644,6 +754,23 @@ impl Guests {
     /// A new link for `key` (any link it had stops working), starting the server if it isn't
     /// running. Fails when the most guests are invited, or the server can't start.
     pub fn invite(&self, key: &str, settings: InviteSettings) -> Result<(), String> {
+        self.invite_with(key, settings, secret())
+    }
+
+    /// `key`'s reusable per-person link again (the secret the app kept from [`Guests::secret`]),
+    /// so the same person is the same source every episode.
+    pub fn reinvite(&self, key: &str, settings: InviteSettings, secret: &str) -> Result<(), String> {
+        let token = unb64::<24>(secret).ok_or("That isn't a link's secret.")?;
+        self.invite_with(key, InviteSettings { reusable: true, ..settings }, token)
+    }
+
+    /// `key`'s link's secret (for the app to keep a reusable link with its source, in the
+    /// Keychain).
+    pub fn secret(&self, key: &str) -> Option<String> {
+        self.inner.state.lock().invites.iter().find(|i| i.key == key).map(|i| b64(&i.token))
+    }
+
+    fn invite_with(&self, key: &str, settings: InviteSettings, token: [u8; 24]) -> Result<(), String> {
         let mut state = self.inner.state.lock();
         let had = state.invites.iter().position(|i| i.key == key);
         let slot = match had {
@@ -664,9 +791,10 @@ impl Guests {
         }
         let echo = signal::Echo::from_preset(settings.preset);
         let lifetime = if settings.reusable { NO_END } else { LINK_LIFETIME };
+        let old_token = had.map(|i| state.invites[i].token).filter(|t| *t != token);
         let invite = Invite {
             key: key.to_string(),
-            token: secret(),
+            token,
             settings: InviteSettings { label: clean_name(&settings.label), ..settings },
             expires: Instant::now() + lifetime,
             slot,
@@ -685,20 +813,103 @@ impl Guests {
         }
         state.ended.remove(key);
         drop(state);
+        // lightair.app: the old link revoked there, the new one registered and hosted
+        if let Some(old) = old_token {
+            self.retire_hosted(key, &old);
+        }
+        self.host(key, token);
         self.inner.sink.changed(key);
         Ok(())
     }
 
-    /// Changes an invite's name and quality (the guest's page follows).
+    /// Opens `key`'s socket at lightair.app (when signalling goes through it).
+    fn host(&self, key: &str, token: [u8; 24]) {
+        let Some(base) = self.inner.signalling.lock().clone() else { return };
+        let socket = hostsock::start(&self.inner, &base, key, token);
+        self.inner.hosted.lock().insert(key.to_string(), socket);
+    }
+
+    /// Closes `key`'s socket at lightair.app and revokes the invite `token` there (kept on disk
+    /// until lightair.app has it, if it can't be reached now).
+    fn retire_hosted(&self, key: &str, token: &[u8; 24]) {
+        let had = self.inner.hosted.lock().remove(key);
+        let Some(base) = self.inner.signalling.lock().clone() else { return };
+        if had.is_some() || self.inner.pending_revokes().is_empty() {
+            self.inner.add_pending_revoke(hostsock::invite_id(token));
+        }
+        hostsock::revoke_pending(&self.inner, &base);
+    }
+
+    /// Sends invites through lightair.app's signalling (`wss://lightair.app`, or a stand-in), or
+    /// only this network's server (`None`). Invites made before keep their links; new ones
+    /// register there. Revokes that couldn't reach it before are sent now.
+    pub fn set_signalling(&self, base: Option<&str>) -> Result<(), String> {
+        if let Some(b) = base {
+            fetch::Url::parse(b)?;
+        }
+        *self.inner.signalling.lock() = base.map(str::to_string);
+        if let Some(b) = base {
+            hostsock::revoke_pending(&self.inner, b);
+        } else {
+            self.inner.hosted.lock().clear();
+        }
+        Ok(())
+    }
+
+    /// Whether `key`'s invite is connected to lightair.app now (`None`: it doesn't go through it).
+    pub fn online(&self, key: &str) -> Option<bool> {
+        self.inner.hosted.lock().get(key).map(|h| h.online.load(Ordering::Relaxed))
+    }
+
+    /// The host's relay (Cloudflare Realtime TURN), or none. Its token stays on this computer;
+    /// each call gets temporary logins made from it.
+    pub fn set_relay(&self, relay: Option<Relay>) {
+        *self.inner.relay.lock() = relay;
+        self.refresh_invites();
+    }
+
+    /// Makes one call's worth of TURN logins with the relay as set (the Test button). Blocks for
+    /// an HTTPS request: call it off the app's thread.
+    pub fn test_relay(&self) -> Result<usize, String> {
+        let relay = self.inner.relay.lock().clone().ok_or("No relay is set.")?;
+        relay.logins().map(|l| l.len())
+    }
+
+    /// The host's storage for guests' recordings (Cloudflare R2), or none (they come to this
+    /// computer over the call). Its keys stay on this computer.
+    pub fn set_storage(&self, storage: Option<Storage>) {
+        *self.inner.storage.lock() = storage;
+        self.refresh_invites();
+    }
+
+    /// Tells lightair.app every hosted invite's settings again (the relay or storage changed).
+    fn refresh_invites(&self) {
+        let keys: Vec<String> = self.inner.hosted.lock().keys().cloned().collect();
+        for key in keys {
+            if let Some(m) = self.inner.invite_message(&key)
+                && let Some(h) = self.inner.hosted.lock().get(&key)
+            {
+                let _ = h.out.send(m);
+            }
+        }
+    }
+
+    /// Changes an invite's name and quality (the guest's page follows; lightair.app keeps the
+    /// new settings).
     pub fn update(&self, key: &str, settings: InviteSettings) {
         let mut state = self.inner.state.lock();
         if let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) {
             let preset_changed = inv.settings.preset != settings.preset;
             inv.settings = InviteSettings { label: clean_name(&settings.label), ..settings };
+            let preset = inv.settings.preset;
+            drop(state);
             if preset_changed {
-                let preset = inv.settings.preset;
-                drop(state);
                 channel::send(&self.inner, key, &serde_json::json!({"t": "preset", "preset": preset.label()}));
+            }
+            if let Some(m) = self.inner.invite_message(key)
+                && let Some(h) = self.inner.hosted.lock().get(key)
+            {
+                let _ = h.out.send(m);
             }
         }
     }
@@ -713,8 +924,23 @@ impl Guests {
         self.inner.state.lock().invites.iter().any(|i| i.key == key)
     }
 
-    /// The link for `key`, with this computer's address on its network.
+    /// The link for `key`: on lightair.app when signalling goes through it, else with this
+    /// computer's address on its network.
     pub fn link(&self, key: &str) -> Option<String> {
+        let base = self.inner.signalling.lock().clone();
+        match base {
+            Some(b) => {
+                let state = self.inner.state.lock();
+                let inv = state.invites.iter().find(|i| i.key == key)?;
+                let origin = b.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
+                Some(format!("{}/join/{}", origin.trim_end_matches('/'), b64(&inv.token)))
+            }
+            None => self.same_network_link(key),
+        }
+    }
+
+    /// The link to `key` on this computer's network (the fallback with no account).
+    pub fn same_network_link(&self, key: &str) -> Option<String> {
         let state = self.inner.state.lock();
         let port = state.server.as_ref()?.port;
         let inv = state.invites.iter().find(|i| i.key == key)?;
@@ -729,6 +955,10 @@ impl Guests {
     /// Stops `key`'s link: it gets a bare 404 from now on, and a guest on it is let go.
     pub fn revoke(&self, key: &str) {
         signal::revoked(&self.inner, key);
+        let token = self.inner.state.lock().invites.iter().find(|i| i.key == key).map(|i| i.token);
+        if let Some(t) = token {
+            self.retire_hosted(key, &t);
+        }
         let mut state = self.inner.state.lock();
         let before = state.invites.len();
         state.invites.retain(|i| i.key != key);
@@ -990,6 +1220,7 @@ impl Drop for Guests {
     fn drop(&mut self) {
         self.inner.network_stop.store(true, Ordering::Relaxed);
         self.inner.ports.close_all();
+        self.inner.hosted.lock().clear();
         let mut state = self.inner.state.lock();
         state.invites.clear();
         state.server = None;

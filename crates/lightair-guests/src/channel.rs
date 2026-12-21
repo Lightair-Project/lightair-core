@@ -39,6 +39,7 @@ pub(crate) fn opened(inner: &Arc<Inner>, key: &str, gid: &str) {
     send(inner, key, &json!({"t": "program", "onAir": on_air}));
     if let Some((rec, kind, at)) = recording {
         send(inner, key, &json!({"t": "record", "on": true, "rec": rec, "kind": kind, "at": at}));
+        crate::storage::send_urls(inner, key, &rec, 0);
     }
 }
 
@@ -93,10 +94,6 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
             crate::upload::on_control(inner, key, gid, v);
             return;
         }
-        "leave" => {
-            signal::on_message(inner, key, &no_via(), &json!({"t": "guest-gone", "gid": gid, "reason": "left"}));
-            return;
-        }
         _ => {}
     }
     let mut state = inner.state.lock();
@@ -131,6 +128,7 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
                 let offset = page_ms as i64 - (mac + rtt / 2) as i64;
                 if s.clock.is_none_or(|(_, best)| rtt <= best) {
                     s.clock = Some((offset, rtt));
+                    inner.uploads.lock().clocks.insert(key.to_string(), offset);
                 }
             }
             false
@@ -165,6 +163,11 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
                 || before.limited_by != page.limited_by
                 || before.battery.map(|b| ((b.0 * 20.0) as u32, b.1)) != page.battery.map(|b| ((b.0 * 20.0) as u32, b.1))
         }
+        // left the show with pieces still to send: the connection stays for the upload
+        "leave" => {
+            page.left_show = true;
+            true
+        }
         "rec-state" => {
             page.recording = bounded(v);
             true
@@ -188,10 +191,6 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
 /// A page's JSON kept only if it's small (what it reports is shown, never trusted as a path).
 fn bounded(v: &Value) -> Value {
     if v.to_string().len() <= 8 << 10 { v.clone() } else { Value::Null }
-}
-
-fn no_via() -> signal::Via {
-    Arc::new(|_| {})
 }
 
 /// Sends the echo switch's state after the host changed it.

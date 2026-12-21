@@ -121,7 +121,7 @@ pub(crate) fn page_policy(host: Option<&str>, upload_origin: Option<&str>) -> St
         connect.push_str(o);
     }
     format!(
-        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; connect-src {connect}; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob: mediastream:; connect-src {connect}; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
          Permissions-Policy: camera=(self), microphone=(self), display-capture=(self), speaker-selection=(self), screen-wake-lock=(self), compute-pressure=(self), geolocation=(), payment=(), usb=()\r\n\
          X-Robots-Tag: noindex, nofollow\r\n"
     )

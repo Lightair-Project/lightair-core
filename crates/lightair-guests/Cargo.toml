@@ -21,6 +21,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 time = "0.3"
 httparse = "1"
+# lightair.app, the relay's API and the host's storage over TLS as the system trusts it
+rustls-platform-verifier = "0.7"
 # WebSockets (MIT or Apache-2.0): the guest's signalling socket here, and the Mac's to lightair.app
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # SHA-256 (pieces' checksums, invite ids), ECDSA P-256 (the Mac's key for lightair.app) and

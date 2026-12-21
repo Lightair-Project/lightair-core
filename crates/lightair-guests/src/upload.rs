@@ -141,6 +141,11 @@ pub(crate) struct Uploads {
     /// Bytes that came before their piece was announced (the two channels aren't ordered with
     /// each other), by guest: (tag, n, offset, bytes), at most [`MOST_EARLY`] bytes each.
     early: HashMap<String, Vec<Early>>,
+    /// Each guest's page clock: its offset from this computer's (ms), the last measured.
+    pub clocks: HashMap<String, i64>,
+    last_fetch: Option<Instant>,
+    /// (guest, recording) pairs given upload addresses in the host's storage, until fetched.
+    pub in_storage: std::collections::HashSet<(String, String)>,
 }
 
 /// Bytes of piece `(tag, n)` at `offset`, come before the piece's announcement.
@@ -189,6 +194,7 @@ impl Inner {
         if start {
             for key in self.connected_keys() {
                 channel::send(self, &key, &json!({"t": "record", "on": true, "rec": rec, "kind": kind, "at": at}));
+                crate::storage::send_urls(self, &key, rec, 0);
             }
         }
         Ok(())
@@ -258,10 +264,9 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
     let Some(rec) = v["rec"].as_str().filter(|r| valid_rec(r)) else { return };
     // the page's times on this computer's clock (the session's), once its clock is known
     let mac_time = {
-        let mut state = inner.state.lock();
-        let s = crate::signal::session_mut(&mut state, key, gid);
+        let offset = inner.uploads.lock().clocks.get(key).copied();
         let started = v["startedAt"].as_f64().map(|s| s.max(0.0) as u64);
-        started.and_then(|p| s.and_then(|s| s.mac_time(p)))
+        started.zip(offset).map(|(p, o)| (p as i64 - o).max(0) as u64)
     };
     let t = v["t"].as_str().unwrap_or("");
     if t == "more-urls" {
@@ -355,6 +360,17 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
                 } else {
                     need.push(json!({"tag": tag, "n": n}));
                 }
+            }
+            if v["done"] == true {
+                // no more pieces will come: a track whose last piece wasn't marked ends at its
+                // highest number (the tab closed while recording)
+                let listed: Vec<(u8, u32)> = v["pieces"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| Some((p["tag"].as_u64()? as u8, p["n"].as_u64()? as u32)))
+                    .collect();
+                incoming.end_tracks(&listed);
             }
             replies.push(json!({"t": "need", "rec": rec, "pieces": need}));
             if v["done"] == true && incoming.complete {
@@ -530,6 +546,16 @@ impl Incoming {
             self.joining.push(tag);
         }
         jobs
+    }
+
+    /// Every track without a marked last piece ends at the highest piece known (here or `listed`).
+    fn end_tracks(&mut self, listed: &[(u8, u32)]) {
+        let known: Vec<(u8, u32)> = self.pieces.keys().copied().chain(listed.iter().copied()).collect();
+        for (tag, t) in self.tracks.iter_mut() {
+            if t.last.is_none() {
+                t.last = known.iter().filter(|(x, _)| x == tag).map(|(_, n)| *n).max();
+            }
+        }
     }
 
     fn check_complete(&mut self) -> bool {
@@ -803,5 +829,65 @@ pub(crate) fn share(inner: &Inner) {
     };
     for (key, kbps) in grants {
         channel::send(inner, &key, &json!({"t": "upload-grant", "kbps": kbps}));
+    }
+}
+
+/// A recording's announcement read from the host's storage (its manifest), as if on the call.
+pub(crate) fn on_storage_control(inner: &Arc<Inner>, key: &str, v: &Value) {
+    on_control(inner, key, "", v);
+}
+
+/// The storage's manifest says no more pieces will come: tracks end at their highest piece.
+pub(crate) fn storage_done(inner: &Arc<Inner>, key: &str, rec: &str) {
+    let mut u = inner.uploads.lock();
+    let Some(incoming) = u.incoming.get_mut(&(key.to_string(), rec.to_string())) else { return };
+    incoming.end_tracks(&[]);
+    let jobs = incoming.whole_tracks(rec);
+    incoming.save(rec);
+    drop(u);
+    join(inner, key, rec, jobs);
+}
+
+/// Whether piece `(tag, n)` of `key`'s `rec` is here.
+pub(crate) fn have(inner: &Inner, key: &str, rec: &str, tag: u8, n: u32) -> bool {
+    let u = inner.uploads.lock();
+    u.incoming.get(&(key.to_string(), rec.to_string())).is_some_and(|i| i.pieces.get(&(tag, n)).is_some_and(|p| p.done))
+}
+
+/// A whole piece fetched from storage: written and checked like one that came over the call.
+/// Whether it's here now.
+pub(crate) fn put_whole(inner: &Arc<Inner>, key: &str, rec: &str, tag: u8, n: u32, bytes: &[u8]) -> bool {
+    let mut u = inner.uploads.lock();
+    let Some(incoming) = u.incoming.get_mut(&(key.to_string(), rec.to_string())) else { return false };
+    let reply = incoming.write(rec, tag, n, 0, bytes);
+    let ok = reply.as_ref().is_some_and(|r| r["t"] == "piece-ok");
+    let jobs = if ok { incoming.whole_tracks(rec) } else { Vec::new() };
+    if ok {
+        incoming.save(rec);
+    }
+    drop(u);
+    if let Some(r) = reply {
+        channel::send(inner, key, &r);
+        inner.sink.changed(key);
+    }
+    join(inner, key, rec, jobs);
+    ok
+}
+
+/// Whether every track of `key`'s `rec` is here.
+pub(crate) fn complete(inner: &Inner, key: &str, rec: &str) -> bool {
+    inner.uploads.lock().incoming.get(&(key.to_string(), rec.to_string())).is_some_and(|i| i.complete)
+}
+
+impl Inner {
+    /// What to look for in the host's storage: each guest given upload addresses there, until
+    /// their recording is fetched whole (every 10 s at most).
+    pub(crate) fn storage_fetches(&self) -> Vec<(String, String)> {
+        let mut u = self.uploads.lock();
+        if u.last_fetch.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return Vec::new();
+        }
+        u.last_fetch = Some(Instant::now());
+        u.in_storage.iter().cloned().collect()
     }
 }

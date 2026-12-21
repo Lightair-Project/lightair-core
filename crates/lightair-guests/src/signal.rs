@@ -111,6 +111,8 @@ pub struct PageReport {
     pub country: Option<String>,
     /// When they asked to join (epoch ms).
     pub knocked_at: u64,
+    /// They left the show but their page stays to send the rest of their recording.
+    pub left_show: bool,
 }
 
 /// The protocol's side of a guest connection.
@@ -129,6 +131,10 @@ pub(crate) struct Session {
     pub clock: Option<(i64, u64)>,
     /// The last few times asked: (id, this computer's time).
     pub clock_asked: Vec<(u64, u64)>,
+    /// The ICE servers this call uses (STUN, and the relay's logins made at Admit), and Hide my
+    /// address.
+    pub ice: Vec<peer::IceServer>,
+    pub hide: bool,
     /// `purpose:"upload"` with the last admitted guest's token: a page returning to send the rest.
     pub upload_only: bool,
 }
@@ -146,6 +152,8 @@ impl Session {
             page: PageReport::default(),
             clock: None,
             clock_asked: Vec::new(),
+            ice: Vec::new(),
+            hide: false,
             upload_only: false,
         }
     }
@@ -153,11 +161,6 @@ impl Session {
     pub fn send(&self, mut v: Value) {
         v["gid"] = json!(self.gid);
         (self.via)(v);
-    }
-
-    /// The page's time `ms` on this computer's clock, once the clock is known.
-    pub fn mac_time(&self, page_ms: u64) -> Option<u64> {
-        self.clock.map(|(offset, _)| (page_ms as i64 - offset).max(0) as u64)
     }
 }
 
@@ -271,18 +274,35 @@ fn ice_for_guest(inner: &Inner) -> Vec<peer::IceServer> {
     out
 }
 
-/// Lets `key`'s knocking guest in (§2.6 `admit`).
+/// Lets `key`'s knocking guest in (§2.6 `admit`). With the host's relay, its logins for this
+/// call are made first (on a thread of their own: an HTTPS request).
 pub(crate) fn admit(inner: &Arc<Inner>, key: &str) {
-    let ice = ice_for_guest(inner);
+    if inner.relay_configured() {
+        let (weak, key) = (Arc::downgrade(inner), key.to_string());
+        let _ = std::thread::Builder::new().name("lightair-guests-admit".into()).spawn(move || {
+            if let Some(inner) = weak.upgrade() {
+                let ice = ice_for_guest(&inner);
+                admit_with(&inner, &key, ice);
+            }
+        });
+        return;
+    }
+    admit_with(inner, key, ice_for_guest(inner));
+}
+
+fn admit_with(inner: &Arc<Inner>, key: &str, ice: Vec<peer::IceServer>) {
     let mut state = inner.state.lock();
     let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) else { return };
     let preset = inv.settings.preset;
-    let hide = inv.settings.hide_address && !ice.iter().all(|s| s.username.is_none());
+    // Hide my address only with a relay to go through
+    let hide = inv.settings.hide_address && ice.iter().any(|s| s.username.is_some());
     let echo = inv.echo;
     let Some(g) = inv.guest.as_mut() else { return };
     g.admitted = true;
     g.declined = false;
-    let Some(s) = g.proto.as_ref() else { return };
+    let Some(s) = g.proto.as_mut() else { return };
+    s.ice = ice.clone();
+    s.hide = hide;
     s.send(json!({
         "t": "admit",
         "ice": ice.iter().map(peer::IceServer::to_json).collect::<Vec<_>>(),
@@ -322,11 +342,12 @@ fn offer(inner: &Arc<Inner>, key: &str, gid: &str, msg: &Value) {
     let mut state = inner.state.lock();
     let server_port = state.server.as_ref().map_or(0, |s| s.port);
     let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) else { return };
-    let (slot, hide) = (inv.slot, inv.settings.hide_address);
+    let slot = inv.slot;
     let Some(g) = inv.guest.as_mut() else { return };
     let admitted = g.admitted;
     let renegotiate = g.peer.is_some() && pc == "call";
     let Some(s) = g.proto.as_mut().filter(|s| s.gid == gid) else { return };
+    let (ice, hide) = (s.ice.clone(), s.hide);
     if (!admitted && pc == "call") || epoch <= s.epoch && pc == "call" {
         return;
     }
@@ -366,8 +387,8 @@ fn offer(inner: &Arc<Inner>, key: &str, gid: &str, msg: &Value) {
     let ctx = peer::Context {
         key: key.clone(),
         sink: inner.sink.clone(),
-        ice: inner.config.ice.iter().map(|u| peer::IceServer::stun(u)).chain(inner.relay_logins()).collect(),
-        relay_only: hide && inner.relay_configured(),
+        ice: if ice.is_empty() { inner.config.ice.iter().map(|u| peer::IceServer::stun(u)).collect() } else { ice },
+        relay_only: hide,
         // the same-network guest's forwarded slot only on that path; else a random port
         udp_port: if server_port != 0 && inner.same_network(&key, &gid) { server_port + 1 + slot as u16 } else { 0 },
         changed: Arc::new(move || {
