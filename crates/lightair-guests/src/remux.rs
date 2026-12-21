@@ -314,7 +314,8 @@ fn read_cluster<R: Read + Seek>(r: &mut R, from: u64, limit: u64) -> io::Result<
                 let mut b = [0u8; 12];
                 let n = r.read(&mut b[..size.min(12) as usize])?;
                 if let Some(bh) = block_head(&b[..n], time) {
-                    let key = b.get(bh.track_len + 3).is_some_and(|flags| flags & 0x80 != 0);
+                    // a SimpleBlock: the track number, a 16-bit time, then its flags (0x80: a keyframe)
+                    let key = b.get(bh.track_len + 2).is_some_and(|flags| flags & 0x80 != 0);
                     cluster.frames.push(Frame { key, ..bh.frame });
                 }
             }
