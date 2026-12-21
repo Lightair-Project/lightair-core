@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 
 use crate::channel;
 use crate::signal::now_ms;
+
+#[path = "remux.rs"]
+mod remux;
 use crate::{Inner, b64};
 
 /// The largest piece (the protocol's limit).
@@ -300,10 +303,17 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
             if !matches!(container, "webm" | "mp4" | "pcm") {
                 return;
             }
+            // (a page reconnecting announces its tracks again, maybe before its clock is
+            // measured: the start already known stays)
+            let known = incoming.tracks.get(&tag).map(|t| t.started_at).filter(|s| *s > 0);
             let track = Track {
-                kind: v["kind"].as_str().filter(|k| matches!(*k, "camera" | "screen" | "audio")).unwrap_or("camera").into(),
+                kind: v["kind"]
+                    .as_str()
+                    .filter(|k| matches!(*k, "camera" | "screen" | "audio"))
+                    .unwrap_or("camera")
+                    .into(),
                 container: container.into(),
-                started_at: mac_time.unwrap_or(0),
+                started_at: mac_time.or(known).unwrap_or(0),
                 sample_rate: v["sampleRate"].as_u64().map_or(48_000, |r| r.clamp(8_000, 192_000) as u32),
                 channels: v["channels"].as_u64().map_or(1, |c| c.clamp(1, 8) as u16),
                 bits: v["bits"].as_u64().map_or(24, |b| if b == 16 { 16 } else { 24 }),
@@ -328,7 +338,8 @@ pub(crate) fn on_control(inner: &Arc<Inner>, key: &str, gid: &str, v: &Value) {
                 // here already (a resend after a break)
                 replies.push(json!({"t": "piece-ok", "rec": rec, "tag": tag, "n": n}));
             } else {
-                let track_bytes: u64 = incoming.pieces.iter().filter(|((t, _), _)| *t == tag).map(|(_, p)| p.size).sum();
+                let track_bytes: u64 =
+                    incoming.pieces.iter().filter(|((t, _), _)| *t == tag).map(|(_, p)| p.size).sum();
                 if track_bytes + size > MOST_TRACK {
                     replies.push(json!({"t": "piece-bad", "rec": rec, "tag": tag, "n": n, "reason": "too large"}));
                 } else {
@@ -454,7 +465,8 @@ pub(crate) fn on_bytes(inner: &Arc<Inner>, key: &str, _gid: &str, bytes: &[u8]) 
     };
     let Some(incoming) = u.incoming.get_mut(&(key.to_string(), rec.clone())) else { return };
     let reply = incoming.write(&rec, tag, n, offset, data);
-    let jobs = if reply.as_ref().is_some_and(|r| r["t"] == "piece-ok") { incoming.whole_tracks(&rec) } else { Vec::new() };
+    let jobs =
+        if reply.as_ref().is_some_and(|r| r["t"] == "piece-ok") { incoming.whole_tracks(&rec) } else { Vec::new() };
     if reply.is_some() {
         incoming.save(&rec);
     }
@@ -548,6 +560,7 @@ impl Incoming {
                 parts: (0..=last).map(|n| self.part(rec, tag, n)).collect(),
                 data_len: (0..=last).filter_map(|n| self.pieces.get(&(tag, n))).map(|p| p.size).sum(),
                 wav: (track.container == "pcm").then_some((track.sample_rate, track.channels, track.bits)),
+                container: track.container.clone(),
             });
             self.joining.push(tag);
         }
@@ -649,11 +662,18 @@ struct Join {
     parts: Vec<PathBuf>,
     data_len: u64,
     wav: Option<(u32, u16, u16)>,
+    container: String,
 }
 
 impl Join {
+    /// Joins the pieces beside the file, makes it proper (`remux`: a browser's WebM gets its
+    /// sizes, duration, cues and rate; Safari's MP4 its index), then puts it in place: the file's
+    /// name only ever holds a finished file.
     fn run(&self) -> std::io::Result<()> {
-        let mut f = File::create(&self.out)?;
+        let mut name = self.out.file_name().unwrap_or_default().to_os_string();
+        name.push(".joining");
+        let joining = self.out.with_file_name(name);
+        let mut f = File::create(&joining)?;
         if let Some((rate, channels, bits)) = self.wav {
             f.write_all(&wav_header(rate, channels, bits, self.data_len))?;
         }
@@ -661,6 +681,11 @@ impl Join {
             std::io::copy(&mut File::open(p)?, &mut f)?;
         }
         f.sync_all()?;
+        drop(f);
+        if let Err(e) = remux::finish(&joining, &self.container) {
+            tracing::warn!(%e, "guests: a guest's file couldn't be made proper; kept as recorded");
+        }
+        std::fs::rename(&joining, &self.out)?;
         for p in &self.parts {
             let _ = std::fs::remove_file(p);
         }
