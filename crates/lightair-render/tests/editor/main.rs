@@ -13,6 +13,7 @@ mod dubbing;
 mod ducking;
 mod envelope;
 mod keys;
+mod looks;
 mod loudness;
 mod marks;
 mod multicam;
