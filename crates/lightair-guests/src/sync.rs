@@ -251,3 +251,7 @@ impl Inner {
         self.delay += if d > 0.0 { d.min(RISE * dt) } else { d.max(-FALL * dt) };
     }
 }
+
+#[cfg(test)]
+#[path = "tests/sync.rs"]
+mod tests;

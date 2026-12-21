@@ -507,3 +507,7 @@ async fn look_at(out: &Out, state: &State, feed: &Feed, link: &mut Link) -> bool
     link.kbps = link.kbps.clamp(FLOOR_KBPS as f64, MOST_KBPS);
     (link.kbps - was).abs() >= 1.0
 }
+
+#[cfg(test)]
+#[path = "tests/program.rs"]
+mod tests;
