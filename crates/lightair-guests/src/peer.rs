@@ -509,7 +509,14 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
         .with(Slot::Custom(20_000), crate::sync::ReportTaker::new(reports))
         // the picture's resends held to a share of the guest's link, between the NACK
         // responder and the wire
-        .with(Slot::Custom(3_500), crate::program::ResendLimit::new(state.clone()));
+        .with(Slot::Custom(3_500), crate::program::ResendLimit::new(state.clone()))
+        // transport-wide sequence numbers on what goes out, and the guest's feedback on them read
+        // (a queue building on the way, what's lost): for the probe before a move to Normal
+        .with(Slot::TwccSender, rtc::interceptor::TwccSenderBuilder::new().build())
+        .with(
+            Slot::CongestionControl,
+            rtc::interceptor::CongestionControlBuilder::new(crate::program::DelayWatch::new(state.clone())).build(),
+        );
     let registry = register_default_interceptors(registry, &mut media).map_err(e)?;
     let servers = ctx
         .ice

@@ -123,6 +123,20 @@ const RESEND_OLDEST: Duration = Duration::from_millis(250);
 /// slow for what's sent (and, twice running, Normal is left at once).
 const RESENDS_TOO_MANY: f64 = 0.10;
 const RESENDS_SEVERE: f64 = 0.30;
+/// Before a guest on Small is moved back to Normal, the link is probed: copies of the pictures'
+/// packets just sent (the browser drops what it already has) added on top, rising to what Normal
+/// needs over [`PROBE_RAMP`] and held for [`PROBE_HOLD`]. The move happens only if they all
+/// arrive and no queue builds up on the way ([`PROBE_QUEUE`] over the quickest the guest's
+/// transport feedback has seen): the probe stops the moment either shows, long before a buffer
+/// on the way fills, so a link that can't take Normal never loses the picture or the sound to it.
+const PROBE_RAMP: Duration = Duration::from_secs(3);
+const PROBE_HOLD: Duration = Duration::from_millis(1500);
+const PROBE_QUEUE: Duration = Duration::from_millis(25);
+const PROBE_EVERY: Duration = Duration::from_millis(5);
+/// A queue this long on the way, on Normal, says the link is full.
+const QUEUE_FULL: Duration = Duration::from_millis(80);
+/// The packets kept for probing (the last few pictures').
+const PROBE_KEEP: usize = 200;
 
 /// The video section a guest's page offers for the program: a `recvonly` one that takes H.264
 /// (the page asks for it when admitted with `returnVideo`). Without one, nothing is sent.
@@ -337,6 +351,11 @@ pub(crate) async fn send(
     state.resends.ssrc.store(out.ssrc, Ordering::Relaxed);
     let mut look = tokio::time::interval(LOOK_EVERY);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // the probe before a move up: the pictures' last packets, and what it has sent and found
+    let mut recent: std::collections::VecDeque<rtc::rtp::Packet> = std::collections::VecDeque::new();
+    let mut probe: Option<Probe> = None;
+    let mut probe_tick = tokio::time::interval(PROBE_EVERY);
+    probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             frame = frames.recv() => {
@@ -388,8 +407,52 @@ pub(crate) async fn send(
                 (waiting_key, ask) = (false, false);
                 budget -= frame.bytes as f64;
                 let pace = (link.kbps.max(150.0) * 1000.0 / 8.0) * PACE;
-                if send_frame(&out, &frame, pt, &mut seq, ts_base, pace).await.is_err() {
+                if send_frame(&out, &frame, pt, &mut seq, ts_base, pace, &mut recent).await.is_err() {
                     (waiting_key, ask) = (true, true);
+                }
+            }
+            _ = probe_tick.tick(), if probe.is_some() => {
+                let Some(p) = probe.as_mut() else { continue };
+                let r = &state.resends;
+                let queue = Duration::from_micros(r.queue_us.load(Ordering::Relaxed) as u64);
+                // packets sent since it began, reported lost (two: one can be a report racing its packet)
+                let lost = r.probe_lost.load(Ordering::Relaxed).saturating_sub(p.fb_lost);
+                let took = p.started.elapsed();
+                let failed = queue > PROBE_QUEUE || lost > 1 || v.on != ReturnQuality::Small || v.to.is_some();
+                if failed || took >= PROBE_RAMP + PROBE_HOLD {
+                    *r.probe_from.lock() = None;
+                }
+                if failed {
+                    // the link can't take Normal (or something else moved): a longer wait
+                    v.up_after = (v.up_after * 2).min(UP_AFTER_MOST);
+                    tracing::info!(queue_ms = queue.as_millis() as u64, lost, after_ms = took.as_millis() as u64,
+                        wait_s = v.up_after.as_secs(), "guests: a guest's link didn't take the probe for Normal");
+                    probe = None;
+                    continue;
+                }
+                if took >= PROBE_RAMP + PROBE_HOLD {
+                    tracing::info!(queue_ms = queue.as_millis() as u64, "guests: a guest's link took the probe for Normal");
+                    probe = None;
+                    v.to = Some(ReturnQuality::Normal);
+                    v.ask_to = !program.feed(ReturnQuality::Normal).ask_keyframe();
+                    v.upped_at = Some(Instant::now());
+                    show(&v);
+                    changed();
+                    continue;
+                }
+                // what's added on top of Small, rising to what Normal needs with its margin
+                let extra = (ReturnQuality::Normal.kbps() as f64 * DOWN_MARGIN - ReturnQuality::Small.kbps() as f64)
+                    * (took.as_secs_f64() / PROBE_RAMP.as_secs_f64()).min(1.0);
+                let now = Instant::now();
+                p.due += now.duration_since(p.last).as_secs_f64() * extra * 1000.0 / 8.0;
+                p.last = now;
+                while p.due > 0.0 && !p.copies.is_empty() {
+                    let copy = p.copies[p.next % p.copies.len()].clone();
+                    p.next += 1;
+                    p.due -= (copy.payload.len() + 12) as f64;
+                    if out.track.write_rtp(copy).await.is_err() {
+                        break;
+                    }
                 }
             }
             _ = look.tick() => {
@@ -428,7 +491,30 @@ pub(crate) async fn send(
                     link.kbps = link.kbps.min(ReturnQuality::Normal.kbps() as f64 * UP_MARGIN * 1.05);
                 }
                 let kbps = link.kbps;
-                if let Some(to) = v.decide(kbps, Instant::now()) {
+                let decided = if probe.is_some() { None } else { v.decide(kbps, Instant::now()) };
+                if decided == Some(ReturnQuality::Normal) && v.on == ReturnQuality::Small {
+                    // not yet: the link is probed first
+                    v.upped_at = None;
+                    let queue = state.resends.queue_us.load(Ordering::Relaxed) as u64;
+                    if queue > PROBE_QUEUE.as_micros() as u64 {
+                        v.up_after = (v.up_after * 2).min(UP_AFTER_MOST);
+                    } else {
+                        tracing::info!("guests: a guest's link is probed for Normal");
+                        let now = Instant::now();
+                        probe = Some(Probe {
+                            started: now,
+                            last: now,
+                            due: 0.0,
+                            next: 0,
+                            fb_lost: state.resends.probe_lost.load(Ordering::Relaxed),
+                            // copies of what went before it only: anything newer is told apart
+                            // by its sequence number as sent new
+                            copies: recent.iter().cloned().collect(),
+                        });
+                        state.resends.probe_new_from.store(seq as u32, Ordering::Relaxed);
+                        *state.resends.probe_from.lock() = Some(now);
+                    }
+                } else if let Some(to) = decided {
                     tracing::info!(from = v.on.label(), to = to.label(), kbps = kbps as u32,
                         "guests: a guest's return picture is to move");
                     v.to = Some(to);
@@ -465,7 +551,30 @@ async fn payload_type(sender: &Arc<dyn RtpSender>) -> u8 {
 }
 
 /// Sends one picture's packets, no faster than `pace` bytes a second.
-async fn send_frame(out: &Out, frame: &Frame, pt: u8, seq: &mut u16, ts_base: u32, pace: f64) -> Result<(), ()> {
+/// A probe of the link for Normal, under way.
+struct Probe {
+    started: Instant,
+    last: Instant,
+    /// Bytes due to go now, and the next of the kept packets to copy.
+    due: f64,
+    next: usize,
+    /// The probe's lost packets counted before it started.
+    fb_lost: u64,
+    /// The packets it sends copies of: the pictures' last, as they were when it began.
+    copies: Vec<rtc::rtp::Packet>,
+}
+
+/// Sends one picture's packets, no faster than `pace` bytes a second; the last few kept in
+/// `recent` for a probe.
+async fn send_frame(
+    out: &Out,
+    frame: &Frame,
+    pt: u8,
+    seq: &mut u16,
+    ts_base: u32,
+    pace: f64,
+    recent: &mut std::collections::VecDeque<rtc::rtp::Packet>,
+) -> Result<(), ()> {
     let start = Instant::now();
     let mut sent = 0usize;
     let last = frame.payloads.len().saturating_sub(1);
@@ -483,6 +592,10 @@ async fn send_frame(out: &Out, frame: &Frame, pt: u8, seq: &mut u16, ts_base: u3
             payload: payload.clone(),
         };
         *seq = seq.wrapping_add(1);
+        if recent.len() >= PROBE_KEEP {
+            recent.pop_front();
+        }
+        recent.push_back(packet.clone());
         out.track.write_rtp(packet).await.map_err(|_| ())?;
         sent += payload.len() + 12;
         let due = Duration::from_secs_f64(sent as f64 / pace);
@@ -541,6 +654,12 @@ async fn look_at(out: &Out, state: &State, feed: &Feed, link: &mut Link) -> f64 
             link.kbps = link.kbps * 1.05 + 10.0;
         }
     }
+    // a queue building on the way to them (their transport feedback): the link is full
+    let queue = Duration::from_micros(state.resends.queue_us.load(Ordering::Relaxed) as u64);
+    if queue > QUEUE_FULL && link.hold_until.is_none_or(|t| now >= t) {
+        link.kbps *= 0.8;
+        link.hold_until = Some(now + Duration::from_secs(2));
+    }
     // the pictures' packets keep being asked for again: more is sent than the link carries
     if resends > RESENDS_TOO_MANY {
         link.kbps *= 1.0 - 0.5 * resends.min(0.8);
@@ -569,6 +688,87 @@ pub(crate) struct Resends {
     /// Bytes resent, and packets not resent (too old, or over the budget), all along.
     pub resent_bytes: AtomicU64,
     pub refused: AtomicU64,
+    /// From the guest's transport feedback ([`DelayWatch`]): the queue on the way now (µs over
+    /// the quickest lately), and packets reported lost, all along.
+    pub queue_us: AtomicU32,
+    pub fb_lost: AtomicU64,
+    /// While a probe runs: when it began, and packets sent since then reported lost.
+    pub probe_from: parking_lot::Mutex<Option<Instant>>,
+    pub probe_lost: AtomicU64,
+    /// The picture's first sequence number sent new since the probe began: its copies are older
+    /// (the browser reports nothing for a copy of what it has, so their loss says nothing).
+    pub probe_new_from: AtomicU32,
+}
+
+/// Reads the guest's transport-wide feedback (when and whether each packet arrived): how long a
+/// queue is building on the way to them, and what was lost, for the probe before a move to Normal
+/// and the estimate. Driven by the congestion-control interceptor, which records what leaves and
+/// matches the feedback to it; it sets no rate itself.
+pub(crate) struct DelayWatch {
+    state: Arc<State>,
+    base: Instant,
+    /// The quickest a packet has come (arrival minus departure, on the guest's clock minus ours),
+    /// per span of a second, over the last ten.
+    minima: std::collections::VecDeque<f64>,
+    span: Option<(Instant, f64)>,
+}
+
+impl DelayWatch {
+    pub fn new(state: Arc<State>) -> DelayWatch {
+        DelayWatch { state, base: Instant::now(), minima: Default::default(), span: None }
+    }
+}
+
+impl rtc::interceptor::BandwidthEstimator for DelayWatch {
+    fn on_reports(&mut self, now: Instant, reports: &[rtc::interceptor::PacketReport]) {
+        let mut newest: Option<f64> = None;
+        let mut lost = 0u64;
+        for r in reports {
+            match r.arrival.filter(|_| r.arrived) {
+                Some(at) => {
+                    let d = at.as_secs_f64() - r.departure.saturating_duration_since(self.base).as_secs_f64();
+                    match &mut self.span {
+                        Some((start, least)) if now.duration_since(*start) < Duration::from_secs(1) => {
+                            *least = least.min(d)
+                        }
+                        _ => {
+                            if let Some((_, least)) = self.span.take() {
+                                self.minima.push_back(least);
+                                if self.minima.len() > 10 {
+                                    self.minima.pop_front();
+                                }
+                            }
+                            self.span = Some((now, d));
+                        }
+                    }
+                    newest = Some(newest.map_or(d, |n: f64| n.max(d)));
+                }
+                None => {
+                    lost += 1;
+                    let res = &self.state.resends;
+                    let copy = r.ssrc == res.ssrc.load(Ordering::Relaxed)
+                        && r.rtp_sequence_number.wrapping_sub(res.probe_new_from.load(Ordering::Relaxed) as u16)
+                            >= 0x8000;
+                    if !copy && res.probe_from.lock().is_some_and(|t| r.departure >= t) {
+                        res.probe_lost.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if lost > 0 {
+            self.state.resends.fb_lost.fetch_add(lost, Ordering::Relaxed);
+        }
+        if let Some(d) = newest {
+            let least = self.minima.iter().copied().chain(self.span.map(|s| s.1)).fold(f64::INFINITY, f64::min);
+            let queue = ((d - least).max(0.0) * 1e6) as u32;
+            self.state.resends.queue_us.store(queue, Ordering::Relaxed);
+        }
+    }
+
+    fn target_bitrate(&self) -> f64 {
+        // nothing paces by it: the connection sets its own rates
+        ReturnQuality::Normal.kbps() as f64 * 1000.0
+    }
 }
 
 /// Holds a connection's resends of lost picture packets to a share of its guest's link
@@ -646,8 +846,11 @@ impl rtc::sansio::Protocol<rtc::interceptor::TaggedPacket, rtc::interceptor::Tag
                 }
             } else {
                 let n = self.sent_at.len();
-                self.sent_at[seq as usize % n] = (seq, Some(msg.now));
-                self.state.resends.originals.fetch_add(1, Ordering::Relaxed);
+                // a copy for a probe goes as it is (its first time stays the one that counts)
+                if !matches!(self.sent_at[seq as usize % n], (s, Some(_)) if s == seq) {
+                    self.sent_at[seq as usize % n] = (seq, Some(msg.now));
+                    self.state.resends.originals.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         self.write.push_back(msg);
