@@ -49,6 +49,10 @@ impl PushStamp {
     }
 }
 
+/// How far a timed source's sound may run ahead of its set age before the excess is let go
+/// (ns): more than its bursts and jitter, far less than a slow catch-up would take.
+const TIMED_SLACK_NS: f64 = 80_000_000.0;
+
 /// The furthest a ratio is nudged (±0.5 %, 5,000 ppm): far more than any two clocks differ.
 pub const MOST_CORRECTION: f64 = 0.005;
 
@@ -353,8 +357,15 @@ impl DriftInput {
             self.primed = true;
             self.control.restart();
         }
-        // far ahead (the source delivered a backlog at once): back to the target
-        let most = self.control.target() * 4.0 + self.block as f64 * 8.0 + 4_096.0;
+        // far ahead (the source delivered a backlog at once): back to the target. A timed
+        // source's sound has a set age, so a backlog beyond it (sound that piled up while the
+        // call came up) is let go at once rather than played out slowly: its picture is shown at
+        // the set age, and a guest's voice comes back to the others no later than it must
+        let most = if self.is_timed() {
+            self.control.target() + (self.per_ns * TIMED_SLACK_NS).max(self.block as f64 * 4.0)
+        } else {
+            self.control.target() * 4.0 + self.block as f64 * 8.0 + 4_096.0
+        };
         if fill as f64 > most {
             let drop = (fill as f64 - self.control.target()) as usize;
             let drop = drop.min(avail) * self.channels;

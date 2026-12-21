@@ -37,6 +37,7 @@ mod signal;
 mod sps;
 mod storage;
 mod stun;
+mod sync;
 mod tls;
 mod turn;
 mod upload;
@@ -299,6 +300,13 @@ pub trait Sink: Send + Sync + 'static {
     fn picture(&self, _key: &str, _picture: &Picture, _pts_90k: u64) {}
     /// Sound, interleaved.
     fn audio(&self, key: &str, samples: &[f32], channels: u32, rate: u32);
+    /// Sound, interleaved, with the moment its first frame is to be played: the picture captured
+    /// with it is handed over to be shown then too (the guest's sender reports put both on one
+    /// clock, a small delay absorbs the picture coming later). `None`
+    /// until the guest's clock is known: as soon as it can.
+    fn audio_at(&self, key: &str, samples: &[f32], channels: u32, rate: u32, _at: Option<Instant>) {
+        self.audio(key, samples, channels, rate);
+    }
     /// The invite's [`Status`] may have changed.
     fn changed(&self, key: &str);
     /// The host's [`NetworkCheck`] changed (checked again, or the network changed).
@@ -1156,6 +1164,15 @@ impl Guests {
         let state = self.inner.state.lock();
         let p = state.invites.iter().find(|i| i.key == key)?.guest.as_ref()?.peer.as_ref()?;
         p.state.connected.load(Ordering::Relaxed).then(|| *p.state.stats.lock())
+    }
+
+    /// How long `key`'s guest's picture and sound are held so they play together (what the
+    /// picture needs to catch up with the sound; the sound they hear back waits as long).
+    pub fn playout_delay(&self, key: &str) -> Option<Duration> {
+        let state = self.inner.state.lock();
+        let p = state.invites.iter().find(|i| i.key == key)?.guest.as_ref()?.peer.as_ref()?;
+        let ms = p.state.playout_ms.load(Ordering::Relaxed);
+        (ms > 0).then(|| Duration::from_millis(ms as u64))
     }
 
     /// The last `most` calls from the local log of routes, newest last (each a JSON object: `at`,

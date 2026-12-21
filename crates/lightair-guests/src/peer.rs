@@ -15,6 +15,9 @@
 //! (`program`): one encode for every guest, each connection pacing and dropping what its guest's
 //! link can't carry, on a task apart from the sound's.
 //!
+//! The guest's picture and sound are played together (`sync`): each picture is handed on when
+//! it's due, each block of sound with the moment it's to be played.
+//!
 //! Pictures are put together from RTP here (out-of-order packets reordered, lost ones asked for
 //! again by NACK, a new keyframe asked for when a picture can't be finished) and handed on as
 //! H.264 access units in Annex B, or VP8 frames decoded here (`vp8`); the sound is decoded to
@@ -27,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rtc::interceptor::Registry;
+use rtc::interceptor::{Registry, Slot};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
@@ -106,6 +109,8 @@ pub(crate) struct State {
     pub video_kbps: AtomicU32,
     /// Pictures were dropped before reaching the connection's sender (it was behind).
     pub video_behind: AtomicBool,
+    /// How long the guest's picture and sound are held to play together (ms).
+    pub playout_ms: AtomicU32,
 }
 
 /// What a connection tells its owner (the guests protocol's side of it), on the runtime's
@@ -333,6 +338,8 @@ struct Handler {
     /// The answer's first section's id, for candidates that don't say.
     mid: Arc<parking_lot::Mutex<String>>,
     offered_at: Instant,
+    /// The guest's clock, from their sender reports.
+    clock: Arc<crate::sync::Clock>,
 }
 
 #[async_trait::async_trait]
@@ -371,11 +378,11 @@ impl PeerConnectionEventHandler for Handler {
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         let kind = track.kind().await;
-        let (ctx, state) = (self.ctx.clone(), self.state.clone());
+        let (ctx, state, clock) = (self.ctx.clone(), self.state.clone(), self.clock.clone());
         tokio::spawn(async move {
             match kind {
-                RtpCodecKind::Video => receive_video(track, ctx, state).await,
-                RtpCodecKind::Audio => receive_audio(track, ctx).await,
+                RtpCodecKind::Video => receive_video(track, ctx, state, clock).await,
+                RtpCodecKind::Audio => receive_audio(track, ctx, clock).await,
                 _ => {}
             }
         });
@@ -475,7 +482,11 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
         media.register_codec(c, RtpCodecKind::Video).map_err(e)?;
     }
     media.register_codec(audio_codec.clone(), RtpCodecKind::Audio).map_err(e)?;
-    let registry = register_default_interceptors(Registry::new(), &mut media).map_err(e)?;
+    // the guest's sender reports kept, to play their picture and sound together
+    let reports = crate::sync::Reports::default();
+    let clock = Arc::new(crate::sync::Clock::new(reports.clone()));
+    let registry = Registry::new().with(Slot::Custom(20_000), crate::sync::ReportTaker::new(reports));
+    let registry = register_default_interceptors(registry, &mut media).map_err(e)?;
     let servers = ctx
         .ice
         .iter()
@@ -500,6 +511,7 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
         control_here: control_here.clone(),
         mid: mid.clone(),
         offered_at,
+        clock,
     };
     let runtime = default_runtime().ok_or("no runtime")?;
     // IPv6 too when there's a way out over it; the port this guest's slot forwards (same
@@ -888,12 +900,23 @@ fn with_candidate(sdp: &str, candidate: &str) -> String {
     out
 }
 
-async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, state: Arc<State>) {
+async fn receive_video(
+    track: Arc<dyn TrackRemote>,
+    ctx: Arc<Context>,
+    state: Arc<State>,
+    clock: Arc<crate::sync::Clock>,
+) {
     let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
     let is_vp8 = track.codec(ssrc).await.is_some_and(|c| c.mime_type.eq_ignore_ascii_case(MIME_TYPE_VP8));
     let mut pictures = Assembler { vp8: is_vp8, ..Assembler::default() };
     let vp8 = if is_vp8 { crate::vp8::decoder(ctx.key.clone(), ctx.sink.clone()) } else { None };
     state.vp8.store(is_vp8, Ordering::Relaxed);
+    // pictures handed on when they're due (with the sound captured with them), by a task of
+    // their own
+    let (due_tx, due_rx) = tokio::sync::mpsc::channel(PLAYOUT_MOST);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let lead = if is_vp8 { crate::sync::DECODE_LEAD_VP8 } else { crate::sync::DECODE_LEAD };
+    tokio::spawn(play_out(due_rx, ctx.clone(), vp8, lead, dropped.clone()));
     let mut keyframe_seen = false;
     let ask = |track: &Arc<dyn TrackRemote>| {
         let track = track.clone();
@@ -912,6 +935,10 @@ async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, state: Ar
         };
         let now = Instant::now();
         let mut lost = false;
+        // a picture the decoder or the playout couldn't take: a keyframe again
+        if dropped.swap(false, Ordering::Relaxed) {
+            keyframe_seen = false;
+        }
         pictures.push(
             packet,
             now,
@@ -921,15 +948,10 @@ async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, state: Ar
                 if key && let Some((w, h)) = if is_vp8 { crate::vp8::size(unit) } else { crate::sps::size(unit) } {
                     state.size.store((w.min(0xffff) << 16) | h.min(0xffff), Ordering::Relaxed);
                 }
-                match &vp8 {
-                    // dropped if the decoder is behind (a keyframe is asked for then)
-                    Some(d) => {
-                        if d.try_send((unit.to_vec(), pts)).is_err() {
-                            keyframe_seen = false;
-                        }
-                    }
-                    None if !is_vp8 => ctx.sink.video(&ctx.key, unit, pts),
-                    None => {}
+                let due = clock.picture(ssrc, pts as u32, now);
+                state.playout_ms.store(clock.delay().as_millis() as u32, Ordering::Relaxed);
+                if due_tx.try_send((due, unit.to_vec(), pts)).is_err() {
+                    keyframe_seen = false;
                 }
             },
             &mut lost,
@@ -946,11 +968,46 @@ async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, state: Ar
     }
 }
 
-async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
+/// Pictures waiting to be shown at most (about two seconds).
+const PLAYOUT_MOST: usize = 60;
+
+/// Hands each picture on when it's due (`lead` early, for decoding): to the app (H.264) or to
+/// the VP8 decoder. A picture with no time yet (the guest's clock isn't known) goes at once.
+async fn play_out(
+    mut pictures: tokio::sync::mpsc::Receiver<(Option<Instant>, Vec<u8>, u64)>,
+    ctx: Arc<Context>,
+    vp8: Option<std::sync::mpsc::SyncSender<crate::vp8::Frame>>,
+    lead: Duration,
+    dropped: Arc<AtomicBool>,
+) {
+    while let Some((due, unit, pts)) = pictures.recv().await {
+        if let Some(due) = due {
+            let now = Instant::now();
+            let at = due.checked_sub(lead).unwrap_or(due);
+            if at > now {
+                // never longer than the most the delay can be (a clock gone wrong)
+                let wait = (at - now).min(crate::sync::MOST_DELAY + Duration::from_millis(100));
+                tokio::time::sleep(wait).await;
+            }
+        }
+        match &vp8 {
+            // dropped if the decoder is behind (a keyframe is asked for then)
+            Some(d) => {
+                if d.try_send((unit, pts)).is_err() {
+                    dropped.store(true, Ordering::Relaxed);
+                }
+            }
+            None => ctx.sink.video(&ctx.key, &unit, pts),
+        }
+    }
+}
+
+async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, clock: Arc<crate::sync::Clock>) {
     let Some(mut decoder) = opus::Decoder::new() else {
         tracing::warn!("guests: no Opus decoder");
         return;
     };
+    let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
     let mut last: Option<u16> = None;
     while let Some(event) = track.poll().await {
         let TrackRemoteEvent::OnRtpPacket(packet) = event else {
@@ -959,6 +1016,8 @@ async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
             }
             continue;
         };
+        // when this packet's sound is to be played, on the guest's clock mapped here
+        let at = clock.sound(ssrc, packet.header.timestamp, Instant::now());
         let seq = packet.header.sequence_number;
         if let Some(l) = last {
             let ahead = seq.wrapping_sub(l);
@@ -966,18 +1025,21 @@ async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
                 // late or repeated: already concealed
                 continue;
             }
-            // a few packets lost: concealed, 20 ms each
-            for _ in 1..ahead.min(6) {
+            // a few packets lost: concealed, 20 ms each, played where they would have been
+            let missing = ahead.min(6);
+            for k in 1..missing {
                 let pcm = decoder.decode(None, opus::FRAME);
                 if !pcm.is_empty() {
-                    ctx.sink.audio(&ctx.key, pcm, 2, opus::RATE);
+                    let back = Duration::from_millis(20 * u64::from(missing - k));
+                    let at = at.and_then(|a| a.checked_sub(back));
+                    ctx.sink.audio_at(&ctx.key, pcm, 2, opus::RATE, at);
                 }
             }
         }
         last = Some(seq);
         let pcm = decoder.decode(Some(&packet.payload), opus::FRAME);
         if !pcm.is_empty() {
-            ctx.sink.audio(&ctx.key, pcm, 2, opus::RATE);
+            ctx.sink.audio_at(&ctx.key, pcm, 2, opus::RATE, at);
         }
     }
 }
