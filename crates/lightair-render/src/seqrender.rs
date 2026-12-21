@@ -59,6 +59,9 @@ fn composition_size(m: &Media) -> (u32, u32) {
 const BLUR_SAMPLES: usize = 24;
 const BLUR_STEP_PX: f32 = 1.5;
 
+/// A picture read from a file: RGBA, and its size.
+type Still = (Vec<u8>, (u32, u32));
+
 /// A layer, before it's handed to the compositor.
 #[derive(Clone)]
 struct Pic {
@@ -261,6 +264,8 @@ pub struct SequenceRenderer {
     streams: HashMap<Id, Stream>,
     /// Stills, by medium: RGBA and size.
     stills: HashMap<Id, (Vec<u8>, (u32, u32))>,
+    /// Your own layouts' picture slots' files, read (by path).
+    slot_images: HashMap<String, Option<Still>>,
     /// Takes, by medium: drawn with their screen recording look at the sequence's size.
     takes: HashMap<Id, (Renderer, Option<PathBuf>)>,
     /// The studio_takes' looks, by medium (read once; the layouts track cuts a take's screen to
@@ -391,6 +396,7 @@ impl SequenceRenderer {
             blur_samples: BLUR_SAMPLES,
             streams: HashMap::new(),
             stills: HashMap::new(),
+            slot_images: HashMap::new(),
             takes: HashMap::new(),
             take_looks: Default::default(),
             made: Default::default(),
@@ -1304,6 +1310,163 @@ impl SequenceRenderer {
             self.canvas = Some((self.seq.zooms.clone(), cam));
         }
         self.canvas.as_ref().map(|(_, c)| c.at(t))
+    }
+
+    /// The layout over `t` when it's one of your own, and that layout (cloned).
+    fn yours_at(&self, t: u64) -> Option<(crate::edit::CamLayout, crate::edit::CustomLayout)> {
+        let layouts = &self.seq.layouts;
+        let i = layouts
+            .iter()
+            .position(|l| l.start_ms <= t && t < l.end_ms)
+            .or_else(|| layouts.iter().rposition(|l| l.end_ms <= t))?;
+        let l = &layouts[i];
+        let custom =
+            l.custom.and_then(|id| self.seq.custom_layout(id)).filter(|_| l.kind == crate::edit::LayoutKind::Yours)?;
+        Some((l.clone(), custom.clone()))
+    }
+
+    /// A slot's box on the output (px) and its corners' radius.
+    fn slot_box(&self, sl: &crate::edit::CustomSlot) -> ((f32, f32, f32, f32), f32) {
+        let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
+        let r = (sl.rect.0 * ow, sl.rect.1 * oh, sl.rect.2 * ow, sl.rect.3 * oh);
+        let radius = r.2.min(r.3)
+            * match sl.shape {
+                crate::edit::SlotShape::Square => 0.0,
+                crate::edit::SlotShape::Rounded => 0.12,
+                crate::edit::SlotShape::Circle => 0.5,
+            };
+        (r, radius)
+    }
+
+    /// A soft shadow under box `r` (px, corners `radius`): the frame darkened under a larger,
+    /// feathered box a little below. `strength` 1 soft, 2 strong.
+    fn box_shadow(&self, r: (f32, f32, f32, f32), radius: f32, strength: u8) -> Pic {
+        let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
+        let (spread, opacity) = if strength >= 2 { (oh * 0.035, 0.7) } else { (oh * 0.02, 0.45) };
+        let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0 + spread * 0.5);
+        let (hw, hh) = (r.2 / 2.0 + spread * 0.5, r.3 / 2.0 + spread * 0.5);
+        Pic {
+            picture: Picture::Rgba(Vec::new()),
+            size: self.out,
+            center: (cx, cy),
+            draw: (2.0 * hw, 2.0 * hh),
+            rotation: 0.0,
+            opacity,
+            premultiplied: false,
+            filter: crate::sequence::Filter { brightness: -0.6, ..Default::default() },
+            masks: Vec::new(),
+            effects: Vec::new(),
+            time: 0.0,
+            uv: ((cx - hw) / ow, (cy - hh) / oh, 2.0 * hw / ow, 2.0 * hh / oh),
+            turn: 0.0,
+            cut: Some(crate::compose::Cut {
+                centre: (cx, cy),
+                half: (hw, hh),
+                radius: radius + spread * 0.5,
+                feather: spread * 1.8,
+                border: 0.0,
+                border_color: [0.0; 4],
+            }),
+            blend: Default::default(),
+            key: None,
+            mask: None,
+            matte: None,
+            unpremultiply: true,
+            linear: false,
+            tilt: (0.0, 0.0),
+            adjust: true,
+            grade: None,
+            curves: None,
+        }
+    }
+
+    /// Camera clip `c`'s slot's shadow at `t`, when its layout is one of your own and its slot
+    /// has one.
+    fn camera_shadow(&self, c: &Clip, t: u64) -> Option<Pic> {
+        let (l, custom) = self.yours_at(t)?;
+        let cameras = self.seq.cameras();
+        let me = cameras.iter().position(|m| *m == c.media)?;
+        let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        let (by_camera, _) = l.yours_slots(fw / fh.max(1.0), cameras.len(), t, &custom);
+        let sl = by_camera.get(me).copied().flatten().filter(|s| s.shadow > 0)?;
+        let (r, radius) = self.slot_box(sl);
+        // (it fades in and out with its camera)
+        let mut p = self.box_shadow(r, radius, sl.shadow);
+        p.opacity *= c.transform.opacity.clamp(0.0, 1.0);
+        Some(p)
+    }
+
+    /// Your own layout's picture slots at `t`: each file covering (or fitted in) its box, its
+    /// shape, border and shadow.
+    fn slot_pictures(&mut self, t: u64) -> Vec<Pic> {
+        let Some((l, custom)) = self.yours_at(t) else { return Vec::new() };
+        let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        let cameras = self.seq.cameras().len();
+        let (_, pictures) = l.yours_slots(fw / fh.max(1.0), cameras, t, &custom);
+        let pictures: Vec<crate::edit::CustomSlot> = pictures.into_iter().cloned().collect();
+        let k = l.arrived(t);
+        let mut out = Vec::new();
+        for sl in &pictures {
+            let crate::edit::SlotShows::Picture(file) = &sl.shows else { continue };
+            if !self.slot_images.contains_key(file) {
+                // (a picture's size as a medium reads it)
+                let read = crate::sequence::Media::from_file(std::path::Path::new(file)).ok().and_then(|p| {
+                    let s = (2048.0 / p.width.max(p.height).max(1) as f32).min(1.0);
+                    let size = (even(p.width as f32 * s), even(p.height as f32 * s));
+                    media::frame_at(std::path::Path::new(file), 0, size).ok().map(|f| (f, size))
+                });
+                self.slot_images.insert(file.clone(), read);
+            }
+            let Some(Some((rgba, (iw, ih)))) = self.slot_images.get(file).cloned() else { continue };
+            let (r, radius) = self.slot_box(sl);
+            if sl.shadow > 0 {
+                let mut sh = self.box_shadow(r, radius, sl.shadow);
+                sh.opacity *= k;
+                out.push(sh);
+            }
+            let (iwf, ihf) = (iw as f32, ih as f32);
+            let s = if sl.fit { (r.2 / iwf).min(r.3 / ihf) } else { (r.2 / iwf).max(r.3 / ihf) };
+            let shown = if sl.fit { (iwf / 2.0, ihf / 2.0) } else { (r.2 / 2.0 / s, r.3 / 2.0 / s) };
+            let oh = self.out.1 as f32;
+            let border = sl.border.map(|(rgb, f)| {
+                let c = |v: u32| ((v & 0xFF) as f32) / 255.0;
+                ((f * oh) / s, [c(rgb >> 16), c(rgb >> 8), c(rgb), 1.0])
+            });
+            out.push(Pic {
+                picture: Picture::Rgba(rgba),
+                size: (iw, ih),
+                center: (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0),
+                draw: (iwf * s, ihf * s),
+                rotation: 0.0,
+                opacity: k,
+                premultiplied: false,
+                filter: Default::default(),
+                masks: Vec::new(),
+                effects: Vec::new(),
+                time: 0.0,
+                uv: (0.0, 0.0, 1.0, 1.0),
+                turn: 0.0,
+                cut: Some(crate::compose::Cut {
+                    centre: (iwf / 2.0, ihf / 2.0),
+                    half: shown,
+                    radius: radius / s,
+                    feather: 1.0 / s,
+                    border: border.map_or(0.0, |b| b.0),
+                    border_color: border.map_or([0.0; 4], |b| b.1),
+                }),
+                blend: Default::default(),
+                key: None,
+                mask: None,
+                matte: None,
+                unpremultiply: false,
+                linear: false,
+                tilt: (0.0, 0.0),
+                adjust: false,
+                grade: None,
+                curves: None,
+            });
+        }
+        out
     }
 
     /// The loupe on the zoom track at `t`: its soft shadow (a picture over the frame) and where
@@ -2603,12 +2766,19 @@ impl SequenceRenderer {
                 }
             }
             if c.role == Some(TakeRole::Camera) {
+                // its slot's shadow under it (a layout of your own)
+                if let Some(shadow) = self.camera_shadow(c, t) {
+                    pics.insert(first, shadow);
+                }
                 cameras.push((c.id, first..pics.len()));
             }
             if moves {
                 animated.push((c.clone(), first..pics.len()));
             }
         }
+        // a layout of your own's pictures, over the rest
+        let slot_pics = self.slot_pictures(t);
+        pics.extend(slot_pics);
         let main_pic = main_pic.filter(|i| *i < pics.len()).map(|i| &pics[i]);
         let fill = self.background(main_pic);
         let filled = fill.len();

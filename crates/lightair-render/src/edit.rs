@@ -677,6 +677,43 @@ impl CamLayout {
         arr
     }
 
+    /// Your own layout's slots at `t` with `cameras` cameras on a frame of `aspect` (w/h): each
+    /// camera's slot (by camera, A first; none: not shown), as [`CamLayout::arrange_at`] assigns
+    /// them, and its picture slots.
+    pub fn yours_slots<'a>(
+        &self,
+        aspect: f32,
+        cameras: usize,
+        t: u64,
+        custom: &'a CustomLayout,
+    ) -> (Vec<Option<&'a CustomSlot>>, Vec<&'a CustomSlot>) {
+        let speaker = self.follow.as_ref().and_then(|f| f.at(t)).map(|c| c as usize);
+        let mut by_camera: Vec<Option<&CustomSlot>> = vec![None; cameras.max(1)];
+        let mut taken: Vec<usize> = Vec::new();
+        let mut pictures = Vec::new();
+        for sl in custom.slots(aspect) {
+            let want = match sl.shows {
+                SlotShows::Camera(i) => Some(i as usize),
+                SlotShows::Speaker => speaker.or(Some(0)),
+                SlotShows::Picture(_) => {
+                    pictures.push(sl);
+                    continue;
+                }
+                SlotShows::Screen => continue,
+            };
+            let pick = want
+                .filter(|c| *c < cameras && !taken.contains(c))
+                .or_else(|| (0..cameras).find(|c| !taken.contains(c)));
+            if let Some(c) = pick {
+                taken.push(c);
+                if let Some(b) = by_camera.get_mut(c) {
+                    *b = Some(sl);
+                }
+            }
+        }
+        (by_camera, pictures)
+    }
+
     /// Every camera unseen in the bubble's place (where one that isn't shown waits), the screen
     /// where its clip puts it.
     fn rest(&self, _frame: (f32, f32), cameras: usize, bubble: Rect, radius: f32) -> Arranged {
