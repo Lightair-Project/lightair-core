@@ -116,6 +116,8 @@ pub(crate) struct State {
     pub video_on: AtomicU8,
     pub video_to: AtomicU8,
     pub video_cap: AtomicU32,
+    /// The picture's resends: what's asked for again and what goes (`program::ResendLimit`).
+    pub resends: crate::program::Resends,
 }
 
 /// What a connection tells its owner (the guests protocol's side of it), on the runtime's
@@ -502,7 +504,12 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     // the guest's sender reports kept, to play their picture and sound together
     let reports = crate::sync::Reports::default();
     let clock = Arc::new(crate::sync::Clock::new(reports.clone()));
-    let registry = Registry::new().with(Slot::Custom(20_000), crate::sync::ReportTaker::new(reports));
+    let state = Arc::new(State::default());
+    let registry = Registry::new()
+        .with(Slot::Custom(20_000), crate::sync::ReportTaker::new(reports))
+        // the picture's resends held to a share of the guest's link, between the NACK
+        // responder and the wire
+        .with(Slot::Custom(3_500), crate::program::ResendLimit::new(state.clone()));
     let registry = register_default_interceptors(registry, &mut media).map_err(e)?;
     let servers = ctx
         .ice
@@ -516,7 +523,6 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     let policy = if ctx.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
     let config = RTCConfigurationBuilder::new().with_ice_servers(servers).with_ice_transport_policy(policy).build();
     let (gathered_tx, mut gathered) = tokio::sync::mpsc::channel(1);
-    let state = Arc::new(State::default());
     let control: Arc<parking_lot::Mutex<Option<Arc<dyn DataChannel>>>> = Arc::default();
     let control_here = Arc::new(tokio::sync::Notify::new());
     let mid = Arc::new(parking_lot::Mutex::new(first_mid(&offer)));

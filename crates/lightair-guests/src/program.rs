@@ -23,7 +23,7 @@
 //! a sound packet on the way out.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -112,8 +112,17 @@ pub(crate) const QUEUED: usize = 6;
 const KEYFRAME_EVERY: Duration = Duration::from_millis(500);
 /// How often a connection looks at its guest's reports.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
-/// Pictures go out at this many times the guest's estimate (so a keyframe takes a few frames).
-const PACE: f64 = 3.0;
+/// Pictures go out at this many times the guest's estimate (a keyframe spread over a few frames,
+/// not a burst a short buffer on the way would drop, the return sound with it).
+const PACE: f64 = 1.5;
+/// What resending lost pictures' packets may use of a guest's link, and the oldest packet resent:
+/// past that the picture it belongs to is stale (the guest asks for a keyframe instead).
+const RESEND_SHARE: f64 = 0.25;
+const RESEND_OLDEST: Duration = Duration::from_millis(250);
+/// The share of a look's pictures' packets asked for again over which the link is taken as too
+/// slow for what's sent (and, twice running, Normal is left at once).
+const RESENDS_TOO_MANY: f64 = 0.10;
+const RESENDS_SEVERE: f64 = 0.30;
 
 /// The video section a guest's page offers for the program: a `recvonly` one that takes H.264
 /// (the page asks for it when admitted with `returnVideo`). Without one, nothing is sent.
@@ -323,6 +332,9 @@ pub(crate) async fn send(
     // what may be sent now (bytes; a keyframe may run it below zero)
     let mut budget = 0.0f64;
     let mut filled = Instant::now();
+    let mut resent_seen = 0u64;
+    let mut severe = 0u32;
+    state.resends.ssrc.store(out.ssrc, Ordering::Relaxed);
     let mut look = tokio::time::interval(LOOK_EVERY);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -343,6 +355,10 @@ pub(crate) async fn send(
                 let rate = link.kbps * 1.3 * 1000.0 / 8.0;
                 budget = (budget + now.duration_since(filled).as_secs_f64() * rate).min(rate);
                 filled = now;
+                // what was resent meanwhile went over the same link
+                let resent = state.resends.resent_bytes.load(Ordering::Relaxed);
+                budget -= resent.saturating_sub(resent_seen) as f64;
+                resent_seen = resent;
                 if Some(frame.quality) == v.to {
                     if !frame.key {
                         if v.ask_to {
@@ -371,7 +387,7 @@ pub(crate) async fn send(
                 }
                 (waiting_key, ask) = (false, false);
                 budget -= frame.bytes as f64;
-                let pace = (link.kbps.max(400.0) * 1000.0 / 8.0) * PACE;
+                let pace = (link.kbps.max(150.0) * 1000.0 / 8.0) * PACE;
                 if send_frame(&out, &frame, pt, &mut seq, ts_base, pace).await.is_err() {
                     (waiting_key, ask) = (true, true);
                 }
@@ -380,13 +396,36 @@ pub(crate) async fn send(
                 if state.ended.load(Ordering::Relaxed) {
                     break;
                 }
-                if look_at(&out, &state, program.feed(v.on), &mut link).await {
-                    state.video_kbps.store(link.kbps as u32, Ordering::Relaxed);
+                let resends = look_at(&out, &state, program.feed(v.on), &mut link).await;
+                state.video_kbps.store(link.kbps as u32, Ordering::Relaxed);
+                // most of what goes out asked for again, twice running: Normal doesn't fit, now
+                severe = if resends > RESENDS_SEVERE { severe + 1 } else { 0 };
+                // right after a try of Normal, one look is enough: every moment over the link
+                // costs the guest picture and sound
+                let trying = v.upped_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                if severe >= if trying { 1 } else { 2 } && v.on == ReturnQuality::Normal && v.to.is_none() {
+                    // a try of Normal that didn't hold: a longer wait before the next
+                    if v.upped_at.is_some_and(|t| t.elapsed() < TRY_FAILED_WITHIN) {
+                        v.up_after = (v.up_after * 2).min(UP_AFTER_MOST);
+                    }
+                    tracing::info!(resends = format!("{:.0} %", resends * 100.0), kbps = link.kbps as u32,
+                        "guests: a guest's return picture is to move: their link can't take it");
+                    v.to = Some(ReturnQuality::Small);
+                    v.ask_to = !program.feed(ReturnQuality::Small).ask_keyframe();
+                    v.low_since = None;
+                    v.up_after = v.up_after.max(UP_AFTER * 2);
+                    show(&v);
+                    changed();
                 }
                 // a check's own limit on the link (Guests::limit_return)
                 let cap = state.video_cap.load(Ordering::Relaxed);
                 if cap > 0 {
                     link.kbps = link.kbps.min(cap as f64);
+                }
+                // on Small, nothing sent says the link carries more than Normal needs: the
+                // estimate isn't let past that (a try of Normal then starts at Normal's pace)
+                if v.on == ReturnQuality::Small {
+                    link.kbps = link.kbps.min(ReturnQuality::Normal.kbps() as f64 * UP_MARGIN * 1.05);
                 }
                 let kbps = link.kbps;
                 if let Some(to) = v.decide(kbps, Instant::now()) {
@@ -456,10 +495,15 @@ async fn send_frame(out: &Out, frame: &Frame, pt: u8, seq: &mut u16, ts_base: u3
 }
 
 /// Looks at the guest's reports: a keyframe asked for when their decoder lost the picture, the
-/// estimate lowered on loss or a growing round trip and raised slowly while it's clean. Whether
-/// the estimate changed.
-async fn look_at(out: &Out, state: &State, feed: &Feed, link: &mut Link) -> bool {
-    let Ok(report) = out.sender.get_stats(Instant::now()).await else { return false };
+/// estimate lowered when the pictures' packets keep being asked for again (what NACKs recover
+/// doesn't show in the reports' loss), on loss or a growing round trip, and raised slowly while
+/// it's clean. The share of this look's picture packets asked for again.
+async fn look_at(out: &Out, state: &State, feed: &Feed, link: &mut Link) -> f64 {
+    // packets asked for again since the last look, against the pictures' packets sent
+    let asked = state.resends.asked.swap(0, Ordering::Relaxed);
+    let sent = state.resends.originals.swap(0, Ordering::Relaxed).max(1);
+    let resends = asked as f64 / sent as f64;
+    let Ok(report) = out.sender.get_stats(Instant::now()).await else { return resends };
     let mut plis = 0u32;
     let mut lost = None;
     for entry in report.iter() {
@@ -497,6 +541,11 @@ async fn look_at(out: &Out, state: &State, feed: &Feed, link: &mut Link) -> bool
             link.kbps = link.kbps * 1.05 + 10.0;
         }
     }
+    // the pictures' packets keep being asked for again: more is sent than the link carries
+    if resends > RESENDS_TOO_MANY {
+        link.kbps *= 1.0 - 0.5 * resends.min(0.8);
+        link.hold_until = Some(now + Duration::from_secs(3));
+    }
     // a queue building up on the way: the round trip well over the best seen
     let rtt = state.rtt_us.load(Ordering::Relaxed) / 1000;
     let best = state.best_rtt_ms.load(Ordering::Relaxed);
@@ -505,7 +554,116 @@ async fn look_at(out: &Out, state: &State, feed: &Feed, link: &mut Link) -> bool
         link.hold_until = Some(now + Duration::from_secs(2));
     }
     link.kbps = link.kbps.clamp(FLOOR_KBPS as f64, MOST_KBPS);
-    (link.kbps - was).abs() >= 1.0
+    let _ = was;
+    resends
+}
+
+/// What a connection's resends did, for its estimate and its pictures' budget.
+#[derive(Default)]
+pub(crate) struct Resends {
+    /// The picture's SSRC (0: none yet).
+    pub ssrc: AtomicU32,
+    /// Its packets sent the first time, and asked for again (resent or not), since the last look.
+    pub originals: AtomicU64,
+    pub asked: AtomicU64,
+    /// Bytes resent, and packets not resent (too old, or over the budget), all along.
+    pub resent_bytes: AtomicU64,
+    pub refused: AtomicU64,
+}
+
+/// Holds a connection's resends of lost picture packets to a share of its guest's link
+/// ([`RESEND_SHARE`] of the estimate) and to packets still fresh ([`RESEND_OLDEST`]): on a slow
+/// link with a short buffer, resending everything asked for buries the link (and the return
+/// sound in it) under copies of stale pictures. Sits between the NACK responder and the wire.
+pub(crate) struct ResendLimit {
+    state: Arc<State>,
+    /// When each of the picture's recent packets first went out, by sequence number.
+    sent_at: Vec<(u16, Option<Instant>)>,
+    tokens: f64,
+    filled: Option<Instant>,
+    read: std::collections::VecDeque<rtc::interceptor::TaggedPacket>,
+    write: std::collections::VecDeque<rtc::interceptor::TaggedPacket>,
+}
+
+impl ResendLimit {
+    pub fn new(state: Arc<State>) -> ResendLimit {
+        ResendLimit {
+            state,
+            sent_at: vec![(0, None); 2048],
+            tokens: 0.0,
+            filled: None,
+            read: Default::default(),
+            write: Default::default(),
+        }
+    }
+
+    /// Whether `packet`, a resend, goes out.
+    fn allow(&mut self, seq: u16, bytes: usize, now: Instant) -> bool {
+        let r = &self.state.resends;
+        r.asked.fetch_add(1, Ordering::Relaxed);
+        let rate = (self.state.video_kbps.load(Ordering::Relaxed).max(FLOOR_KBPS) as f64 * 1000.0 / 8.0) * RESEND_SHARE;
+        let since = self.filled.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        self.tokens = (self.tokens + since * rate).min(rate * 0.2);
+        self.filled = Some(now);
+        let fresh = matches!(self.sent_at[seq as usize % self.sent_at.len()],
+            (s, Some(t)) if s == seq && now.duration_since(t) <= RESEND_OLDEST);
+        if fresh && self.tokens >= bytes as f64 {
+            self.tokens -= bytes as f64;
+            r.resent_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            true
+        } else {
+            r.refused.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+impl rtc::sansio::Protocol<rtc::interceptor::TaggedPacket, rtc::interceptor::TaggedPacket, ()> for ResendLimit {
+    type Rout = rtc::interceptor::TaggedPacket;
+    type Wout = rtc::interceptor::TaggedPacket;
+    type Eout = ();
+    type Error = rtc::shared::error::Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: rtc::interceptor::TaggedPacket) -> Result<(), Self::Error> {
+        self.read.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: rtc::interceptor::TaggedPacket) -> Result<(), Self::Error> {
+        if let rtc::interceptor::Packet::Rtp(p) = &msg.message.packet
+            && p.header.ssrc == self.state.resends.ssrc.load(Ordering::Relaxed)
+        {
+            let seq = p.header.sequence_number;
+            if msg.message.has(&rtc::interceptor::Attribute::Retransmission) {
+                let bytes = p.payload.len() + 12;
+                if !self.allow(seq, bytes, msg.now) {
+                    return Ok(());
+                }
+            } else {
+                let n = self.sent_at.len();
+                self.sent_at[seq as usize % n] = (seq, Some(msg.now));
+                self.state.resends.originals.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.write.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write.pop_front()
+    }
+}
+
+impl rtc::interceptor::Interceptor for ResendLimit {
+    fn bind_local_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
 }
 
 #[cfg(test)]
