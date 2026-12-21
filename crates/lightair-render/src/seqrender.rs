@@ -1820,8 +1820,8 @@ impl SequenceRenderer {
             center: (center_pic.0 * k, center_pic.1 * k),
             draw: (draw_pic.0 * k, draw_pic.1 * k),
             rotation,
-            // faded in and out, with its sound
-            opacity,
+            // faded in and out, with its sound; its track's opacity over it
+            opacity: opacity * track.as_ref().and_then(|t| t.opacity).unwrap_or(1.0).clamp(0.0, 1.0),
             premultiplied,
             filter,
             masks: clip.hidden.clone(),
@@ -1830,7 +1830,11 @@ impl SequenceRenderer {
             uv,
             turn,
             cut,
-            blend: sh.blend.unwrap_or(clip.blend),
+            blend: sh.blend.unwrap_or(if clip.blend.is_normal() {
+                track.as_ref().map_or(clip.blend, |t| t.blend)
+            } else {
+                clip.blend
+            }),
             key: self.viewed_key(clip.key_at(t)),
             mask,
             matte,
@@ -1996,7 +2000,11 @@ impl SequenceRenderer {
             center: (ow / 2.0, oh / 2.0),
             draw: (ow, oh),
             rotation: 0.0,
-            opacity: clip.transform_at(t).opacity * sh.opacity * m.opacity * clip.fade_at(t),
+            opacity: clip.transform_at(t).opacity
+                * sh.opacity
+                * m.opacity
+                * clip.fade_at(t)
+                * track.and_then(|t| t.opacity).unwrap_or(1.0).clamp(0.0, 1.0),
             premultiplied: false,
             filter,
             masks: Vec::new(),
@@ -2005,7 +2013,11 @@ impl SequenceRenderer {
             uv: (0.0, 0.0, 1.0, 1.0),
             turn: 0.0,
             cut: None,
-            blend: sh.blend.unwrap_or(clip.blend),
+            blend: sh.blend.unwrap_or(if clip.blend.is_normal() {
+                track.map_or(clip.blend, |t| t.blend)
+            } else {
+                clip.blend
+            }),
             key: None,
             mask,
             matte: None,

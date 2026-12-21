@@ -1669,6 +1669,16 @@ pub struct Track {
     /// (`crate::mix`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_effects: Vec<ClipEffect>,
+    /// Its colour (0xRRGGBB, from Live's strip palette): its header's edge and its clips'
+    /// header bars; a sound track's mixer strip shows it too. None: its kind's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u32>,
+    /// A video track's opacity over what's below it (0–1; None is 1), times each clip's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    /// A video track's blend mode, for its clips that lay themselves over (Normal).
+    #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
+    pub blend: BlendMode,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1701,6 +1711,9 @@ impl Track {
             sync_ms: 0,
             solo: false,
             audio_effects: Vec::new(),
+            colour: None,
+            opacity: None,
+            blend: BlendMode::Normal,
             extra: Default::default(),
         }
     }
