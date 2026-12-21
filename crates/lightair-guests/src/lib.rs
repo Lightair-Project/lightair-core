@@ -12,9 +12,9 @@
 //!   Until then they get no picture, no sound and no WebRTC connection at all.
 //! - **Media.** WebRTC (DTLS-SRTP, never unencrypted): their H.264 pictures and Opus sound in,
 //!   the sound the host chooses for them (a mix-minus: the show without their own voice) out
-//!   (`peer`). The program goes back as video: encoded once by the app for every guest and
-//!   handed over ([`Guests::send_program`]), each guest's connection sending what their link
-//!   carries (`program`).
+//!   (`peer`). The program goes back as video in two versions, Normal and Small, each encoded
+//!   once by the app for the guests who take it and handed over ([`Guests::send_program`]); each
+//!   guest's connection sends one, the one their link carries (`program`).
 //! - **Limits.** Request sizes, requests and joins per address and per link, links locked after
 //!   repeated refusals, at most [`MOST_GUESTS`] guests, names cleaned before anyone sees them.
 //!
@@ -53,8 +53,7 @@ pub use storage::Storage;
 pub use turn::Relay;
 pub use upload::{UploadMode, UploadView};
 pub use vp8::Picture;
-/// The program's encoder for guests runs between these (kbit/s): [`Guests::program_kbps`].
-pub use program::{LEAST_KBPS as PROGRAM_LEAST_KBPS, MOST_KBPS as PROGRAM_MOST_KBPS};
+pub use program::ReturnQuality;
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -478,8 +477,8 @@ pub(crate) struct Inner {
     pub state: Mutex<State>,
     pub limits: Mutex<server::Limits>,
     runtime: OnceLock<tokio::runtime::Runtime>,
-    /// The program's pictures for every guest's connection.
-    pub program: Arc<program::Feed>,
+    /// The program's pictures (both versions) for every guest's connection.
+    pub program: Arc<program::Program>,
     /// The host's network check, its watcher (started on first use) and whether a check runs.
     pub network: Mutex<NetworkCheck>,
     /// The ports open on the router for guests' connections.
@@ -1225,59 +1224,60 @@ impl Guests {
         state.invites.iter().filter(|i| i.status(now).phase == Phase::Live).map(|i| i.key.clone()).collect()
     }
 
-    /// Whether any guest takes the program as video now (admitted, connected, their page asked
-    /// for it): the app encodes it only then. [`Sink::changed`] says when this may have changed.
-    pub fn program_wanted(&self) -> bool {
+    /// Whether any guest takes version `q` of the program as video now (admitted, connected,
+    /// their page asked for it, on that version or moving to it): the app encodes each version only
+    /// then. [`Sink::changed`] says when this may have changed.
+    pub fn program_wanted(&self, q: ReturnQuality) -> bool {
         let state = self.inner.state.lock();
         state.invites.iter().any(|i| {
-            i.guest.as_ref().filter(|g| g.admitted).and_then(|g| g.peer.as_ref()).is_some_and(|p| p.takes_video())
+            i.guest.as_ref().filter(|g| g.admitted).and_then(|g| g.peer.as_ref()).is_some_and(|p| p.takes_video(q))
         })
     }
 
-    /// One picture of the program for every guest who takes it: H.264 in Annex B (constrained
-    /// baseline or main, no B-frames, SPS and PPS before each keyframe, at most about 960×540),
-    /// shown at `pts_ns` on any steady clock. Cut into packets once; each guest's connection sends
-    /// it paced, or drops it when their link can't carry it.
-    pub fn send_program(&self, annex_b: &[u8], keyframe: bool, pts_ns: i64) {
+    /// One picture of version `q` of the program for every guest who takes it: H.264 in Annex B
+    /// (constrained baseline or main, no B-frames, SPS and PPS before each keyframe, within
+    /// [`ReturnQuality::size`]), shown at `pts_ns` on the clock both versions share. Cut into
+    /// packets once; each guest's connection sends it paced, or drops it when their link can't
+    /// carry it.
+    pub fn send_program(&self, q: ReturnQuality, annex_b: &[u8], keyframe: bool, pts_ns: i64) {
         let peers: Vec<peer::PeerRef> = {
             let state = self.inner.state.lock();
             state
                 .invites
                 .iter()
                 .filter_map(|i| i.guest.as_ref().filter(|g| g.admitted)?.peer.as_ref())
-                .filter(|p| p.takes_video())
+                .filter(|p| p.takes_video(q))
                 .map(|p| p.clone_ref())
                 .collect()
         };
         if peers.is_empty() {
             return;
         }
-        let Some(frame) = self.inner.program.frame(annex_b, keyframe, pts_ns) else { return };
+        let Some(frame) = self.inner.program.feed(q).frame(q, annex_b, keyframe, pts_ns) else { return };
         for p in &peers {
             p.send_video(&frame);
         }
     }
 
-    /// Whether a guest needs a keyframe of the program (they joined, or their picture broke)
-    /// since the last call: the app's encoder makes its next picture one.
-    pub fn program_keyframe(&self) -> bool {
-        self.inner.program.take_keyframe()
+    /// Whether a guest needs a keyframe of version `q` (they joined, their picture broke, or
+    /// they're moving to it) since the last call: that encoder makes its next picture one.
+    pub fn program_keyframe(&self, q: ReturnQuality) -> bool {
+        self.inner.program.feed(q).take_keyframe()
     }
 
-    /// What the program's encoder should run at now (kbit/s): the lowest of what the guests
-    /// taking it can carry, within [`PROGRAM_LEAST_KBPS`] and [`PROGRAM_MOST_KBPS`].
-    pub fn program_kbps(&self) -> u32 {
+    /// The version of the program `key`'s guest is sent (for their Inspector).
+    pub fn return_quality(&self, key: &str) -> Option<ReturnQuality> {
         let state = self.inner.state.lock();
-        state
-            .invites
-            .iter()
-            .filter_map(|i| i.guest.as_ref().filter(|g| g.admitted)?.peer.as_ref())
-            .filter(|p| p.takes_video())
-            .map(|p| p.state.video_kbps.load(Ordering::Relaxed))
-            .filter(|k| *k > 0)
-            .min()
-            .unwrap_or(PROGRAM_MOST_KBPS)
-            .clamp(PROGRAM_LEAST_KBPS, PROGRAM_MOST_KBPS)
+        state.invites.iter().find(|i| i.key == key)?.guest.as_ref()?.peer.as_ref()?.return_quality()
+    }
+
+    /// For checks: what `key`'s guest's link is taken to carry at most (kbit/s; `None`: what
+    /// their reports say), as if their network were that slow.
+    pub fn limit_return(&self, key: &str, kbps: Option<u32>) {
+        let state = self.inner.state.lock();
+        if let Some(p) = state.invites.iter().find(|i| i.key == key).and_then(|i| i.guest.as_ref()?.peer.as_ref()) {
+            p.state.video_cap.store(kbps.unwrap_or(0), Ordering::Relaxed);
+        }
     }
 
     /// The host's network check: whether guests reach this computer directly. The first call

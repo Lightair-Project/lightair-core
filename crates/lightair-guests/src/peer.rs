@@ -111,6 +111,11 @@ pub(crate) struct State {
     pub video_behind: AtomicBool,
     /// How long the guest's picture and sound are held to play together (ms).
     pub playout_ms: AtomicU32,
+    /// The program's version sent now, and the one being moved to (`u8::MAX`: none), as
+    /// [`crate::ReturnQuality`]'s index; a check's limit on the link's estimate (kbit/s, 0: none).
+    pub video_on: AtomicU8,
+    pub video_to: AtomicU8,
+    pub video_cap: AtomicU32,
 }
 
 /// What a connection tells its owner (the guests protocol's side of it), on the runtime's
@@ -171,16 +176,28 @@ impl PeerRef {
     /// it starts again from a keyframe).
     pub fn send_video(&self, frame: &Arc<crate::program::Frame>) {
         if let Some(v) = &self.video
-            && self.state.connected.load(Ordering::Relaxed)
+            && self.takes_video(frame.quality)
             && v.try_send(frame.clone()).is_err()
         {
             self.state.video_behind.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Whether the program goes back to this guest as video now.
-    pub fn takes_video(&self) -> bool {
-        self.video.is_some() && self.state.video.load(Ordering::Relaxed) && self.state.connected.load(Ordering::Relaxed)
+    /// Whether this guest takes version `q` of the program now (it's what they're sent, or
+    /// what they're moving to).
+    pub fn takes_video(&self, q: crate::ReturnQuality) -> bool {
+        let i = q.index() as u8;
+        self.video.is_some()
+            && self.state.video.load(Ordering::Relaxed)
+            && self.state.connected.load(Ordering::Relaxed)
+            && (self.state.video_on.load(Ordering::Relaxed) == i || self.state.video_to.load(Ordering::Relaxed) == i)
+    }
+
+    /// The version this guest's picture is on (once the program goes back to them).
+    pub fn return_quality(&self) -> Option<crate::ReturnQuality> {
+        (self.video.is_some() && self.state.video.load(Ordering::Relaxed))
+            .then(|| crate::program::ReturnQuality::from_index(self.state.video_on.load(Ordering::Relaxed)))
+            .flatten()
     }
 
     /// A message for the page on the control channel (in order; held until the channel opens).
@@ -260,7 +277,7 @@ pub(crate) struct Context {
     /// The local log of calls' routes, a line added when the call ends.
     pub log: Option<std::path::PathBuf>,
     /// The program's pictures, shared by every guest (`None`: no program goes back as video).
-    pub program: Option<Arc<crate::program::Feed>>,
+    pub program: Option<Arc<crate::program::Program>>,
 }
 
 /// How long ICE may gather candidates before the answer goes without the rest.
@@ -553,8 +570,10 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     let program = match &ctx.program {
         Some(feed) if crate::program::asked_for(&offer) => {
             let ssrc = random_u32() | 1;
+            // a stream of its own: the browser doesn't hold the return sound back to line it up
+            // with the picture (conversation follows the sound)
             let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-                "lightair".into(),
+                "lightair-program".into(),
                 "lightair-program".into(),
                 "lightair-program".into(),
                 RtpCodecKind::Video,
@@ -646,7 +665,7 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     let video = program.map(|(out, feed)| {
         let (tx, rx) = tokio::sync::mpsc::channel(crate::program::QUEUED);
         state.video.store(true, Ordering::Relaxed);
-        tokio::spawn(crate::program::send(out, rx, state.clone(), feed));
+        tokio::spawn(crate::program::send(out, rx, state.clone(), feed, ctx.changed.clone()));
         tx
     });
     let peer = PeerRef { state, audio: audio_tx, video, control: control_tx, pc, ctx, port };
