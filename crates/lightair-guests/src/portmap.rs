@@ -396,3 +396,7 @@ impl Mapper {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/portmap.rs"]
+mod tests;

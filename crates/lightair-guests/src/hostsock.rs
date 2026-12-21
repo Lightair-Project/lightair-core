@@ -348,3 +348,7 @@ fn revoke_one(inner: &Arc<Inner>, base: &str, h: &str) -> Result<(), String> {
     }
     Err("no answer".into())
 }
+
+#[cfg(test)]
+#[path = "tests/hostsock.rs"]
+mod tests;

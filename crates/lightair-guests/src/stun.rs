@@ -112,3 +112,7 @@ pub(crate) fn ask(socket: &UdpSocket, servers: &[SocketAddr], within: Duration) 
     }
     answers
 }
+
+#[cfg(test)]
+#[path = "tests/stun.rs"]
+mod tests;

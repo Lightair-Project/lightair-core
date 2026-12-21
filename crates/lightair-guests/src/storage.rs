@@ -259,3 +259,7 @@ fn fetch_one(inner: &Arc<Inner>, storage: &Storage, key: &str, rec: &str) -> Res
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/storage.rs"]
+mod tests;

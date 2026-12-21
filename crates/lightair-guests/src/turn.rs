@@ -96,3 +96,7 @@ fn parse(v: &Value) -> Vec<IceServer> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "tests/turn.rs"]
+mod tests;
