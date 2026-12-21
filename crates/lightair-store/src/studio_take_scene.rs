@@ -56,6 +56,9 @@ pub enum What {
     Text { text: String, size: f32, color: u32, bold: bool },
     /// A solid colour (0xRRGGBB and its opacity).
     Colour { color: u32, alpha: f32 },
+    /// Text with its whole look: the text source's settings as Live has them (its words, font,
+    /// size, colours, alignment, outline, box, width), for the Editor to draw it alike.
+    StyledText { settings: serde_json::Value },
     /// Something the Editor can't rebuild (a browser, a timer…): named, left out.
     Other { kind: String },
 }

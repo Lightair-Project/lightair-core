@@ -22,6 +22,7 @@ pub mod input_log;
 pub mod moved;
 pub mod portable;
 pub mod raw_guests;
+pub mod raw_timeline;
 pub mod recordings;
 pub mod studio_take_scene;
 pub use import_obs::{EstimatedObject, ImportError, ImportReport, import_obs_collection};
