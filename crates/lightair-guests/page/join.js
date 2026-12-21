@@ -460,6 +460,7 @@ function page() {
     setRow("row-camera", v ? "ok" : preset().video ? "warn" : "ok");
     setRow("row-mic", a ? (S.tooLoud ? "warn" : "ok") : "bad");
     if (S.pc) replaceTracks();
+    if (a) plugRecMic(a);
     if (S.recording && old) restartRecorders();
     if (old && old !== s) old.getTracks().forEach((t) => t.stop());
   }
@@ -1177,6 +1178,32 @@ function page() {
     sender.setParameters(params).catch(() => {});
   }
 
+  // The host switched this guest's microphone: only the microphone is opened again; the call's
+  // sender takes the new track, the recording's bus its sound; the guest is told which one.
+  async function switchMic() {
+    let s;
+    try { s = await gum({ audio: audioConstraints(S.micId), video: false }); } catch (e) { return false; }
+    const a = s.getAudioTracks()[0];
+    if (!a) return false;
+    const old = S.stream ? S.stream.getAudioTracks() : [];
+    if (S.stream) { old.forEach((t) => S.stream.removeTrack(t)); S.stream.addTrack(a); } else S.stream = s;
+    a.enabled = S.micOn && !S.hostMuted;
+    S.micId = a.getSettings().deviceId || S.micId;
+    plugRecMic(a);
+    if (S.pc) replaceTracks();
+    // a recording that took the microphone as it was (no running audio context): it starts new
+    // numbered tracks rather than going silent (the Mac lines them up by time)
+    const onBus = S.recBus && S.recBus.mic === a;
+    if (S.recording && !onBus) await restartRecorders();
+    old.forEach((t) => t.stop());
+    meter();
+    await listDevices();
+    S.micNote = { text: "The host switched your microphone to " + (a.label || "another one"), until: Date.now() + 6000 };
+    renderLine();
+    setTimeout(renderLine, 6100);
+    return true;
+  }
+
   async function remoteSet(m) {
     if (typeof m.mic === "boolean") setMic(m.mic, true);
     if (typeof m.camera === "boolean") setCam(m.camera);
@@ -1185,7 +1212,12 @@ function page() {
     if (typeof m.height === "number") PRESETS[S.presetName] = Object.assign({}, preset(), { liveHeight: Math.max(240, Math.min(2160, m.height)) });
     let reopen = false;
     if (typeof m.cameraId === "string" && m.cameraId !== S.cameraId) { S.cameraId = m.cameraId; reopen = true; }
-    if (typeof m.micId === "string" && m.micId !== S.micId) { S.micId = m.micId; reopen = true; }
+    // the microphone alone: switched in place, so the call and this guest's own recording carry
+    // on (the recording's sound comes through a node whose source changes, in the same file)
+    if (typeof m.micId === "string" && m.micId !== S.micId) {
+      S.micId = m.micId;
+      if (!reopen && !(await switchMic())) reopen = true;
+    }
     if (reopen) await openMedia().catch(() => {});
     if (S.pc) S.pc.getSenders().forEach(tuneSender);
   }
@@ -1382,9 +1414,37 @@ function page() {
     wake();
   }
 
+  // The recording's microphone: through a node whose source can change, so a microphone the host
+  // switches carries on in the same file (the recorders never restart for it).
+  function recMic(mic) {
+    const ctx = audioContext();
+    // (a context the browser hasn't let run yet would record silence: the microphone as it is)
+    if (!ctx || !mic || !ctx.createMediaStreamDestination || ctx.state !== "running") return mic;
+    if (!S.recBus) {
+      const dest = ctx.createMediaStreamDestination();
+      const input = ctx.createGain();
+      if (!preset().stereo) { dest.channelCount = 1; dest.channelCountMode = "explicit"; }
+      input.connect(dest);
+      S.recBus = { dest, input, src: null, mic: null };
+    }
+    plugRecMic(mic);
+    return S.recBus.dest.stream.getAudioTracks()[0];
+  }
+
+  function plugRecMic(mic) {
+    const b = S.recBus;
+    const ctx = audioContext();
+    if (!b || !mic || !ctx || b.mic === mic) return;
+    if (b.src) b.src.disconnect();
+    b.src = ctx.createMediaStreamSource(new MediaStream([mic]));
+    b.src.connect(b.input);
+    b.mic = mic;
+  }
+
   function startRecorders(r) {
     const p = preset();
-    const mic = S.stream && S.stream.getAudioTracks()[0];
+    const rawMic = S.stream && S.stream.getAudioTracks()[0];
+    const mic = rawMic ? recMic(rawMic) : null;
     const cam = S.stream && S.stream.getVideoTracks()[0];
     const screen = S.screen && S.screen.getVideoTracks()[0];
     const add = (kind, tracks, videoKbps) => {
@@ -2047,6 +2107,7 @@ function page() {
     else if (pc.connectionState === "disconnected" || pc.connectionState === "failed") text = "Reconnecting…";
     else if (S.hostMuted && !S.micOn) text = "Muted by the host. Unmute when you're ready.";
     else text = S.onAir ? "You're on air" : "You're in. " + hostName() + " will bring you on air.";
+    if (S.micNote && S.micNote.until > Date.now()) text = S.micNote.text;
     $("show-line").textContent = text;
   }
 
