@@ -3264,7 +3264,9 @@ impl SeqMut<'_> {
                     .into_iter()
                     .flatten()
                     .filter_map(|e| {
-                        let kind = e["kind"].as_str().filter(|k| k.starts_with("fx."))?;
+                        // (the catalog's shaders, and the Studio's colour grade: drawn alike)
+                        let kind =
+                            e["kind"].as_str().filter(|k| k.starts_with("fx.") || *k == crate::studio_grade::KIND)?;
                         let mut fx = ClipEffect::new(kind, e["settings"].as_object().cloned().unwrap_or_default());
                         fx.on = e["on"].as_bool().unwrap_or(true);
                         Some(fx)

@@ -6,7 +6,7 @@
 //! The types here mirror the desktop's face tracker's.
 
 pub mod face;
-pub mod grade;
+pub use lightair_render::studio_grade as grade;
 pub mod layout;
 pub mod masks;
 pub mod mesh;

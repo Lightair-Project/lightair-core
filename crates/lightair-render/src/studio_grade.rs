@@ -1,13 +1,15 @@
-//! The colour grade: a `filters.json` preset (`assets/effect-stack/filters.json`, the desktop's
-//! list) parsed into [`GradeParams`], applied per colour by [`apply`] and baked into a 25³ LUT
-//! strip ([`build_lut`]). The pass that applies it is `FilterLut` (`gpu/post.wgsl`).
+//! The Studio's colour grade (`studio.grade`): a `filters.json` preset (lightair-engine's
+//! `assets/effect-stack/filters.json`, the desktop's list) parsed into [`GradeParams`], applied
+//! per colour by [`apply`] and baked into a 25³ table. One implementation for Live (the engine's
+//! looks bake [`build_lut`] for their `FilterLut` pass) and the Editor (a take's camera clip draws
+//! [`cube`] through its LUT pass, `crate::fx`), so a take looks as it did live.
 
 use serde_json::Value;
 
 /// The LUT's entries per axis.
 pub const LUT_N: usize = 25;
 
-const FILTERS_JSON: &str = include_str!("../../assets/effect-stack/filters.json");
+const FILTERS_JSON: &str = include_str!("../../lightair-engine/assets/effect-stack/filters.json");
 
 /// A grade's settings; amounts roughly −1..1, hue in degrees.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,12 +76,12 @@ pub fn parse_hex(hex: &str, out: &mut [f32; 3]) {
 }
 
 /// `obs_data_get_double` on a preset object: 0 when missing.
-pub(crate) fn num(d: &Value, k: &str) -> f32 {
+pub fn num(d: &Value, k: &str) -> f32 {
     d.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32
 }
 
 /// `d[k]` as a "#rrggbb" colour into `out`, unchanged when absent or malformed.
-pub(crate) fn hex(d: &Value, k: &str, out: &mut [f32; 3]) {
+pub fn hex(d: &Value, k: &str, out: &mut [f32; 3]) {
     if let Some(s) = d.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
         parse_hex(s, out);
     }
@@ -87,7 +89,7 @@ pub(crate) fn hex(d: &Value, k: &str, out: &mut [f32; 3]) {
 
 /// `{"name": name}` in `root[list]` or, with
 /// categories, `root.categories[*][list]`.
-pub(crate) fn find_in<'a>(root: &'a Value, list: &str, name: &str) -> Option<&'a Value> {
+pub fn find_in<'a>(root: &'a Value, list: &str, name: &str) -> Option<&'a Value> {
     if name.is_empty() {
         return None;
     }
@@ -250,6 +252,27 @@ pub fn build_lut(g: &GradeParams, n: usize) -> Vec<u8> {
         }
     }
     rgba
+}
+
+/// The `studio.grade` effect's kind.
+pub const KIND: &str = "studio.grade";
+
+/// Preset `name` baked into a 25³ table for the Editor's LUT pass (red changing fastest).
+pub fn cube(name: &str) -> Option<crate::fx::Cube> {
+    let g = preset(name)?;
+    let n = 25usize;
+    let d = (n - 1) as f32;
+    let mut entries = Vec::with_capacity(n * n * n);
+    for b in 0..n {
+        for gg in 0..n {
+            for r in 0..n {
+                let mut c = [r as f32 / d, gg as f32 / d, b as f32 / d];
+                apply(&g, &mut c);
+                entries.push([c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]);
+            }
+        }
+    }
+    Some(crate::fx::Cube { size: n, lo: [0.0; 3], hi: [1.0; 3], entries })
 }
 
 #[cfg(test)]

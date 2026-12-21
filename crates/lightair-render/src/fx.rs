@@ -360,6 +360,9 @@ struct Custom {
     pipeline: Option<wgpu::RenderPipeline>,
 }
 
+/// A Studio grade's table, named in place of a file: this, then its preset's name.
+const GRADE_TABLE: &str = "studio-grade:";
+
 /// A table on the GPU, and the file's time it was read at.
 struct Lut {
     modified: Option<std::time::SystemTime>,
@@ -615,13 +618,19 @@ impl Fx {
 
     /// The table in `file`, read again when the file changes (none: unreadable, logged once).
     fn table(&mut self, file: &std::path::Path) -> Option<(wgpu::Texture, Cube)> {
-        let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        // a Studio grade's table, made from its preset ([`GRADE_TABLE`])
+        let grade = file.to_str().and_then(|f| f.strip_prefix(GRADE_TABLE));
+        let modified = if grade.is_some() { None } else { std::fs::metadata(file).and_then(|m| m.modified()).ok() };
         if let Some(l) = self.luts.get(file)
             && l.modified == modified
         {
             return l.table.clone();
         }
-        let table = match read_lut(std::path::Path::new(file)) {
+        let read = match grade {
+            Some(name) => crate::studio_grade::cube(name).ok_or_else(|| format!("no grade {name}")),
+            None => read_lut(std::path::Path::new(file)),
+        };
+        let table = match read {
             Ok(cube) => {
                 let n = cube.size as u32;
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -705,6 +714,12 @@ impl Fx {
             .iter()
             .filter(|e| e.on)
             .filter_map(|e| {
+                // the Studio's colour grade: its preset baked into a table, at its intensity
+                if e.kind == crate::studio_grade::KIND {
+                    let preset = e.settings.get("filter_preset").and_then(|v| v.as_str()).filter(|p| !p.is_empty())?;
+                    let amount = e.settings.get("filter_preset_amt").and_then(|v| v.as_f64()).unwrap_or(80.0) / 100.0;
+                    return Some(Run::Lut(format!("{GRADE_TABLE}{preset}").into(), amount.clamp(0.0, 1.0) as f32));
+                }
                 let name = e.kind.strip_prefix("fx.")?.to_string();
                 if name == "lut" || name == "custom" {
                     let file = e.settings.get("file")?.as_str().filter(|f| !f.is_empty())?;
