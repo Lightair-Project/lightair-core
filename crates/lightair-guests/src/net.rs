@@ -40,6 +40,29 @@ pub(crate) fn usable_v6(a: Ipv6Addr) -> bool {
     !a.is_unspecified() && !a.is_loopback() && !a.is_multicast() && (s[0] & 0xffc0) != 0xfe80
 }
 
+/// A private IPv4 address (RFC 1918), not reachable from the internet.
+pub(crate) fn is_private_v4(a: Ipv4Addr) -> bool {
+    a.is_private() || a.is_link_local()
+}
+
+/// An address in the shared range carrier-grade NATs use (100.64.0.0/10, RFC 6598).
+pub(crate) fn is_carrier_v4(a: Ipv4Addr) -> bool {
+    let o = a.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64
+}
+
+/// A public IPv4 address: none of the private, shared, loopback or special ranges.
+pub(crate) fn is_public_v4(a: Ipv4Addr) -> bool {
+    !(is_private_v4(a)
+        || is_carrier_v4(a)
+        || a.is_loopback()
+        || a.is_unspecified()
+        || a.is_broadcast()
+        || a.is_multicast()
+        || a.is_documentation()
+        || a.octets()[0] == 0)
+}
+
 /// Whether `port` can be bound for UDP on every IPv4 interface and, if `v6`, every IPv6 one.
 fn free(port: u16, v6: bool) -> bool {
     UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()

@@ -20,15 +20,20 @@
 
 mod http;
 mod net;
+mod netcheck;
+mod netwatch;
 mod opus;
 mod peer;
 mod server;
+mod stun;
 mod tls;
+
+pub use netcheck::{Nat, NetworkCheck};
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -166,6 +171,8 @@ pub trait Sink: Send + Sync + 'static {
     fn audio(&self, key: &str, samples: &[f32], channels: u32, rate: u32);
     /// The invite's [`Status`] may have changed.
     fn changed(&self, key: &str);
+    /// The host's [`NetworkCheck`] changed (checked again, or the network changed).
+    fn network(&self) {}
 }
 
 /// The guest server's settings.
@@ -312,6 +319,10 @@ pub(crate) struct Inner {
     /// When a guest last asked for the program picture (ms on `epoch`).
     pub picture_wanted: AtomicU64,
     pub epoch: Instant,
+    /// The host's network check, its watcher (started on first use) and whether a check runs.
+    pub network: Mutex<NetworkCheck>,
+    network_watched: AtomicBool,
+    network_stop: Arc<AtomicBool>,
 }
 
 impl Inner {
@@ -328,6 +339,51 @@ impl Inner {
 
     pub fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Checks the network again (on a thread of its own; a check already running is let be).
+    pub fn check_network(self: &Arc<Self>) {
+        {
+            let mut n = self.network.lock();
+            if n.checking {
+                return;
+            }
+            n.checking = true;
+        }
+        self.sink.network();
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new().name("lightair-guests-netcheck".into()).spawn(move || {
+            let Some(inner) = weak.upgrade() else { return };
+            let ice = inner.config.ice.clone();
+            drop(inner);
+            let found = netcheck::run(&ice, None);
+            let Some(inner) = weak.upgrade() else { return };
+            tracing::info!(nat = ?found.nat, ipv6 = found.ipv6.is_some(), "guests: the network was checked");
+            *inner.network.lock() = found;
+            inner.sink.network();
+        });
+        if spawned.is_err() {
+            self.network.lock().checking = false;
+        }
+    }
+
+    /// Starts watching the network (once): checked now and whenever it changes.
+    pub fn watch_network(self: &Arc<Self>) {
+        if self.network_watched.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.check_network();
+        let weak = Arc::downgrade(self);
+        netwatch::watch(self.network_stop.clone(), move |_here| {
+            if let Some(inner) = weak.upgrade() {
+                inner.network_changed();
+            }
+        });
+    }
+
+    /// The network changed: checked again.
+    fn network_changed(self: &Arc<Self>) {
+        self.check_network();
     }
 
     /// Ends what's out of date: expired links, lobby guests whose page went away, connections
@@ -392,6 +448,9 @@ impl Guests {
                 picture: Mutex::new(None),
                 picture_wanted: AtomicU64::new(0),
                 epoch: Instant::now(),
+                network: Mutex::new(NetworkCheck::default()),
+                network_watched: AtomicBool::new(false),
+                network_stop: Arc::new(AtomicBool::new(false)),
             }),
         }
     }
@@ -569,6 +628,21 @@ impl Guests {
         at != 0 && self.inner.now_ms().saturating_sub(at) < 3_000
     }
 
+    /// The host's network check: whether guests reach this computer directly. The first call
+    /// starts it (a few seconds; [`NetworkCheck::checking`] meanwhile) and a watch on the
+    /// network, so it's checked again whenever the network changes; [`Sink::network`] says when
+    /// it changed.
+    pub fn network(&self) -> NetworkCheck {
+        self.inner.watch_network();
+        self.inner.network.lock().clone()
+    }
+
+    /// Checks the network again now (Settings' Check again).
+    pub fn recheck_network(&self) {
+        self.inner.watch_network();
+        self.inner.check_network();
+    }
+
     /// Ends what's out of date (expired links, guests gone); the server also does this itself
     /// a few times a second.
     pub fn housekeep(&self) {
@@ -578,6 +652,7 @@ impl Guests {
 
 impl Drop for Guests {
     fn drop(&mut self) {
+        self.inner.network_stop.store(true, Ordering::Relaxed);
         let mut state = self.inner.state.lock();
         state.invites.clear();
         state.server = None;
