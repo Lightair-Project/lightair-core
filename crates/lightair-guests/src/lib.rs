@@ -19,13 +19,14 @@
 //! What comes in goes to the app's [`Sink`], by the key the app gave the invite (a source's id).
 
 mod http;
+mod net;
 mod opus;
 mod peer;
 mod server;
 mod tls;
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -585,10 +586,5 @@ impl Drop for Guests {
 
 /// This computer's address on its network (the one its traffic leaves from), for links.
 pub fn host_address() -> IpAddr {
-    // no packet is sent: connecting a UDP socket only picks the route
-    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|s| s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).map(|_| s))
-        .and_then(|s| s.local_addr())
-        .map(|a| a.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    IpAddr::V4(net::ipv4_address().unwrap_or(Ipv4Addr::LOCALHOST))
 }

@@ -1,6 +1,6 @@
 //! One guest's WebRTC connection: their camera (H.264) and microphone (Opus) in, the sound sent
 //! back to them (Opus) out. Media is always DTLS-SRTP (WebRTC has no other way); ICE finds the
-//! way with this computer's addresses and a public STUN server's answer. The answer is made
+//! way with this computer's addresses, IPv4 and IPv6 (`net`), and public STUN servers' answers. The answer is made
 //! once every candidate is gathered, so signalling is one offer and one answer.
 //!
 //! Pictures are put together from RTP here (out-of-order packets reordered, lost ones asked for
@@ -66,7 +66,8 @@ pub(crate) struct Context {
     pub key: String,
     pub sink: Arc<dyn Sink>,
     pub ice: Vec<String>,
-    /// The UDP port this connection uses (0: any).
+    /// The UDP port this connection asks for: a same-network guest's forwarded slot (taken if
+    /// free, else a random one), or 0 for a random one.
     pub udp_port: u16,
     /// Called whenever the connection's state changes.
     pub changed: Arc<dyn Fn() + Send + Sync>,
@@ -160,19 +161,17 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     let state = Arc::new(State::default());
     let events = Events { ctx: ctx.clone(), state: state.clone(), gathered: gathered_tx };
     let runtime = default_runtime().ok_or("no runtime")?;
-    // the port this guest's slot forwards; any port if it's taken
-    let port = if ctx.udp_port != 0 && std::net::UdpSocket::bind(("0.0.0.0", ctx.udp_port)).is_ok() {
-        ctx.udp_port
-    } else {
-        0
-    };
+    // IPv6 too when there's a way out over it; the port this guest's slot forwards (same
+    // network), else a random one
+    let v6 = crate::net::ipv6_address().is_some();
+    let port = crate::net::pick_port(ctx.udp_port, v6);
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
         .with_media_engine(media)
         .with_interceptor_registry(registry)
         .with_handler(Arc::new(events))
         .with_runtime(runtime)
-        .with_udp_addrs(vec![format!("0.0.0.0:{port}")])
+        .with_udp_addrs(crate::net::bind_addresses(port, v6))
         .build()
         .await
         .map_err(e)?;
