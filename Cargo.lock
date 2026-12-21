@@ -2305,6 +2305,7 @@ dependencies = [
  "cosmic-text",
  "flate2",
  "hound",
+ "image",
  "lightair-audio",
  "lightair-encode",
  "lightair-fonts",

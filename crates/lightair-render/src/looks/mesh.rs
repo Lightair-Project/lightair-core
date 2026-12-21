@@ -8,10 +8,10 @@
 
 use std::sync::OnceLock;
 
+use super::Gpu;
 use super::layout::Layout;
 use super::render::{Draw, Kit, Makeup};
 use super::{Face, MESH_POINTS, Region};
-use crate::gpu::Gpu;
 
 /// The canonical mesh's vertices.
 pub const VERTS: usize = 468;
@@ -162,9 +162,9 @@ pub struct Maps {
     normal: Option<Option<wgpu::Texture>>,
 }
 
-const PAINT_PNG: &[u8] = include_bytes!("../../assets/effect-stack/makeup/face-paint.png");
-const LINER_PNG: &[u8] = include_bytes!("../../assets/effect-stack/makeup/face-liner.png");
-const NORMAL_PNG: &[u8] = include_bytes!("../../assets/effect-stack/makeup/face-normal.png");
+const PAINT_PNG: &[u8] = include_bytes!("../../../lightair-engine/assets/effect-stack/makeup/face-paint.png");
+const LINER_PNG: &[u8] = include_bytes!("../../../lightair-engine/assets/effect-stack/makeup/face-liner.png");
+const NORMAL_PNG: &[u8] = include_bytes!("../../../lightair-engine/assets/effect-stack/makeup/face-normal.png");
 
 /// Mip levels: each level a 2×2 box average of the
 /// one above, rounded.

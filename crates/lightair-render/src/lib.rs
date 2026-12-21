@@ -39,6 +39,8 @@ pub mod keys;
 pub mod loudness;
 pub mod loupe_glass;
 pub mod mask;
+pub mod feeds;
+pub mod looks;
 pub mod matte;
 pub mod studio_grade;
 pub mod media;

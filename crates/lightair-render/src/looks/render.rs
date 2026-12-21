@@ -8,7 +8,7 @@
 //! the Colour grade's LUT (P2). Textures hold sRGB-encoded values in Rgba8Unorm (Rgba16Float and
 //! Rgba32Float where the desktop uses them), as the desktop does, so the constants are the same.
 //!
-//! Not drawn here: the background (`crate::background`), the stickers' pictures (a face stickers
+//! Not drawn here: the background (`lightair_engine::background`), the stickers' pictures (a face stickers
 //! preset's face distortion is: [`EFFECT_SHAPE`]), motion and atmosphere (no catalogue effect sets
 //! them on phones), the makeup look's `.cube` LUT (no bundled LUTs and no makeup preset names
 //! one; a desktop path means nothing on a phone), the landmarks overlay and the green key
@@ -20,10 +20,10 @@ use std::ops::Range;
 use lightair_model::{Id, Source, catalog};
 use serde_json::{Map, Value};
 
+use super::Gpu;
 use super::layout::{self, Channel, Shape};
 use super::mesh::{self, Maps, Pose};
 use super::{Face, Masks, Pigment, grade};
-use crate::gpu::Gpu;
 
 // The colour grade (`grade.rs`), declared here until `looks/mod.rs` declares it.
 /// The effect kinds drawn here.
@@ -36,8 +36,8 @@ pub const STICKERS: &str = "studio.stickers";
 /// past the sliders' range). The host puts it there; the warp adds it to the reshape sliders.
 pub const EFFECT_SHAPE: &str = "effect_shape";
 
-const LIGHTS_JSON: &str = include_str!("../../assets/effect-stack/lights.json");
-const MAKEUP_JSON: &str = include_str!("../../assets/effect-stack/makeup/presets.json");
+const LIGHTS_JSON: &str = include_str!("../../../lightair-engine/assets/effect-stack/lights.json");
+const MAKEUP_JSON: &str = include_str!("../../../lightair-engine/assets/effect-stack/makeup/presets.json");
 
 const RGBA8: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const RGBA16F: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -1204,7 +1204,7 @@ impl Looks {
                 .or_insert_with(|| {
                     let n = grade::LUT_N as u32;
                     let px = grade::build_lut(g, grade::LUT_N);
-                    Some(crate::gpu::texture_on(gpu.device(), gpu.queue(), &px, (n * n, n)))
+                    Some(gpu.texture(&px, (n * n, n)))
                 })
                 .clone();
             if let Some(lut) = lut {

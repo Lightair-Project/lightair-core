@@ -507,10 +507,10 @@ impl Frame<'_> {
         let masks = state.masks.masks();
         let pigment = state.pigment.pigment();
         let person = v.mask.lock().clone();
-        let gpu = self.gpu;
-        let looks = self.cache.looks.get_or_insert_with(|| crate::looks::render::Looks::new(gpu));
+        let gpu = self.gpu.looks();
+        let looks = self.cache.looks.get_or_insert_with(|| crate::looks::render::Looks::new(&gpu));
         let out = looks.draw(
-            gpu,
+            &gpu,
             source.id,
             &texture,
             settings,

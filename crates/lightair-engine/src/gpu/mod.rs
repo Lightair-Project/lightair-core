@@ -311,6 +311,11 @@ impl Gpu {
     }
 
     /// An RGBA texture from bytes (images, GIF frames, made pictures).
+    /// The looks' GPU (lightair-render's): this device and queue.
+    pub fn looks(&self) -> lightair_render::looks::Gpu {
+        lightair_render::looks::Gpu::on(&self.shared.device, &self.shared.queue)
+    }
+
     pub fn texture(&self, rgba: &[u8], size: (u32, u32)) -> wgpu::Texture {
         texture_on(&self.shared.device, &self.shared.queue, rgba, size)
     }
