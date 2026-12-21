@@ -1034,6 +1034,12 @@ async fn play_out(
     }
 }
 
+/// No sound from a guest for this long (their link stalled, or they went): what they were saying
+/// is faded out rather than cut.
+const SOUND_STALL: Duration = Duration::from_millis(250);
+/// The fade's length.
+const FADE_FRAMES: usize = 720; // 15 ms at 48 kHz
+
 async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, clock: Arc<crate::sync::Clock>) {
     let Some(mut decoder) = opus::Decoder::new() else {
         tracing::warn!("guests: no Opus decoder");
@@ -1041,7 +1047,20 @@ async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, clock: Ar
     };
     let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
     let mut last: Option<u16> = None;
-    while let Some(event) = track.poll().await {
+    // whether sound is going out (a fade is owed when it stops), and when its next block falls
+    let mut sounding = false;
+    let mut next_at: Option<Instant> = None;
+    loop {
+        let event = match tokio::time::timeout(SOUND_STALL, track.poll()).await {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(_) => {
+                if std::mem::replace(&mut sounding, false) {
+                    fade_out(&mut decoder, &ctx, next_at);
+                }
+                continue;
+            }
+        };
         let TrackRemoteEvent::OnRtpPacket(packet) = event else {
             if matches!(event, TrackRemoteEvent::OnEnded) {
                 break;
@@ -1072,8 +1091,29 @@ async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>, clock: Ar
         let pcm = decoder.decode(Some(&packet.payload), opus::FRAME);
         if !pcm.is_empty() {
             ctx.sink.audio_at(&ctx.key, pcm, 2, opus::RATE, at);
+            sounding = true;
+            next_at = at.map(|a| a + Duration::from_millis(20));
         }
     }
+    // they went (left, sent away, the connection ended): mid-word, faded rather than cut
+    if sounding {
+        fade_out(&mut decoder, &ctx, next_at);
+    }
+}
+
+/// The guest's sound carried on for one block past its last (the decoder's own continuation) and
+/// faded to silence over [`FADE_FRAMES`], so stopping mid-word doesn't click.
+fn fade_out(decoder: &mut opus::Decoder, ctx: &Context, at: Option<Instant>) {
+    let mut pcm = decoder.decode(None, opus::FRAME).to_vec();
+    if pcm.is_empty() {
+        return;
+    }
+    for (i, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let gain = if i < FADE_FRAMES { 1.0 - i as f32 / FADE_FRAMES as f32 } else { 0.0 };
+        frame[0] *= gain;
+        frame[1] *= gain;
+    }
+    ctx.sink.audio_at(&ctx.key, &pcm, 2, opus::RATE, at);
 }
 
 /// Puts H.264 or VP8 pictures together from RTP packets: reordered by sequence number, a picture ending
