@@ -924,6 +924,19 @@ pub(crate) const TOOLS: &[Tool] = &[
         ..BASE
     },
     Tool {
+        name: "editor_layouts",
+        title: "Editor camera layouts",
+        description: "The layouts track: how a take's cameras and screen are arranged over a stretch of the canvas. list: the stretches (index, start_ms, end_ms, kind, cameras, follow), your own layouts (yours) and the kinds; add: a stretch from `start_ms` (default the playhead) to `end_ms` (default 5 s on) as `kind` (bubble, side_by_side, camera, cutout, duo, pip, grid, row…) or `yours` (one of your layouts, by name or id), with `cameras` (which camera each place shows: A, B, C… in order), `move_ms` (its glide in) and `follow` (true: its first place shows whoever talks, each camera's voice on a sound track); set: changes stretch `index` the same way; remove: takes stretch `index` away.",
+        actions: &[
+            ("list", "editor.layouts.list", ""),
+            ("add", "editor.layouts.add", ""),
+            ("set", "editor.layouts.set", ""),
+            ("remove", "editor.layouts.remove", ""),
+        ],
+        properties: r#"{"index": {"type": "integer"}, "start_ms": {"type": "number"}, "end_ms": {"type": "number"}, "kind": {"type": "string"}, "yours": {"type": "string"}, "cameras": {"type": "array", "items": {"type": "string"}}, "move_ms": {"type": "number"}, "ease": {"type": "integer"}, "follow": {"type": "boolean"}, "canvas": {"type": "string"}}"#,
+        ..BASE
+    },
+    Tool {
         name: "editor_export",
         title: "Export from the Editor",
         description: "Exports the canvas shown (or `canvas`, or every canvas with `all`, each a file named after it) into the Library, in the background. start: with `preset` (an export preset's name, e.g. Standard, YouTube, Podcast), `loudness` (off, streaming at -14 LUFS, podcast at -16, or a number of LUFS), `subtitles` (none, embed, srt, vtt or embed+srt: the captions as a subtitle track and/or a file beside it), `languages` (a dubbed canvas: one, the language it plays; each, a file for each language; tracks, one MP4, MOV or MKV with each language its own sound track) and `folder`; with `batch`, one file per row of values for the project's variables (editor_variables): `rows` ([{name: value}, …]) or `file` (a .csv with a header row naming the variables, or a .json array of objects), and `name`, the file-name pattern filled from each row (\"{{title}}.mp4\"); a row that fails says why in status and the rest go on; status: how far it's got and the files it made (`files`); cancel: stops it; still: one frame at `at_ms` as a picture file (`format` png or jpeg; `path`, default the exports folder), answering its path.",
