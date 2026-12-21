@@ -49,6 +49,13 @@ pub struct GuestOf {
     /// its own, and isn't used).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub voice: bool,
+    /// The file it will be. While it's coming the medium plays what's here so far (a file
+    /// joined from its pieces beside it, `lightair_store::raw_guests::so_far`), when anything is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+    /// How much of it can be played so far (ms from its start), while it's coming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here_ms: Option<u64>,
 }
 
 impl Media {
@@ -73,6 +80,28 @@ impl Media {
         self.extra.get("guest").is_some_and(|g| g["arriving"] == true)
     }
 
+    /// A normal recording's track file that is a guest's sound as heard on the call: their key.
+    pub fn call_of(&self) -> Option<&str> {
+        self.extra.get("call_of").and_then(|v| v.as_str())
+    }
+
+    pub fn set_call_of(&mut self, key: &str) {
+        self.extra.insert("call_of".into(), serde_json::Value::String(key.to_string()));
+    }
+
+    /// A guest's file still coming: more of it is here, now at `path` (`here_ms` of it can be
+    /// played). Its length as expected stays (its clips don't move).
+    pub fn grew(&mut self, path: PathBuf, here_ms: u64) {
+        if !self.audio.is_empty() {
+            self.audio = vec![path.clone()];
+        }
+        self.path = path;
+        if let Some(mut g) = self.guest() {
+            g.here_ms = Some(here_ms);
+            self.set_guest(Some(&g));
+        }
+    }
+
     /// A guest's file that has come: its facts read from the file, in place (its id, name and
     /// whose it is stay; it's no longer coming).
     pub fn arrived(&mut self, read: Media) {
@@ -86,7 +115,15 @@ impl Media {
             if g.kind.picture() && !g.voice {
                 self.audio.clear();
             }
+            if g.kind == GuestKind::Voice && read.kind == MediaKind::Video {
+                // (a voice recorded with a picture, used as sound alone)
+                self.kind = MediaKind::Audio;
+                self.width = 0;
+                self.height = 0;
+                self.audio.clear();
+            }
             g.arriving = false;
+            g.here_ms = None;
             self.set_guest(Some(&g));
         }
     }
@@ -102,8 +139,8 @@ pub fn colour_for(name: &str) -> u32 {
 
 /// A guest's file as a medium: read from the file when it's here, else a stand-in as long as
 /// it's expected to last.
-fn medium(guest: &RawGuest, f: &GuestFile, rec: &str, take_ms: u64) -> Option<Media> {
-    let of = GuestOf {
+fn medium(guest: &RawGuest, f: &GuestFile, rec: &str, wall_ms: u64) -> Option<Media> {
+    let mut of = GuestOf {
         key: guest.key.clone(),
         name: guest.name.clone(),
         colour: Some(guest.colour.unwrap_or_else(|| colour_for(&guest.name))),
@@ -113,6 +150,8 @@ fn medium(guest: &RawGuest, f: &GuestFile, rec: &str, take_ms: u64) -> Option<Me
         rec: rec.to_string(),
         placed: f.added,
         voice: f.has_voice,
+        file: Some(f.path.clone()),
+        here_ms: None,
     };
     let mut m = if f.here {
         let mut m = Media::from_file(&f.path).ok()?;
@@ -121,14 +160,21 @@ fn medium(guest: &RawGuest, f: &GuestFile, rec: &str, take_ms: u64) -> Option<Me
         }
         m
     } else {
+        // what's here so far plays; the rest is a stand-in
+        let so_far = raw_guests::so_far(f).and_then(|(p, _)| Some((Media::from_file(&p).ok()?, p)));
         let mut m = Media::sized(if f.kind.picture() { (1920, 1080) } else { (0, 0) });
         m.id = Id::new();
         m.path = f.path.clone();
         m.kind = if f.kind.picture() { MediaKind::Video } else { MediaKind::Audio };
-        // they record until the recording stops
-        m.duration_ms = take_ms.saturating_sub(f.at_ms.unwrap_or(0).max(0) as u64).max(1_000);
+        if let Some((read, path)) = &so_far {
+            (m.width, m.height) = if f.kind.picture() { (read.width.max(2), read.height.max(2)) } else { (0, 0) };
+            m.path = path.clone();
+            of.here_ms = Some(read.duration_ms);
+        }
+        // they record until the recording stops (through its pauses)
+        m.duration_ms = wall_ms.saturating_sub(f.at_ms.unwrap_or(0).max(0) as u64).max(1_000);
         if f.has_voice {
-            m.audio = vec![f.path.clone()];
+            m.audio = vec![m.path.clone()];
         }
         m
     };
@@ -140,14 +186,74 @@ fn medium(guest: &RawGuest, f: &GuestFile, rec: &str, take_ms: u64) -> Option<Me
 /// A raw recording's guests as parts: each one's pictures, then their voice when it's a file of
 /// its own (a picture's own sound is taken apart when it's placed).
 pub fn guest_parts(folder: &Path) -> Vec<Part> {
-    let (_, take_ms, rec) = raw_guests::clock(folder).unwrap_or((0, 0, String::new()));
+    let wall = wall_ms(folder);
+    let rec = raw_guests::clock(folder).map(|c| c.2).unwrap_or_default();
     let mut out = Vec::new();
     for g in raw_guests::read(folder) {
         for f in g.pictures() {
-            out.extend(medium(&g, f, &rec, take_ms).map(Part::of));
+            out.extend(medium(&g, f, &rec, wall).map(Part::of));
         }
         if let Some(v) = g.files.iter().find(|f| f.kind == GuestKind::Voice) {
-            out.extend(medium(&g, v, &rec, take_ms).map(Part::of));
+            out.extend(medium(&g, v, &rec, wall).map(Part::of));
+        }
+    }
+    out
+}
+
+/// A normal recording's guests' own voices (in `folder`, beside the recording's file), as parts:
+/// its picture keeps the guests as they were on the call; their voices come from their own
+/// recordings (each a file of its own, or their picture's sound used alone), in place of their
+/// sound as heard on the call once here.
+pub fn guest_voice_parts(folder: &Path) -> Vec<Part> {
+    let wall = wall_ms(folder);
+    let rec = raw_guests::clock(folder).map(|c| c.2).unwrap_or_default();
+    let mut out = Vec::new();
+    for g in raw_guests::read(folder) {
+        let Some(v) = g.voice() else { continue };
+        let Some(mut m) = medium(&g, v, &rec, wall) else { continue };
+        if let Some(mut of) = m.guest().filter(|o| o.kind.picture()) {
+            of.kind = GuestKind::Voice;
+            m.set_guest(Some(&of));
+            m.kind = MediaKind::Audio;
+            m.width = 0;
+            m.height = 0;
+            m.audio.clear();
+        }
+        out.push(Part::of(m));
+    }
+    out
+}
+
+/// How long the recording ran on the clock (its files' length and its pauses).
+fn wall_ms(folder: &Path) -> u64 {
+    let take_ms = raw_guests::clock(folder).map_or(0, |c| c.1);
+    take_ms + raw_guests::pauses(folder).iter().map(|p| p.1).sum::<u64>()
+}
+
+/// Where a guest's file plays against the host's files, which leave out the recording's pauses
+/// (`pauses`: where on their clock, and how long) while the guest's runs through them: for each
+/// stretch between pauses, (where on the host's clock, from where in the guest's file, how much).
+/// `at_ms`: when the guest's file starts after the recording did; `len`: its length.
+pub fn stretches(at_ms: i64, len: u64, pauses: &[(u64, u64)]) -> Vec<(u64, u64, u64)> {
+    let mut out = Vec::new();
+    let mut paused: i64 = 0;
+    let mut bounds: Vec<(u64, u64)> = pauses.to_vec();
+    bounds.sort_unstable();
+    for k in 0..=bounds.len() {
+        let h_lo = if k == 0 { 0 } else { bounds[k - 1].0 as i64 };
+        if k > 0 {
+            paused += bounds[k - 1].1 as i64;
+        }
+        let h_hi = bounds.get(k).map_or(i64::MAX / 4, |b| b.0 as i64);
+        // the guest's file time at host time h: h + paused − at
+        let (mut h, mut g) = (h_lo, h_lo + paused - at_ms);
+        if g < 0 {
+            h -= g;
+            g = 0;
+        }
+        let g_hi = (h_hi + paused - at_ms).min(len as i64);
+        if h < h_hi && g_hi > g {
+            out.push((h as u64, g as u64, (g_hi - g) as u64));
         }
     }
     out
@@ -167,11 +273,12 @@ pub fn call_sounds_aside(folder: &Path, take: &serde_json::Value) -> Vec<PathBuf
 }
 
 impl SeqMut<'_> {
-    /// Places guests' parts from `start` (the take's start on the timeline), each at its own
-    /// time: their pictures on picture tracks of their own under the host's (the lowest track of
-    /// `host` clips), their voices on sound tracks of their own at the end, all named for them
-    /// in their colour. The clips placed.
-    pub(crate) fn place_guests(&mut self, parts: Vec<Part>, start: u64, host: &[Id]) -> Vec<Id> {
+    /// Places guests' parts from `start` (the recording's start on the timeline), each at its
+    /// own time and in stretches around the recording's `pauses`: their pictures on picture
+    /// tracks of their own under the host's (the lowest track of `host` clips), their voices on
+    /// sound tracks of their own at the end, all named for them in their colour. A guest's sound
+    /// as heard on the call among `host` is muted once their own voice is here. The clips placed.
+    pub(crate) fn place_guests(&mut self, parts: Vec<Part>, start: u64, host: &[Id], pauses: &[(u64, u64)]) -> Vec<Id> {
         let mut placed = Vec::new();
         // under the host's lowest picture track (its pictures are the first cameras)
         let lowest = self
@@ -183,71 +290,113 @@ impl SeqMut<'_> {
             .max();
         let mut next_picture =
             lowest.map_or_else(|| self.tracks.iter().filter(|t| t.kind == TrackKind::Video).count(), |i| i + 1);
+        let mut voiced: Vec<String> = Vec::new();
         for part in parts {
             let Some(m) = part.media else { continue };
             let Some(g) = m.guest() else { continue };
             let picture = m.kind == MediaKind::Video;
-            let at = start as i64 + g.at_ms.unwrap_or(0);
-            let (clip_start, skip) = if at < 0 { (0, (-at) as u64) } else { (at as u64, 0) };
-            let len = m.duration_ms.saturating_sub(skip).max(1);
+            let length = m.duration_ms;
             let id = self.add_media(m);
-            let mut clip = crate::sequence::Clip::new(id, clip_start, len);
-            clip.in_ms = skip;
-            clip.out_ms = skip + len;
             let colour = g.colour.unwrap_or_else(|| colour_for(&g.name));
-            let mut track = Track::empty(if picture { TrackKind::Video } else { TrackKind::Audio });
-            track.name = Some(g.name.clone());
-            track.colour = Some(colour);
-            track.extra.insert("guest".into(), serde_json::Value::String(g.key.clone()));
-            if picture {
-                clip.role = Some(if g.kind == GuestKind::Screen { TakeRole::Screen } else { TakeRole::Camera });
+            let own_track = |kind: TrackKind| {
+                let mut t = Track::empty(kind);
+                t.name = Some(g.name.clone());
+                t.colour = Some(colour);
+                t.extra.insert("guest".into(), serde_json::Value::String(g.key.clone()));
+                t
+            };
+            let mut track = own_track(if picture { TrackKind::Video } else { TrackKind::Audio });
+            let mut clips = Vec::new();
+            for (h, from, len) in stretches(g.at_ms.unwrap_or(0), length, pauses) {
+                let mut clip = crate::sequence::Clip::new(id, start + h, len.max(1));
+                clip.in_ms = from;
+                clip.out_ms = from + len.max(1);
+                if picture {
+                    clip.role = Some(if g.kind == GuestKind::Screen { TakeRole::Screen } else { TakeRole::Camera });
+                }
+                clips.push(clip.id);
+                track.clips.push(clip);
             }
-            let cid = clip.id;
-            track.clips.push(clip);
-            let at_track = if picture {
+            if clips.is_empty() {
+                continue;
+            }
+            if picture {
                 let i = next_picture.min(self.tracks.iter().take_while(|t| t.kind == TrackKind::Video).count());
                 self.tracks.insert(i, track);
                 next_picture = i + 1;
-                i
             } else {
                 self.tracks.push(track);
-                self.tracks.len() - 1
-            };
-            placed.push(cid);
+                if !g.arriving {
+                    voiced.push(g.key.clone());
+                }
+            }
+            placed.extend(clips.iter().copied());
             if !picture {
                 continue;
             }
             // its own sound: their voice, on a track of their own (else it's a copy: muted)
             let has_voice = self.media(id).is_some_and(|m| !m.audio.is_empty());
-            let voice_apart = has_voice && g.kind != GuestKind::Voice && self.detach_sound(cid).is_some();
-            if voice_apart
-                && let Some(sound) = self
-                    .tracks
-                    .iter()
-                    .flat_map(|t| t.clips.iter())
-                    .find(|c| c.link == Some(cid) && c.id != cid)
-                    .map(|c| c.id)
-            {
-                // moved onto a new track of theirs at the end
-                if let Some((t, i)) = self.find(sound) {
-                    let c = self.tracks[t].clips.remove(i);
-                    let mut own = Track::empty(TrackKind::Audio);
-                    own.name = Some(g.name.clone());
-                    own.colour = Some(colour);
-                    own.extra.insert("guest".into(), serde_json::Value::String(g.key.clone()));
-                    own.clips.push(c);
-                    self.tracks.push(own);
-                    // (an emptied track it landed on goes again)
-                    if self.tracks[t].clips.is_empty() && t != at_track {
-                        self.tracks.remove(t);
+            let mut voice = own_track(TrackKind::Audio);
+            for cid in clips {
+                let sound = (has_voice && self.detach_sound(cid).is_some())
+                    .then(|| {
+                        self.tracks
+                            .iter()
+                            .flat_map(|t| t.clips.iter())
+                            .find(|c| c.link == Some(cid) && c.id != cid)
+                            .map(|c| c.id)
+                    })
+                    .flatten();
+                match sound.and_then(|s| self.find(s).map(|f| (s, f))) {
+                    Some((s, (t, i))) => {
+                        // moved onto their own track (an emptied track it landed on goes again)
+                        let c = self.tracks[t].clips.remove(i);
+                        voice.clips.push(c);
+                        if self.tracks[t].clips.is_empty()
+                            && self.tracks[t].kind == TrackKind::Audio
+                            && !self.tracks[t].is_guests()
+                        {
+                            self.tracks.remove(t);
+                        }
+                        placed.push(s);
+                    }
+                    None => {
+                        if let Some(c) = self.clip_mut(cid) {
+                            c.muted = true;
+                        }
                     }
                 }
-                placed.push(sound);
-            } else if let Some(c) = self.clip_mut(cid) {
+            }
+            if !voice.clips.is_empty() {
+                voice.sort();
+                self.tracks.push(voice);
+                if !g.arriving {
+                    voiced.push(g.key.clone());
+                }
+            }
+        }
+        self.mute_calls(host, &voiced);
+        placed
+    }
+
+    /// Of `clips`, those playing a guest's sound as heard on the call (a normal recording's
+    /// track file) whose own voice is here (`keys`): muted, kept.
+    pub fn mute_calls(&mut self, clips: &[Id], keys: &[String]) {
+        let calls: Vec<Id> = clips
+            .iter()
+            .filter(|c| {
+                self.clip(**c)
+                    .and_then(|c| self.media(c.media))
+                    .and_then(|m| m.call_of())
+                    .is_some_and(|k| keys.iter().any(|x| x == k))
+            })
+            .copied()
+            .collect();
+        for c in calls {
+            if let Some(c) = self.clip_mut(c) {
                 c.muted = true;
             }
         }
-        placed
     }
 }
 

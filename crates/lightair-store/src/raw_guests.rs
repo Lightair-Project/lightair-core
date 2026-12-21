@@ -15,7 +15,10 @@
 //!    └─ added/<file> and <file>.json  files added by hand (Add a guest's file…) and where each goes
 //! ```
 //!
-//! `<rec>` is `raw-<started_ms>`. A guest's start on the recording's clock is their track's
+//! A normal (not raw) recording keeps the same `guests/` folder beside its file (`<file stem>/`),
+//! with `guests/guests.json` in place of take.json (`started_ms`, `duration_ms`, `rec`, `guests`).
+//!
+//! `<rec>` is `raw-<started_ms>` (`rec-<started_ms>` for a normal recording). A guest's start on the recording's clock is their track's
 //! `macStartedAt` less the recording's `started_ms` (both this computer's clock: the guest's
 //! page clock is measured against it over the call, the smallest round trip winning).
 
@@ -93,6 +96,8 @@ pub struct GuestFile {
     pub received_ms: u64,
     /// Added by hand, and how it was lined up.
     pub added: Option<Placed>,
+    /// Its track's number in the guest's recording (`None`: added by hand).
+    pub tag: Option<u8>,
 }
 
 /// A guest of a raw recording.
@@ -127,20 +132,71 @@ impl RawGuest {
 /// A raw recording's clock: its start on this computer's clock (ms since the epoch), how long it
 /// is, and its guests' recording's id (`raw-<started_ms>`).
 pub fn clock(folder: &Path) -> Option<(i64, u64, String)> {
-    let take = take_json(folder)?;
-    let started = take["started_ms"].as_i64()?;
-    Some((started, take["duration_ms"].as_u64().unwrap_or(0), format!("raw-{started}")))
+    let meta = meta(folder)?;
+    let started = meta["started_ms"].as_i64()?;
+    let rec = meta["rec"].as_str().map_or_else(|| format!("raw-{started}"), str::to_string);
+    Some((started, meta["duration_ms"].as_u64().unwrap_or(0), rec))
 }
 
 fn take_json(folder: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(folder.join("take.json")).ok()?).ok()
 }
 
+/// What the recording says of itself and its guests: a raw recording's take.json, else a normal
+/// recording's `guests/guests.json`.
+fn meta(folder: &Path) -> Option<serde_json::Value> {
+    take_json(folder)
+        .or_else(|| serde_json::from_slice(&std::fs::read(folder.join("guests").join("guests.json")).ok()?).ok())
+}
+
+/// Keeps a normal recording's guests beside it (`guests/guests.json`): when it started on this
+/// computer's clock, how long it is, its guests' recording's id, and who (key, name, colour).
+pub fn write_meta(
+    folder: &Path,
+    started_ms: i64,
+    duration_ms: u64,
+    rec: &str,
+    guests: &[(String, String, u32)],
+) -> std::io::Result<()> {
+    let dir = folder.join("guests");
+    std::fs::create_dir_all(&dir)?;
+    let v = serde_json::json!({
+        "started_ms": started_ms,
+        "duration_ms": duration_ms,
+        "rec": rec,
+        "guests": guests.iter().map(|(k, n, c)| serde_json::json!({"key": k, "name": n, "colour": c})).collect::<Vec<_>>(),
+    });
+    std::fs::write(dir.join("guests.json"), serde_json::to_vec_pretty(&v).map_err(std::io::Error::other)?)
+}
+
+/// Where a raw recording was paused, on its own files' clock, and for how long (ms): the host's
+/// files leave those stretches out; a guest's own recording runs through them.
+pub fn pauses(folder: &Path) -> Vec<(u64, u64)> {
+    let Some(take) = take_json(folder) else { return Vec::new() };
+    let mut out: Vec<(u64, u64)> = take["pauses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p["at_ms"].as_u64()?, p["len_ms"].as_u64()?)))
+        .filter(|(_, len)| *len > 0)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// How many cameras the host's own side recorded (the guests' are lettered after them).
 pub fn host_cameras(folder: &Path) -> usize {
-    take_json(folder).map_or(0, |t| {
-        t["video"].as_array().map_or(0, |v| v.iter().filter(|v| v["kind"].as_str() == Some("camera")).count())
-    })
+    host_pictures(folder).0
+}
+
+/// How many cameras and screens the host's own side recorded.
+pub fn host_pictures(folder: &Path) -> (usize, usize) {
+    let count = |kind: &str| {
+        take_json(folder).map_or(0, |t| {
+            t["video"].as_array().map_or(0, |v| v.iter().filter(|v| v["kind"].as_str() == Some(kind)).count())
+        })
+    };
+    (count("camera"), count("screen"))
 }
 
 /// The folder of the raw recording a guest's file belongs to (`<folder>/guests/<key>/<file>`).
@@ -150,11 +206,11 @@ pub fn folder_of(file: &Path) -> Option<PathBuf> {
 }
 
 /// A raw recording's guests with their files, those still coming among them (read from the
-/// disk: not while drawing).
+/// disk: not while drawing). A normal recording's too, from its `guests/guests.json`.
 pub fn read(folder: &Path) -> Vec<RawGuest> {
-    let take = take_json(folder).unwrap_or_default();
+    let take = meta(folder).unwrap_or_default();
     let started = take["started_ms"].as_i64();
-    let rec = started.map(|s| format!("raw-{s}"));
+    let rec = clock(folder).map(|c| c.2);
     let known: Vec<&serde_json::Value> = take["guests"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
     let dir = folder.join("guests");
     let mut keys: Vec<String> = std::fs::read_dir(&dir)
@@ -197,6 +253,7 @@ pub fn read(folder: &Path) -> Vec<RawGuest> {
             here: true,
             received_ms: 0,
             added: Some(added.placed),
+            tag: None,
         };
         match added.guest.as_ref().and_then(|k| out.iter_mut().find(|g| g.key == *k)) {
             Some(g) => {
@@ -257,6 +314,7 @@ fn own_files(dir: &Path, rec: &str, started: i64) -> Vec<GuestFile> {
             here,
             received_ms,
             added: None,
+            tag: Some(tag as u8),
         });
     }
     // several voices (a microphone that couldn't be switched in place starts a new one): the
@@ -306,6 +364,120 @@ fn name_in(path: &Path) -> String {
         }
         _ => stem,
     }
+}
+
+/// While a guest's file is still coming: the part of it here so far (its pieces from the first
+/// on, with none missing), joined into a file of its own beside it, so it can be played and
+/// seen. The joined file only grows (each call appends the pieces that came since); it's given a
+/// new name each time it has grown (a hard link: the same file, so a reader that opened an
+/// earlier name reads on undisturbed, and one that opens the new name sees all of it). Its name
+/// now, and how many bytes of the recording it holds; `None` while nothing is here from the
+/// start. (The disk: on a thread, every few seconds at most.)
+pub fn so_far(file: &GuestFile) -> Option<(PathBuf, u64)> {
+    let tag = file.tag?;
+    let dir = file.path.parent()?;
+    let name = file.path.file_name()?.to_str()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    let rec = stem.split('-').take(2).collect::<Vec<_>>().join("-");
+    let m: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join(&rec).join("manifest.json")).ok()?).ok()?;
+    let pcm = m["tracks"].as_array()?.iter().find(|t| t["tag"].as_u64() == Some(tag as u64))?["container"] == "pcm";
+    // the pieces here from the first on, with none missing
+    let mut sizes: Vec<(u64, u64)> = m["pieces"]
+        .as_array()?
+        .iter()
+        .filter(|p| p["tag"].as_u64() == Some(tag as u64))
+        .filter_map(|p| Some((p["n"].as_u64()?, p["size"].as_u64()?)))
+        .collect();
+    sizes.sort_unstable();
+    let run: Vec<(u64, u64)> =
+        sizes.into_iter().enumerate().take_while(|(i, (n, _))| *i as u64 == *n).map(|(_, p)| p).collect();
+    if run.is_empty() {
+        return None;
+    }
+    let head = if pcm { 44 } else { 0 };
+    let total: u64 = run.iter().map(|p| p.1).sum();
+    let grow = dir.join(format!("{stem}.sofar"));
+    let have = std::fs::metadata(&grow).map_or(0, |m| m.len());
+    let link = dir.join(format!("{stem}.sofar-{total}.{ext}"));
+    if have == head + total && link.exists() {
+        return Some((link, total));
+    }
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&grow).ok()?;
+    let mut at = have.max(head);
+    if have > head + total || have < head {
+        // (started again: written anew)
+        f.set_len(0).ok()?;
+        at = head;
+    }
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut offset = head;
+    for (n, size) in &run {
+        let end = offset + size;
+        if end > at {
+            let part = dir.join(&rec).join(format!("t{tag}-{n:06}.part"));
+            let mut p = std::fs::File::open(part).ok()?;
+            p.seek(SeekFrom::Start(at - offset)).ok()?;
+            std::io::copy(&mut std::io::Read::take(p, end - at), &mut f).ok()?;
+            at = end;
+        }
+        offset = end;
+    }
+    if pcm {
+        let rate = m["tracks"].as_array()?.iter().find(|t| t["tag"].as_u64() == Some(tag as u64))?;
+        let (r, c, b) = (
+            rate["sampleRate"].as_u64().unwrap_or(48_000) as u32,
+            rate["channels"].as_u64().unwrap_or(1) as u16,
+            rate["bits"].as_u64().unwrap_or(24) as u16,
+        );
+        f.seek(SeekFrom::Start(0)).ok()?;
+        f.write_all(&wav_header(r, c, b, total)).ok()?;
+    }
+    f.sync_data().ok()?;
+    // a new name for what it is now; the older names go (readers holding them read on)
+    if !link.exists() {
+        std::fs::hard_link(&grow, &link).ok()?;
+    }
+    clear_so_far_except(&file.path, Some(&link));
+    Some((link, total))
+}
+
+/// The joined part of a guest's file and its names, once the file itself is here.
+pub fn clear_so_far(file: &Path) {
+    clear_so_far_except(file, None);
+}
+
+fn clear_so_far_except(file: &Path, keep: Option<&Path>) {
+    let (Some(dir), Some(stem)) = (file.parent(), file.file_stem().and_then(|s| s.to_str())) else { return };
+    let prefix = format!("{stem}.sofar");
+    for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|d| d.path()) {
+        let mine = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix));
+        let whole_one = p.extension().is_some_and(|e| e == "sofar");
+        if mine && Some(p.as_path()) != keep && (keep.is_none() || !whole_one) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// A WAV header for `data_len` bytes of little-endian PCM.
+fn wav_header(rate: u32, channels: u16, bits: u16, data_len: u64) -> Vec<u8> {
+    let block = channels as u32 * bits as u32 / 8;
+    let data = data_len.min(u32::MAX as u64 - 36) as u32;
+    let mut h = Vec::with_capacity(44);
+    h.extend_from_slice(b"RIFF");
+    h.extend_from_slice(&(36 + data).to_le_bytes());
+    h.extend_from_slice(b"WAVEfmt ");
+    h.extend_from_slice(&16u32.to_le_bytes());
+    h.extend_from_slice(&1u16.to_le_bytes());
+    h.extend_from_slice(&channels.to_le_bytes());
+    h.extend_from_slice(&rate.to_le_bytes());
+    h.extend_from_slice(&(rate * block).to_le_bytes());
+    h.extend_from_slice(&(block as u16).to_le_bytes());
+    h.extend_from_slice(&bits.to_le_bytes());
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&data.to_le_bytes());
+    h
 }
 
 /// What a file is by its name's extension: a picture, or sound only.

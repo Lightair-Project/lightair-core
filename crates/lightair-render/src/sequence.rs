@@ -3126,9 +3126,11 @@ impl SeqMut<'_> {
     ) -> Vec<Id> {
         // a raw recording's guests' files: each at its own time, on tracks of their own
         // (crate::guests), after the take's own parts
-        let take = parts.iter().any(|p| p.media.as_ref().is_some_and(|m| m.studio_take.is_some()));
-        let (guests, parts): (Vec<Part>, Vec<Part>) =
-            parts.into_iter().partition(|p| take && p.media.as_ref().is_some_and(|m| m.guest().is_some()));
+        // (only with the recording they're of: a guest's file on its own goes where it's put)
+        let is_guests = |p: &Part| p.media.as_ref().is_some_and(|m| m.guest().is_some());
+        let with_host = parts.iter().any(|p| !is_guests(p));
+        let take_folder = parts.iter().find_map(|p| p.media.as_ref()?.studio_take.clone());
+        let (guests, parts): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| with_host && is_guests(p));
         let len = parts.iter().filter_map(|p| p.media.as_ref()).map(|m| m.duration_ms).max().unwrap_or(5_000);
         let mut start: Option<u64> = None;
         let mut pictures = 0;
@@ -3194,7 +3196,8 @@ impl SeqMut<'_> {
         if !guests.is_empty() {
             let from = start.unwrap_or(at.unwrap_or(0));
             let host = placed_all.clone();
-            placed_all.extend(self.place_guests(guests, from, &host));
+            let pauses = take_folder.as_deref().map(lightair_store::raw_guests::pauses).unwrap_or_default();
+            placed_all.extend(self.place_guests(guests, from, &host, &pauses));
         }
         // a studio_take's camera recordings are its camera (the layouts track arranges them)
         self.mark_take_cameras(&placed_all);

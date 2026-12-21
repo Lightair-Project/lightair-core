@@ -350,6 +350,36 @@ pub type Thumbnails = (Vec<Vec<u8>>, (u32, u32));
 /// Thumbnails along a video of `duration_ms`, one every `every_ms`, `height` pixels tall and as
 /// wide as the video's shape: BGRA, in order, and their size. Read from its keyframes (quick),
 /// or every frame when it has too few keyframes for that (through the [`backend`]).
+/// A filmstrip from sync samples only (each point shows the keyframe at or before it), so a
+/// long recording whose keyframes are seconds apart (a browser's) gets its strip at once rather
+/// than after every frame of it has been decoded. Points past the file's end show its last.
+pub fn filmstrip_keyframes(
+    path: &Path,
+    duration_ms: u64,
+    every_ms: u64,
+    height: u32,
+    aspect: f32,
+) -> Result<Thumbnails, MediaError> {
+    let size = ((((height as f32 * aspect).round() as u32).max(2)) & !1, height & !1);
+    let every = every_ms.max(1);
+    let times: Vec<u64> = (0..(duration_ms / every).max(1)).map(|k| k * every).collect();
+    let frames = crate::native::NativeBackend.sync_frames(path, &times, size)?;
+    if frames.is_empty() {
+        return Err(MediaError::Unreadable(path.to_path_buf()));
+    }
+    // (as the backend's thumbnails: BGRA)
+    let frames = frames
+        .into_iter()
+        .map(|mut f| {
+            for p in f.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            f
+        })
+        .collect();
+    Ok((frames, size))
+}
+
 pub fn filmstrip(
     path: &Path,
     duration_ms: u64,
