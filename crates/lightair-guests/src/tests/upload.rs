@@ -442,7 +442,6 @@ fn a_browsers_webm_gets_its_sizes_duration_rate_and_seek_head_with_every_frame_k
 }
 
 #[test]
-#[ignore = "fails: remux reads a SimpleBlock's flags from its first byte of frame data, not its flags byte"]
 fn a_webm_gets_a_cue_at_each_clusters_first_picture_keyframe() {
     let dir = scratch("webm-cues");
     let file = dir.join("t.webm");
