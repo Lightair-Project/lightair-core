@@ -37,6 +37,7 @@ work, except a few permissively licensed files that carry their notices (§3).
 | Sharpen and the keyers | `crates/lightair-engine/src/keying.rs`, `src/gpu/keying.wgsl` | Compared side by side with libobs's filters on 25 November 2026: sharpen (a 4-neighbour unsharp mask), the colour key and the luma key are independent implementations of textbook maths; the chroma key's opacity and spill were rewritten from first principles that day (smoothstep opacity; spill taken out along the key colour's chroma direction with the BT.601 luma kept). Setting names, ranges and defaults follow the desktop's for compatibility |
 | Streaming platforms' servers | `crates/lightair-engine/src/platforms.rs`, `src/ingest.rs` | Facts the platforms publish (ingest addresses, limits) |
 | WHIP, clips and recordings | `crates/lightair-engine/src/whip.rs`, `clips.rs`, `record.rs` | Written here on the `webrtc` (MIT/Apache-2.0) and `mp4` (MIT) crates; the date conversion is a public-domain algorithm |
+| Remote guests' network code (STUN binding, the network check, NAT-PMP, PCP) | `crates/lightair-guests/src/stun.rs`, `netcheck.rs`, `netwatch.rs`, `portmap.rs` | Written here from the protocols' RFCs (8489, 6886, 6887); the routing-socket calls follow the system's documented interface. |
 
 ## 3. Third-party files in the repository
 

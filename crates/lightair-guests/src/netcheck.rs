@@ -67,6 +67,8 @@ pub struct NetworkCheck {
     pub checked: Option<SystemTime>,
     /// A check is running (a first one, or after the network changed).
     pub checking: bool,
+    /// The router, if it answers NAT-PMP or PCP (so it can open a port for each call).
+    pub router: Option<crate::Router>,
 }
 
 impl NetworkCheck {
@@ -139,5 +141,5 @@ pub(crate) fn run(ice: &[String], router_external: Option<Ipv4Addr>) -> NetworkC
         let seen = crate::stun::ask(&s, &[server], Duration::from_millis(1500)).into_iter().next().flatten()?;
         (seen.ip() == IpAddr::V6(own)).then_some(own)
     });
-    NetworkCheck { nat, local, public, ipv6, checked: Some(SystemTime::now()), checking: false }
+    NetworkCheck { nat, local, public, ipv6, checked: Some(SystemTime::now()), checking: false, router: None }
 }

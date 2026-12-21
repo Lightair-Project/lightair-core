@@ -9,7 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::net::{IpAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -33,9 +34,11 @@ use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState, RTCPeerConnectionState,
 };
+use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::default_runtime;
 
-use crate::Sink;
+use crate::portmap::{Mapper, Router};
+use crate::{Route, Sink};
 use crate::opus;
 
 /// What the server knows of a connection, updated as it goes.
@@ -46,6 +49,10 @@ pub(crate) struct State {
     pub ended: AtomicBool,
     /// The round trip, in microseconds (0: not measured yet).
     pub rtt_us: AtomicU32,
+    /// The way the call goes ([`Route`] as a number), once connected.
+    pub route: AtomicU8,
+    /// The public address the router opened for this connection (NAT-PMP or PCP), if it did.
+    pub mapped: parking_lot::Mutex<Option<SocketAddrV4>>,
 }
 
 /// The server's hold on a connection: the sound for the guest goes in here; dropping it hangs up.
@@ -71,6 +78,8 @@ pub(crate) struct Context {
     pub udp_port: u16,
     /// Called whenever the connection's state changes.
     pub changed: Arc<dyn Fn() + Send + Sync>,
+    /// The router to open the connection's port on (NAT-PMP or PCP), if it answers either.
+    pub router: Option<(Arc<Mapper>, Router)>,
 }
 
 /// How long ICE may gather candidates before the answer goes without the rest.
@@ -165,6 +174,14 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     // network), else a random one
     let v6 = crate::net::ipv6_address().is_some();
     let port = crate::net::pick_port(ctx.udp_port, v6);
+    // the router asked to open that port while ICE gathers
+    let opening = match (&ctx.router, port) {
+        (Some((mapper, router)), p) if p != 0 => {
+            let (mapper, router) = (mapper.clone(), *router);
+            Some(tokio::task::spawn_blocking(move || mapper.open(&router, p)))
+        }
+        _ => None,
+    };
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
         .with_media_engine(media)
@@ -208,11 +225,23 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
         }
     };
     pc.set_local_description(answer).await.map_err(e)?;
+    let gathering = Instant::now();
     let _ = tokio::time::timeout(GATHER_FOR, gathered.recv()).await;
-    let Some(sdp) = pc.local_description().await.map(|d| d.sdp) else {
+    let mapped = match opening {
+        Some(task) => {
+            let left = GATHER_FOR.saturating_sub(gathering.elapsed()).max(Duration::from_millis(500));
+            tokio::time::timeout(left, task).await.ok().and_then(|r| r.ok()).flatten()
+        }
+        None => None,
+    };
+    *state.mapped.lock() = mapped;
+    let Some(mut sdp) = pc.local_description().await.map(|d| d.sdp) else {
         let _ = pc.close().await;
         return Err("no answer was made".into());
     };
+    if let Some(m) = mapped {
+        sdp = with_candidate(&sdp, &mapped_candidate(m, port));
+    }
     let payload_type = sender
         .get_parameters()
         .await
@@ -222,7 +251,7 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let s = state.clone();
-    tokio::spawn(async move { run(pc, back, ssrc, payload_type, audio_rx, stop_rx, s, ctx).await });
+    tokio::spawn(async move { run(pc, back, sender, ssrc, payload_type, audio_rx, stop_rx, s, ctx, port).await });
     Ok((sdp, Handle { state, audio: audio_tx, _stop: stop_tx }))
 }
 
@@ -231,12 +260,14 @@ pub(crate) async fn answer(offer: String, ctx: Context) -> Result<(String, Handl
 async fn run(
     pc: impl PeerConnection,
     back: Arc<TrackLocalStaticSample>,
+    sender: Arc<dyn RtpSender>,
     ssrc: u32,
     payload_type: u8,
     mut audio: tokio::sync::mpsc::Receiver<Vec<f32>>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
     state: Arc<State>,
     ctx: Arc<Context>,
+    port: u16,
 ) {
     let mut encoder = opus::Encoder::new(96);
     let mut stats = tokio::time::interval(Duration::from_secs(2));
@@ -267,10 +298,19 @@ async fn run(
                     .fold(0.0f64, f64::max);
                 let us = (rtt * 1e6) as u32;
                 let was = state.rtt_us.load(Ordering::Relaxed);
+                let mut changed = false;
                 // only a change worth showing (5 ms or a fifth), so a steady connection redraws nothing
                 let diff = us.abs_diff(was);
                 if us != was && (was == 0 || diff >= 5_000.max(was / 5)) {
                     state.rtt_us.store(us, Ordering::Relaxed);
+                    changed = true;
+                }
+                let mapped = state.mapped.lock().is_some();
+                let route = route_of(&sender, mapped).await as u8;
+                if state.connected.load(Ordering::Relaxed) && state.route.swap(route, Ordering::Relaxed) != route {
+                    changed = true;
+                }
+                if changed {
                     (ctx.changed)();
                 }
             }
@@ -282,7 +322,66 @@ async fn run(
     let _ = pc.close().await;
     state.connected.store(false, Ordering::Relaxed);
     state.ended.store(true, Ordering::Relaxed);
+    if state.mapped.lock().take().is_some()
+        && let Some((mapper, _)) = &ctx.router
+    {
+        mapper.close(port);
+    }
     (ctx.changed)();
+}
+
+/// The way a connected call goes, from its selected candidate pair: relayed if either end is a
+/// TURN relay; this network if the guest's address is a private one; through the router's
+/// opened port if one was opened for the call and it came over the internet; else direct.
+async fn route_of(sender: &Arc<dyn RtpSender>, mapped: bool) -> Route {
+    use rtc::peer_connection::transport::RTCIceCandidateType;
+    let Ok(Some(dtls)) = sender.transport().await else { return Route::Unknown };
+    let Ok(Some(pair)) = dtls.ice_transport().get_selected_candidate_pair().await else { return Route::Unknown };
+    let (local, remote) = (pair.local(), pair.remote());
+    if local.typ == RTCIceCandidateType::Relay || remote.typ == RTCIceCandidateType::Relay {
+        return Route::Relayed;
+    }
+    let near = match remote.address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => crate::net::is_private_v4(a) || crate::net::is_carrier_v4(a) || a.is_loopback(),
+        Ok(IpAddr::V6(a)) => {
+            let s = a.segments();
+            a.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    };
+    if near {
+        Route::Local
+    } else if mapped {
+        Route::Router
+    } else {
+        Route::Direct
+    }
+}
+
+/// The candidate line for the router's opened port (server-reflexive: it reaches `port` here).
+fn mapped_candidate(m: SocketAddrV4, port: u16) -> String {
+    let base = crate::net::ipv4_address().map_or_else(|| "0.0.0.0".to_string(), |a| a.to_string());
+    // a server-reflexive candidate's priority (type 100), a little under STUN's own
+    format!("candidate:4242 1 udp 1694498814 {} {} typ srflx raddr {base} rport {port}", m.ip(), m.port())
+}
+
+/// `sdp` with one more candidate (`candidate:…`), after the candidates of each section that has
+/// some (with BUNDLE, the first).
+fn with_candidate(sdp: &str, candidate: &str) -> String {
+    let lines: Vec<&str> = sdp.split("\r\n").collect();
+    let mut out = String::with_capacity(sdp.len() + candidate.len() * 2);
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str(l);
+        let next_is_candidate = lines.get(i + 1).is_some_and(|n| n.starts_with("a=candidate:"));
+        if l.starts_with("a=candidate:") && !next_is_candidate {
+            out.push_str("\r\na=");
+            out.push_str(candidate);
+        }
+    }
+    out
 }
 
 async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {

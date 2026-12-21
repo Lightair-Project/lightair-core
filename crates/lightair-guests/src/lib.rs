@@ -24,11 +24,13 @@ mod netcheck;
 mod netwatch;
 mod opus;
 mod peer;
+mod portmap;
 mod server;
 mod stun;
 mod tls;
 
 pub use netcheck::{Nat, NetworkCheck};
+pub use portmap::{Protocol, Router};
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -149,6 +151,46 @@ pub enum Phase {
     Ended,
 }
 
+/// The way a guest's call goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Route {
+    /// Not connected yet.
+    #[default]
+    Unknown,
+    /// Within this network (the guest's address is a private one).
+    Local,
+    /// Straight between the guest and this computer over the internet.
+    Direct,
+    /// Over the internet, with the router's port opened for it (NAT-PMP or PCP).
+    Router,
+    /// Through a TURN relay.
+    Relayed,
+}
+
+impl Route {
+    pub(crate) fn from_u8(v: u8) -> Route {
+        match v {
+            1 => Route::Local,
+            2 => Route::Direct,
+            3 => Route::Router,
+            4 => Route::Relayed,
+            _ => Route::Unknown,
+        }
+    }
+
+    /// The route in a word ("direct", "router", "relayed", "local").
+    pub fn label(self) -> &'static str {
+        match self {
+            Route::Unknown => "unknown",
+            Route::Local => "local",
+            Route::Direct => "direct",
+            Route::Router => "router",
+            Route::Relayed => "relayed",
+        }
+    }
+}
+
 /// An invite's state, for the app to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -157,6 +199,8 @@ pub struct Status {
     pub name: Option<String>,
     /// The connection's round trip, once measured.
     pub rtt_ms: Option<u32>,
+    /// The way the call goes, once connected.
+    pub route: Route,
     /// How long the link still works.
     pub expires_in: Duration,
 }
@@ -274,15 +318,16 @@ impl Invite {
         let expires_in = self.expires.saturating_duration_since(now);
         let Some(g) = &self.guest else {
             let phase = if self.left { Phase::Left } else { Phase::Waiting };
-            return Status { phase, name: None, rtt_ms: None, expires_in };
+            return Status { phase, name: None, rtt_ms: None, route: Route::Unknown, expires_in };
         };
-        let (connected, ended, rtt) = match &g.peer {
+        let (connected, ended, rtt, route) = match &g.peer {
             Some(p) => (
                 p.state.connected.load(Ordering::Relaxed),
                 p.state.ended.load(Ordering::Relaxed),
                 p.state.rtt_us.load(Ordering::Relaxed),
+                Route::from_u8(p.state.route.load(Ordering::Relaxed)),
             ),
-            None => (false, false, 0),
+            None => (false, false, 0, Route::Unknown),
         };
         let phase = if g.declined {
             Phase::Waiting
@@ -296,7 +341,8 @@ impl Invite {
             Phase::Joining
         };
         let rtt_ms = (connected && rtt > 0).then(|| rtt.div_ceil(1000));
-        Status { phase, name: Some(g.name.clone()), rtt_ms, expires_in }
+        let route = if connected { route } else { Route::Unknown };
+        Status { phase, name: Some(g.name.clone()), rtt_ms, route, expires_in }
     }
 }
 
@@ -321,6 +367,8 @@ pub(crate) struct Inner {
     pub epoch: Instant,
     /// The host's network check, its watcher (started on first use) and whether a check runs.
     pub network: Mutex<NetworkCheck>,
+    /// The ports open on the router for guests' connections.
+    pub ports: Arc<portmap::Mapper>,
     network_watched: AtomicBool,
     network_stop: Arc<AtomicBool>,
 }
@@ -356,9 +404,17 @@ impl Inner {
             let Some(inner) = weak.upgrade() else { return };
             let ice = inner.config.ice.clone();
             drop(inner);
-            let found = netcheck::run(&ice, None);
+            // the router first (its public address tells carrier-grade NAT apart), then STUN
+            let router = portmap::probe();
+            let mut found = netcheck::run(&ice, router.and_then(|r| r.external));
+            found.router = router;
             let Some(inner) = weak.upgrade() else { return };
-            tracing::info!(nat = ?found.nat, ipv6 = found.ipv6.is_some(), "guests: the network was checked");
+            tracing::info!(
+                nat = ?found.nat,
+                ipv6 = found.ipv6.is_some(),
+                router = found.router.map(|r| r.protocol.label()),
+                "guests: the network was checked"
+            );
             *inner.network.lock() = found;
             inner.sink.network();
         });
@@ -381,9 +437,17 @@ impl Inner {
         });
     }
 
-    /// The network changed: checked again.
+    /// The network changed: the router's ports closed (it may be another router) and the
+    /// network checked again.
     fn network_changed(self: &Arc<Self>) {
+        self.ports.close_all();
         self.check_network();
+    }
+
+    /// The router to open guests' ports on, if the last check found one that answers.
+    pub fn router(&self) -> Option<(Arc<portmap::Mapper>, Router)> {
+        let router = self.network.lock().router?;
+        Some((self.ports.clone(), router))
     }
 
     /// Ends what's out of date: expired links, lobby guests whose page went away, connections
@@ -416,6 +480,7 @@ impl Inner {
         }
         if state.invites.is_empty() && state.server.is_some() {
             state.server = None;
+            self.ports.close_all();
             tracing::info!("guests: no links left, the guest server stopped");
         }
         drop(state);
@@ -449,6 +514,7 @@ impl Guests {
                 picture_wanted: AtomicU64::new(0),
                 epoch: Instant::now(),
                 network: Mutex::new(NetworkCheck::default()),
+                ports: Arc::new(portmap::Mapper::default()),
                 network_watched: AtomicBool::new(false),
                 network_stop: Arc::new(AtomicBool::new(false)),
             }),
@@ -476,6 +542,8 @@ impl Guests {
                 (0..self.inner.config.most_guests).find(|s| !state.invites.iter().any(|i| i.slot == *s)).unwrap_or(0)
             }
         };
+        // the network checked (and the router asked) before the guest comes
+        self.inner.watch_network();
         if state.server.is_none() {
             let running =
                 server::start(self.inner.clone()).map_err(|e| format!("The guest server didn't start: {e}"))?;
@@ -544,6 +612,7 @@ impl Guests {
         }
         if state.invites.is_empty() {
             state.server = None;
+            self.inner.ports.close_all();
         }
         drop(state);
         self.inner.sink.changed(key);
@@ -589,6 +658,7 @@ impl Guests {
             phase: Phase::Ended,
             name: None,
             rtt_ms: None,
+            route: Route::Unknown,
             expires_in: Duration::ZERO,
         })
     }
@@ -653,6 +723,7 @@ impl Guests {
 impl Drop for Guests {
     fn drop(&mut self) {
         self.inner.network_stop.store(true, Ordering::Relaxed);
+        self.inner.ports.close_all();
         let mut state = self.inner.state.lock();
         state.invites.clear();
         state.server = None;
