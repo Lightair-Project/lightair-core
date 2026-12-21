@@ -2088,6 +2088,7 @@ dependencies = [
  "getrandom 0.3.4",
  "httparse",
  "libc",
+ "lightair-vpx",
  "parking_lot",
  "rcgen",
  "rtc",

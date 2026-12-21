@@ -28,9 +28,11 @@ mod portmap;
 mod server;
 mod stun;
 mod tls;
+mod vp8;
 
 pub use netcheck::{Nat, NetworkCheck};
 pub use portmap::{Protocol, Router};
+pub use vp8::Picture;
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -211,6 +213,9 @@ pub trait Sink: Send + Sync + 'static {
     /// One picture: an H.264 access unit in Annex B (parameter sets before each keyframe, as
     /// browsers send them), its time on the 90 kHz clock.
     fn video(&self, key: &str, annex_b: &[u8], pts_90k: u64);
+    /// One picture already decoded (a guest whose browser sends VP8), its time on the 90 kHz
+    /// clock. Called on the decoder's own thread.
+    fn picture(&self, _key: &str, _picture: &Picture, _pts_90k: u64) {}
     /// Sound, interleaved.
     fn audio(&self, key: &str, samples: &[f32], channels: u32, rate: u32);
     /// The invite's [`Status`] may have changed.

@@ -1,6 +1,6 @@
 [package]
 name = "lightair-guests"
-description = "Remote guests: a joining page and WebRTC signalling served over HTTPS, a guest's camera (H.264) and microphone (Opus) received over WebRTC, and their return sound sent back, with invite links, a lobby and limits"
+description = "Remote guests: a joining page and WebRTC signalling served over HTTPS, a guest's camera (H.264 or VP8) and microphone (Opus) received over WebRTC, and their return sound sent back, with invite links, a lobby and limits"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -26,5 +26,7 @@ getrandom = "0.3"
 base64 = "0.22"
 # the routing table (the default gateway) and its change messages
 libc = "0.2"
+# VP8 from browsers that send it (libvpx, BSD-3-Clause)
+lightair-vpx = { path = "../lightair-vpx" }
 # Opus in Rust (BSD-3-Clause): the guest's microphone decoded, the return sound encoded
 unsafe-libopus = "0.2"

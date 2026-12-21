@@ -1,11 +1,13 @@
-//! One guest's WebRTC connection: their camera (H.264) and microphone (Opus) in, the sound sent
-//! back to them (Opus) out. Media is always DTLS-SRTP (WebRTC has no other way); ICE finds the
-//! way with this computer's addresses, IPv4 and IPv6 (`net`), and public STUN servers' answers. The answer is made
-//! once every candidate is gathered, so signalling is one offer and one answer.
+//! One guest's WebRTC connection: their camera (H.264, or VP8 from a browser without H.264) and
+//! microphone (Opus) in, the sound sent back to them (Opus) out. Media is always DTLS-SRTP
+//! (WebRTC has no other way); ICE finds the way with this computer's addresses, IPv4 and IPv6
+//! (`net`), public STUN servers' answers and the router's opened port (`portmap`). The answer is
+//! made once every candidate is gathered, so signalling is one offer and one answer.
 //!
 //! Pictures are put together from RTP here (out-of-order packets reordered, lost ones asked for
 //! again by NACK, a new keyframe asked for when a picture can't be finished) and handed on as
-//! H.264 access units in Annex B; the sound is decoded to 48 kHz stereo, a lost packet concealed.
+//! H.264 access units in Annex B, or VP8 frames decoded here (`vp8`); the sound is decoded to
+//! 48 kHz stereo, a lost packet concealed.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine};
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
@@ -96,8 +98,19 @@ fn codecs() -> (Vec<RTCRtpCodecParameters>, RTCRtpCodecParameters) {
         },
         payload_type,
     };
-    // every browser sends constrained baseline; main and high where it has them
-    let video = vec![h264("42e01f", 102), h264("42001f", 127), h264("4d001f", 125), h264("640c1f", 112)];
+    // every browser sends constrained baseline; main and high where it has them; VP8 after
+    // H.264 (decoded in software), for browsers without H.264
+    let vp8 = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_VP8.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: String::new(),
+            rtcp_feedback: vec![],
+        },
+        payload_type: 96,
+    };
+    let video = vec![h264("42e01f", 102), h264("42001f", 127), h264("4d001f", 125), h264("640c1f", 112), vp8];
     let audio = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
             mime_type: MIME_TYPE_OPUS.to_owned(),
@@ -386,7 +399,9 @@ fn with_candidate(sdp: &str, candidate: &str) -> String {
 
 async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
     let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
-    let mut pictures = Assembler::default();
+    let is_vp8 = track.codec(ssrc).await.is_some_and(|c| c.mime_type.eq_ignore_ascii_case(MIME_TYPE_VP8));
+    let mut pictures = Assembler { vp8: is_vp8, ..Assembler::default() };
+    let vp8 = if is_vp8 { crate::vp8::decoder(ctx.key.clone(), ctx.sink.clone()) } else { None };
     let mut keyframe_seen = false;
     let ask = |track: &Arc<dyn TrackRemote>| {
         let track = track.clone();
@@ -410,7 +425,16 @@ async fn receive_video(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
             now,
             &mut |unit, pts, key| {
                 keyframe_seen |= key;
-                ctx.sink.video(&ctx.key, unit, pts);
+                match &vp8 {
+                    // dropped if the decoder is behind (a keyframe is asked for then)
+                    Some(d) => {
+                        if d.try_send((unit.to_vec(), pts)).is_err() {
+                            keyframe_seen = false;
+                        }
+                    }
+                    None if !is_vp8 => ctx.sink.video(&ctx.key, unit, pts),
+                    None => {}
+                }
             },
             &mut lost,
         );
@@ -462,11 +486,13 @@ async fn receive_audio(track: Arc<dyn TrackRemote>, ctx: Arc<Context>) {
     }
 }
 
-/// Puts H.264 pictures together from RTP packets: reordered by sequence number, a picture ending
+/// Puts H.264 or VP8 pictures together from RTP packets: reordered by sequence number, a picture ending
 /// at the packet with the marker bit. A picture that can't be finished in time is dropped (and
 /// said so, for a keyframe to be asked for).
 #[derive(Default)]
 struct Assembler {
+    /// VP8 (else H.264).
+    vp8: bool,
     pending: BTreeMap<u64, rtc::rtp::Packet>,
     /// The first packet of the next picture.
     next: Option<u64>,
@@ -508,7 +534,7 @@ impl Assembler {
         }
         while let Some((unit, ts)) = self.take_picture() {
             if !unit.is_empty() {
-                let key = has_idr(&unit);
+                let key = self.is_key(&unit);
                 out(&unit, ts, key);
             }
             self.waiting_since = (!self.pending.is_empty()).then_some(now);
@@ -521,7 +547,7 @@ impl Assembler {
             self.waiting_since = (!self.pending.is_empty()).then_some(now);
             while let Some((unit, ts)) = self.take_picture() {
                 if !unit.is_empty() {
-                    let key = has_idr(&unit);
+                    let key = self.is_key(&unit);
                     out(&unit, ts, key);
                 }
             }
@@ -545,12 +571,13 @@ impl Assembler {
             }
             seq += 1;
         }
-        let mut depacketizer = rtc::rtp::codec::h264::H264Packet::default();
+        let mut h264 = rtc::rtp::codec::h264::H264Packet::default();
+        let mut vp8 = rtc::rtp::codec::vp8::Vp8Packet::default();
         let mut unit = Vec::new();
         for s in start..seq {
-            if let Some(p) = self.pending.remove(&s)
-                && let Ok(b) = depacketizer.depacketize(&p.payload)
-            {
+            let Some(p) = self.pending.remove(&s) else { continue };
+            let b = if self.vp8 { vp8.depacketize(&p.payload) } else { h264.depacketize(&p.payload) };
+            if let Ok(b) = b {
                 unit.extend_from_slice(&b);
             }
         }
@@ -592,6 +619,12 @@ impl Assembler {
                 self.next = None;
             }
         }
+    }
+}
+
+impl Assembler {
+    fn is_key(&self, unit: &[u8]) -> bool {
+        if self.vp8 { crate::vp8::is_keyframe(unit) } else { has_idr(unit) }
     }
 }
 
