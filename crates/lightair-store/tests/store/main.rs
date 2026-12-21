@@ -3,4 +3,5 @@
 mod import_obs;
 mod input_log;
 mod package;
+mod raw_guests;
 mod recordings;
