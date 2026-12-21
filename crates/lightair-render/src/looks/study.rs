@@ -135,6 +135,11 @@ impl Study {
         Some(Study { file: Mutex::new(f), fps, start, at })
     }
 
+    /// Its frames' rate.
+    pub fn fps(&self) -> f64 {
+        self.fps
+    }
+
     /// The frame shown at source time `ms`: its index.
     pub fn index_at(&self, ms: f64) -> Option<usize> {
         if self.at.is_empty() {

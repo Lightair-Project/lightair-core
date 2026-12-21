@@ -99,6 +99,8 @@ struct Pic {
     /// Its grade, and its curves baked (by their id, in `SequenceRenderer::curve_tables`).
     grade: Option<crate::grade::Grade>,
     curves: Option<u64>,
+    /// Its looks (beauty, relight: in `SequenceRenderer::look_inputs`, by this id).
+    looks: Option<u64>,
 }
 
 /// How a transition draws one of its two clips (`crate::transitions::Side`): faded, moved,
@@ -286,6 +288,8 @@ pub struct SequenceRenderer {
     proxies: HashMap<Id, Option<PathBuf>>,
     /// Clips' masks drawn, by what they were drawn from (those off screen let go each frame).
     mask_images: HashMap<u64, crate::mask::MaskImage>,
+    /// The looks of this frame's clips, by id (`Pic::looks`).
+    look_inputs: HashMap<u64, crate::looks::LayerLooks>,
     /// Morph cuts' two frames and the motion between them, by the cut they're for (the last
     /// few).
     morphs: Vec<(u64, std::sync::Arc<crate::morph::Morph>)>,
@@ -407,6 +411,7 @@ impl SequenceRenderer {
             out,
             proxies: HashMap::new(),
             mask_images: HashMap::new(),
+            look_inputs: HashMap::new(),
             morphs: Vec::new(),
             take_inputs: HashMap::new(),
             mattes: HashMap::new(),
@@ -997,6 +1002,7 @@ impl SequenceRenderer {
             adjust: false,
             grade: None,
             curves: None,
+            looks: None,
         }
     }
 
@@ -1222,6 +1228,7 @@ impl SequenceRenderer {
             adjust: false,
             grade: None,
             curves: None,
+            looks: None,
         };
         let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
         match &self.seq.background {
@@ -1288,6 +1295,7 @@ impl SequenceRenderer {
                     adjust: false,
                     grade: None,
                     curves: None,
+                    looks: None,
                 }]
             }
         }
@@ -1377,6 +1385,7 @@ impl SequenceRenderer {
             adjust: true,
             grade: None,
             curves: None,
+            looks: None,
         }
     }
 
@@ -1464,6 +1473,7 @@ impl SequenceRenderer {
                 adjust: false,
                 grade: None,
                 curves: None,
+                looks: None,
             });
         }
         out
@@ -1535,6 +1545,7 @@ impl SequenceRenderer {
             adjust: true,
             grade: None,
             curves: None,
+            looks: None,
         };
         Some((
             shadow,
@@ -1587,6 +1598,7 @@ impl SequenceRenderer {
             adjust: false,
             grade: None,
             curves: None,
+            looks: None,
         }
     }
 
@@ -1863,6 +1875,7 @@ impl SequenceRenderer {
                             adjust: false,
                             grade: None,
                             curves: None,
+                            looks: None,
                         };
                         out.push(part(d.under.clone()));
                         if let Some(over) = &d.over {
@@ -1911,6 +1924,7 @@ impl SequenceRenderer {
                             adjust: false,
                             grade: None,
                             curves: None,
+                            looks: None,
                         });
                     }
                     (screen_c, screen_px, cut, (l.outer.0 * u, l.outer.1 * u))
@@ -1977,6 +1991,8 @@ impl SequenceRenderer {
         {
             matte = Some((self.matte_image(found), bg.look.clone()));
         }
+        // its Studio looks (beauty, relight), from its camera's study
+        let looks = self.looks_input(clip, &effects, t);
         let mut pic = Pic {
             picture,
             size,
@@ -2006,6 +2022,7 @@ impl SequenceRenderer {
             tilt,
             adjust: false,
             curves: self.curves_of(grade.as_ref()),
+            looks,
             grade,
         };
         // graded inside a mask: the picture as it was, then the graded picture over it through
@@ -2088,6 +2105,42 @@ impl SequenceRenderer {
         let found = (std::sync::Arc::new(bytes), msize, key);
         self.mattes.insert(clip.id, (key, found.clone()));
         Some(found)
+    }
+
+    /// Clip `clip`'s Studio looks at `t` (among `effects`, its own and its track's), from its
+    /// camera's study, kept for the compositor (in `look_inputs`): their id. None without a
+    /// look on, or before its camera is studied.
+    fn looks_input(&mut self, clip: &Clip, effects: &[crate::sequence::ClipEffect], t: u64) -> Option<u64> {
+        let on: Vec<&crate::sequence::ClipEffect> =
+            effects.iter().filter(|e| e.on && crate::looks::FACE_LOOKS.contains(&e.kind.as_str())).collect();
+        if on.is_empty() {
+            return None;
+        }
+        let media = media_of(&self.media, clip.media)?;
+        let study = crate::looks::study::of(media)?;
+        let i = study.index_at(clip.source_held(t) as f64)?;
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (clip.id, i).hash(&mut h);
+            for e in &on {
+                (e.kind.as_str(), serde_json::Value::Object(e.settings.clone()).to_string()).hash(&mut h);
+            }
+            h.finish()
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.look_inputs.entry(key) {
+            let mut source = lightair_model::Source::new("Clip", "lightair_camera", serde_json::json!({}));
+            for e in &on {
+                source.effects.push(lightair_model::Effect::new(
+                    e.kind.as_str(),
+                    e.kind.as_str(),
+                    serde_json::Value::Object(e.settings.clone()),
+                ));
+            }
+            let settings = crate::looks::render::Settings::from_source(&source)?;
+            slot.insert(crate::looks::LayerLooks::from_study(&study, i, clip.id, settings));
+        }
+        Some(key)
     }
 
     /// A person's matte kept for the compositor (in `mask_images`, by its id).
@@ -2190,6 +2243,7 @@ impl SequenceRenderer {
             tilt: (0.0, 0.0),
             adjust: true,
             curves: self.curves_of(grade.as_ref()),
+            looks: None,
             grade,
         });
     }
@@ -2851,7 +2905,7 @@ impl SequenceRenderer {
                     let moved: Vec<Layer> = pics
                         .iter()
                         .map(|p| {
-                            let mut l = layer_of(p, &self.mask_images, &self.curve_tables);
+                            let mut l = layer_of(p, &self.mask_images, &self.curve_tables, &self.look_inputs);
                             l.center = (cx + (l.center.0 - cx) * m - ox, cy + (l.center.1 - cy) * m - oy);
                             l.draw = (l.draw.0 * m, l.draw.1 * m);
                             l
@@ -2866,7 +2920,8 @@ impl SequenceRenderer {
         };
         pics.extend(loupe.map(|(shadow, _)| shadow));
         pics.extend(lens);
-        let layers: Vec<Layer> = pics.iter().map(|p| layer_of(p, &self.mask_images, &self.curve_tables)).collect();
+        let layers: Vec<Layer> =
+            pics.iter().map(|p| layer_of(p, &self.mask_images, &self.curve_tables, &self.look_inputs)).collect();
         let samples = window
             .and_then(|w| self.blur_samples(t, w, &pics, &before, &cameras, filled, &animated))
             .unwrap_or_default();
@@ -2874,6 +2929,8 @@ impl SequenceRenderer {
         let used: Vec<u64> =
             pics.iter().flat_map(|p| p.mask.into_iter().chain(p.matte.as_ref().map(|m| m.0))).collect();
         self.mask_images.retain(|id, _| used.contains(id));
+        let looked: Vec<u64> = pics.iter().filter_map(|p| p.looks).collect();
+        self.look_inputs.retain(|id, _| looked.contains(id));
         let used: Vec<u64> = pics.iter().filter_map(|p| p.curves).collect();
         self.curve_tables.retain(|id, _| used.contains(id));
         out
@@ -3060,6 +3117,7 @@ fn layer_of<'a>(
     p: &'a Pic,
     masks: &'a HashMap<u64, crate::mask::MaskImage>,
     curves: &'a HashMap<u64, crate::grade::CurveTable>,
+    looks: &'a HashMap<u64, crate::looks::LayerLooks>,
 ) -> Layer<'a> {
     Layer {
         pixels: match &p.picture {
@@ -3093,6 +3151,7 @@ fn layer_of<'a>(
         linear: p.linear,
         grade: p.grade.as_ref(),
         curves: p.curves.and_then(|id| curves.get(&id)),
+        looks: p.looks.and_then(|id| looks.get(&id)),
     }
 }
 

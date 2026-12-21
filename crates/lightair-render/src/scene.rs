@@ -359,6 +359,7 @@ impl SceneRenderer {
                 cam_bg: None,
                 grade: None,
                 curves: None,
+                looks: None,
             });
         }
         self.compositor.layers(&layers)
@@ -448,6 +449,7 @@ impl SceneRenderer {
                 cam_bg: None,
                 grade: None,
                 curves: None,
+                looks: None,
             })
             .collect();
         self.compositor.layers(&layers)
@@ -702,6 +704,7 @@ fn side_layer<'a>(
         cam_bg: None,
         grade: None,
         curves: None,
+        looks: None,
     })
 }
 

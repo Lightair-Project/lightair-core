@@ -677,6 +677,8 @@ pub struct Layer<'a> {
     pub uv_turn: f32,
     /// A cut-out of the picture (a scene object's shape).
     pub cut: Option<Cut>,
+    /// The Studio looks drawn on its picture first (beauty, relight), with what they follow.
+    pub looks: Option<&'a crate::looks::LayerLooks>,
     /// 3D tilt in degrees, with perspective: around the horizontal axis (positive: the bottom
     /// recedes), then the vertical (positive: the left side recedes). What grows past the
     /// layer's box is cut off.
@@ -790,6 +792,8 @@ pub struct Compositor {
     keep: bool,
     /// Clip effects, made when first used, and each slot's picture through its effects.
     fx: Option<crate::fx::Fx>,
+    /// The Studio looks' passes (made when first used).
+    looks: Option<crate::looks::render::Looks>,
     fx_out: Vec<Option<wgpu::Texture>>,
     /// Adjustment layers' effects and time, by layer, run on what's drawn under them as the frame
     /// is drawn.
@@ -1282,6 +1286,7 @@ impl Compositor {
             converted: HashMap::new(),
             keep: float,
             fx: None,
+            looks: None,
             fx_out: Vec::new(),
             adjust: Vec::new(),
             #[cfg(target_os = "macos")]
@@ -1714,11 +1719,30 @@ impl Compositor {
         self.adjust.clear();
         for (i, l) in layers.iter().enumerate() {
             let backdrop = matches!(l.pixels, Pixels::Backdrop);
+            // its looks first (beauty, relight: Live's passes), then its effects on the result
+            let looked = match l.looks.filter(|_| !backdrop) {
+                Some(lk) => {
+                    let gpu = crate::looks::Gpu::on(&self.device, &self.queue);
+                    let looks = self.looks.get_or_insert_with(|| crate::looks::render::Looks::new(&gpu));
+                    Some(looks.draw(
+                        &gpu,
+                        lk.id,
+                        &self.slots[i].0,
+                        &lk.settings,
+                        lk.face.as_ref(),
+                        lk.weight,
+                        &lk.masks,
+                        &lk.pigment,
+                        None,
+                    ))
+                }
+                None => None,
+            };
             let out = if !backdrop && l.effects.iter().any(|e| e.on) {
                 let fx = self.fx.get_or_insert_with(|| crate::fx::Fx::new(&self.device, &self.queue));
-                fx.run(&self.slots[i].0, l.size, l.effects, l.time, i)
+                fx.run(looked.as_ref().unwrap_or(&self.slots[i].0), l.size, l.effects, l.time, i).or(looked)
             } else {
-                None
+                looked
             };
             self.fx_out.push(out);
             self.adjust.push((backdrop && l.effects.iter().any(|e| e.on)).then(|| (l.effects.to_vec(), l.time)));

@@ -155,3 +155,62 @@ impl Gpu {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 }
+
+/// The looks that follow a face (beauty, relight): a camera must be studied for them.
+pub const FACE_LOOKS: [&str; 2] = ["studio.beauty", "studio.light"];
+
+/// The looks on one layer of a frame (a clip of the Editor's): their settings and what they follow,
+/// as Live's engine hands them to [`render::Looks::draw`].
+pub struct LayerLooks {
+    /// Whose looks (each has its own state in [`render::Looks`]).
+    pub id: lightair_model::Id,
+    pub settings: render::Settings,
+    pub face: Option<Face>,
+    pub weight: f32,
+    pub masks: Masks,
+    pub pigment: Pigment,
+}
+
+impl LayerLooks {
+    /// The looks for frame `i` of a camera's `study`: its face smoothed and its masks filtered
+    /// over the frames up to it, as Live's tracker does with what the host pushes.
+    pub fn from_study(
+        study: &study::Study,
+        i: usize,
+        id: lightair_model::Id,
+        settings: render::Settings,
+    ) -> LayerLooks {
+        let period = (1e9 / study.fps()) as i64;
+        let mut tracker = face::Tracker::new();
+        let mut filter = masks::MaskFilter::new();
+        for j in i.saturating_sub(2)..=i {
+            let Some(f) = study.frame(j) else { continue };
+            let ts = j as i64 * period;
+            let push = crate::feeds::FacePush {
+                pts_ns: ts,
+                present: f.found,
+                score: if f.found { 1.0 } else { 0.0 },
+                points: f.points,
+                size: f.size,
+                serial: j as u64 + 1,
+            };
+            tracker.push(&push, None);
+            if !f.seg.is_empty() {
+                let seg =
+                    crate::feeds::Segmentation { pts_ns: ts, rgba: f.seg, size: f.seg_size, serial: j as u64 + 1 };
+                filter.push(&seg, None);
+            }
+        }
+        let ts = i as i64 * period;
+        let face = tracker.get_at(ts, ts);
+        let weight = if face.present { 1.0 } else { 0.0 };
+        LayerLooks {
+            id,
+            settings,
+            face: face.valid.then_some(face),
+            weight,
+            masks: filter.masks(),
+            pigment: pigment::prior(),
+        }
+    }
+}
