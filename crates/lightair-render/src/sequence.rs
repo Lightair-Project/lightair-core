@@ -3228,25 +3228,44 @@ impl SeqMut<'_> {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let cameras: Vec<(PathBuf, Option<CamBackground>)> = take["video"]
+        // each camera's background and its other effects as they were live: those the Editor
+        // draws (the catalog's shader effects, Live's own) come as the same effects
+        type Camera = (PathBuf, Option<CamBackground>, Vec<ClipEffect>);
+        let cameras: Vec<Camera> = take["video"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|v| v["kind"].as_str() == Some("camera"))
-            .filter_map(|v| v["file"].as_str().map(|f| (folder.join(f), CamBackground::of_take(v))))
+            .filter_map(|v| {
+                let effects = v["effects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| {
+                        let kind = e["kind"].as_str().filter(|k| k.starts_with("fx."))?;
+                        let mut fx = ClipEffect::new(kind, e["settings"].as_object().cloned().unwrap_or_default());
+                        fx.on = e["on"].as_bool().unwrap_or(true);
+                        Some(fx)
+                    })
+                    .collect();
+                v["file"].as_str().map(|f| (folder.join(f), CamBackground::of_take(v), effects))
+            })
             .collect();
         for c in clips {
             let camera = self
                 .clip(*c)
                 .and_then(|cl| self.media(cl.media))
                 .filter(|m| m.kind == MediaKind::Video)
-                .and_then(|m| cameras.iter().find(|(path, _)| *path == m.path))
-                .map(|(_, background)| background.clone());
-            if let Some(background) = camera
+                .and_then(|m| cameras.iter().find(|(path, _, _)| *path == m.path))
+                .map(|(_, background, effects)| (background.clone(), effects.clone()));
+            if let Some((background, effects)) = camera
                 && let Some(cl) = self.clip_mut(*c)
             {
                 cl.role = Some(TakeRole::Camera);
                 cl.background = background;
+                if cl.effects.is_empty() {
+                    cl.effects = effects;
+                }
             }
         }
     }

@@ -42,7 +42,9 @@ pub fn controls_json(d: &EffectDef) -> Value {
     let mut controls: Vec<Value> = d
         .controls
         .iter()
-        .filter(|c| !c.key().is_some_and(|k| DESKTOP_ONLY.contains(&k)))
+        .filter(|c| {
+            !c.key().is_some_and(|k| DESKTOP_ONLY.contains(&k) || lightair_model::catalog::EDITOR_ONLY.contains(&k))
+        })
         .map(|c| match c {
             Control::Heading(label) => json!({ "type": "heading", "label": label }),
             Control::Slider(s) => json!({

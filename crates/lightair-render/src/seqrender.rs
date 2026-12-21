@@ -1907,7 +1907,8 @@ impl SequenceRenderer {
         // not studied yet: found in this frame (careful for an export)
         let careful = self.preview.is_none();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (clip.media, source, size, careful).hash(&mut h);
+        (clip.media, source, size, careful, clip.background.as_ref().map(|b| (b.look.refine, b.look.quality)))
+            .hash(&mut h);
         let key = h.finish();
         if let Some((k, found)) = self.mattes.get(&clip.id)
             && *k == key
@@ -1915,7 +1916,8 @@ impl SequenceRenderer {
             return Some(found.clone());
         }
         let rgba = picture.rgba();
-        let (bytes, msize) = crate::matte::person(&rgba, size, careful)?;
+        let mode = clip.background.as_ref().map_or(crate::matte::Mode::Live(1), |b| crate::matte::Mode::of(&b.look));
+        let (bytes, msize) = crate::matte::person(&rgba, size, careful, mode)?;
         let found = (std::sync::Arc::new(bytes), msize, key);
         self.mattes.insert(clip.id, (key, found.clone()));
         Some(found)

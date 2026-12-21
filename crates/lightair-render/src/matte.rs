@@ -25,8 +25,38 @@ use crate::sequence::{Clip, Media};
 /// A matte as the renderer gets it: its bytes (255 the person), size, and a name for what it is.
 pub type Found = (Arc<Vec<u8>>, (u32, u32), u64);
 
-/// Mattes are made and kept this wide (the height keeps the picture's shape).
+/// Refined mattes are made and kept this wide (the height keeps the picture's shape).
 pub const WIDTH: u32 = 640;
+
+/// Live finds the person in the camera's picture scaled to this on its short side (the Effect
+/// Stack tracker's analysis size).
+pub const LIVE_SHORT: u32 = 720;
+
+/// How a camera's person is found: as Live does (Vision's sequence at the effect's quality on
+/// the picture at [`LIVE_SHORT`], its mask as it comes), or the Editor's careful way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mode {
+    Live(u32),
+    Refined,
+}
+
+impl Mode {
+    pub fn of(look: &crate::cam_background::Look) -> Mode {
+        if look.refine { Mode::Refined } else { Mode::Live(look.quality.min(2)) }
+    }
+
+    /// The size frames are read at for this mode.
+    pub fn read_size(self, size: (u32, u32)) -> (u32, u32) {
+        match self {
+            Mode::Refined => size_of(size),
+            Mode::Live(_) => {
+                let (w, h) = (size.0.max(2), size.1.max(2));
+                let k = (LIVE_SHORT as f32 / w.min(h) as f32).min(1.0);
+                (((w as f32 * k) as u32).max(2) & !1, ((h as f32 * k) as u32).max(2) & !1)
+            }
+        }
+    }
+}
 
 /// A matte file's first bytes.
 const MAGIC: &[u8; 8] = b"LAMATTE2";
@@ -144,6 +174,12 @@ fn segment(_rgba: &[u8], _w: usize, _h: usize, _careful: bool) -> Option<Vec<f32
     None
 }
 
+/// A one-byte mask resampled to `w`×`h`, as bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resample_bytes(src: &[u8], sw: usize, sh: usize, w: usize, h: usize) -> Vec<u8> {
+    resample(src, sw, sh, w, h).iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect()
+}
+
 /// `src` (one byte a pixel) scaled to `w`×`h`, bilinear, as 0..1.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn resample(src: &[u8], sw: usize, sh: usize, w: usize, h: usize) -> Vec<f32> {
@@ -218,14 +254,194 @@ fn guided(guide: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> V
 /// The person in one RGBA picture of `size`, found now (a clip not studied yet): the matte's
 /// bytes and size. `careful` for an export, quicker for a player. `None` where nothing can
 /// segment.
-pub fn person(rgba: &[u8], size: (u32, u32), careful: bool) -> Option<(Vec<u8>, (u32, u32))> {
+pub fn person(rgba: &[u8], size: (u32, u32), careful: bool, mode: Mode) -> Option<(Vec<u8>, (u32, u32))> {
     if size.0 == 0 || size.1 == 0 || rgba.len() < size.0 as usize * size.1 as usize * 4 {
         return None;
+    }
+    if let Mode::Live(q) = mode {
+        return live_person(rgba, size, q);
     }
     let (w, h) = size_of(size);
     let small = scale_rgba(rgba, size, (w, h));
     let made = find(&small, w as usize, h as usize, careful, None)?;
     Some((made.bytes(), (w, h)))
+}
+
+/// The person as Live finds it in one picture (no frame before it to steady against).
+fn live_person(rgba: &[u8], size: (u32, u32), quality: u32) -> Option<(Vec<u8>, (u32, u32))> {
+    let (w, h) = Mode::Live(quality).read_size(size);
+    let mut small = scale_rgba(rgba, size, (w, h));
+    let mut live = LiveMatte::new(quality)?;
+    live.next(&mut small, (w, h), w as usize * 4, Order::Rgba)?;
+    Some((live.mask.clone(), live.size))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live's person mask
+
+/// A picture's channel order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Rgba,
+    Bgra,
+}
+
+/// Mask pixels per motion tile.
+const TILE: usize = 16;
+
+/// The person in a camera's run of pictures as Live finds it, for the background effect: one
+/// implementation for Live (its camera's pictures as they come) and the Editor (a take's camera,
+/// studied or found as it plays) — Apple's person segmentation at the effect's quality, through
+/// a sequence (steady from frame to frame), on the picture at [`LIVE_SHORT`] on its short side;
+/// then steadied by how much the picture moved in each tile: still areas take about a ninth of
+/// the new mask a frame (the edge doesn't shimmer), steady motion about a third, a big change
+/// all of it. The compositor snaps the edge to the picture ([`crate::cam_background`]).
+pub struct LiveMatte {
+    #[cfg(target_os = "macos")]
+    sequence: crate::reframe::vision::PersonSequence,
+    quality: u32,
+    /// The steadied mask (255 the person) and its size (Vision's own).
+    pub mask: Vec<u8>,
+    pub size: (u32, u32),
+    /// The last picture's mean luma per tile.
+    luma: Vec<f32>,
+    /// Counts the masks made.
+    pub serial: u64,
+}
+
+impl LiveMatte {
+    /// `None` where nothing can segment.
+    pub fn new(quality: u32) -> Option<LiveMatte> {
+        let quality = quality.min(2);
+        Some(LiveMatte {
+            #[cfg(target_os = "macos")]
+            sequence: crate::reframe::vision::PersonSequence::new(quality)?,
+            quality,
+            mask: Vec::new(),
+            size: (0, 0),
+            luma: Vec::new(),
+            serial: 0,
+        })
+    }
+
+    /// The level asked for: a new sequence when it changes.
+    pub fn set_quality(&mut self, quality: u32) {
+        let quality = quality.min(2);
+        if quality == self.quality {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(s) = crate::reframe::vision::PersonSequence::new(quality) {
+            self.sequence = s;
+        }
+        self.quality = quality;
+    }
+
+    /// The next picture (`size`, rows `stride` bytes apart, in `order`; read, not changed): the
+    /// mask steadied with it. `None` (the mask as it was) when Vision can't say.
+    #[cfg(target_os = "macos")]
+    pub fn next(&mut self, picture: &mut [u8], size: (u32, u32), stride: usize, order: Order) -> Option<()> {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let (m, mw, mh) = match order {
+            Order::Bgra => self.sequence.next_bgra(picture, w, h, stride)?,
+            Order::Rgba => {
+                let mut bgra = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let (s, d) = (y * stride + x * 4, (y * w + x) * 4);
+                        bgra[d..d + 4].copy_from_slice(&[picture[s + 2], picture[s + 1], picture[s], 255]);
+                    }
+                }
+                self.sequence.next_bgra(&mut bgra, w, h, w * 4)?
+            }
+        };
+        let motion = tile_motion(picture, (w, h), stride, order, (mw, mh), &mut self.luma);
+        if self.size == (mw as u32, mh as u32) && self.mask.len() == m.len() {
+            steady(&mut self.mask, &m, (mw, mh), &motion);
+        } else {
+            self.mask = m;
+            self.size = (mw as u32, mh as u32);
+        }
+        self.serial += 1;
+        Some(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn next(&mut self, _picture: &mut [u8], _size: (u32, u32), _stride: usize, _order: Order) -> Option<()> {
+        None
+    }
+}
+
+/// How much the picture moved in each mask tile since the last picture: the change of each
+/// tile's mean luma, in levels (a tile's mean cancels sensor noise; someone moving changes it),
+/// the most-changed neighbour's counting, so motion at a tile's border is seen on both sides.
+/// The first picture: all moved.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn tile_motion(
+    picture: &[u8],
+    (fw, fh): (usize, usize),
+    stride: usize,
+    order: Order,
+    (mw, mh): (usize, usize),
+    prev: &mut Vec<f32>,
+) -> Vec<f32> {
+    let (tw, th) = (mw.div_ceil(TILE), mh.div_ceil(TILE));
+    let (r, b) = match order {
+        Order::Rgba => (0, 2),
+        Order::Bgra => (2, 0),
+    };
+    let mut luma = vec![0f32; tw * th];
+    for ty in 0..th {
+        for tx in 0..tw {
+            let (x0, x1) = (tx * TILE * fw / mw, ((tx + 1) * TILE * fw / mw).min(fw));
+            let (y0, y1) = (ty * TILE * fh / mh, ((ty + 1) * TILE * fh / mh).min(fh));
+            let (mut sum, mut n) = (0u64, 0u64);
+            for y in (y0..y1).step_by(2) {
+                for x in (x0..x1).step_by(2) {
+                    let p = &picture[y * stride + x * 4..];
+                    sum += p[b] as u64 * 29 + p[1] as u64 * 150 + p[r] as u64 * 77;
+                    n += 1;
+                }
+            }
+            luma[ty * tw + tx] = if n > 0 { sum as f32 / (n * 256) as f32 } else { 0.0 };
+        }
+    }
+    let mut motion = vec![255f32; tw * th];
+    if prev.len() == luma.len() {
+        for ty in 0..th {
+            for tx in 0..tw {
+                let mut m = 0f32;
+                for y in ty.saturating_sub(1)..(ty + 2).min(th) {
+                    for x in tx.saturating_sub(1)..(tx + 2).min(tw) {
+                        let i = y * tw + x;
+                        m = m.max((luma[i] - prev[i]).abs());
+                    }
+                }
+                motion[ty * tw + tx] = m;
+            }
+        }
+    }
+    *prev = luma;
+    motion
+}
+
+/// `mask` moved toward `next` by how much its tile moved (`motion`, levels of mean luma).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn steady(mask: &mut [u8], next: &[u8], (w, h): (usize, usize), motion: &[f32]) {
+    let tw = w.div_ceil(TILE);
+    let have = motion.len() == tw * h.div_ceil(TILE);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let m = if have { motion[(y / TILE) * tw + x / TILE] } else { 255.0 };
+            let small = ((m - 1.5) / 4.5).clamp(0.0, 1.0);
+            let large = ((m - 8.0) / 16.0).clamp(0.0, 1.0);
+            // of 256: still ~1/9 of the new mask a picture, steady motion ~1/3, a big change all
+            let weight = (28.0 + small * 52.0 + large * 176.0) as i32;
+            let d = next[i] as i32 - mask[i] as i32;
+            mask[i] = (mask[i] as i32 + ((d * weight) >> 8)).clamp(0, 255) as u8;
+        }
+    }
 }
 
 /// An RGBA picture scaled down to `to` (a box average over each target pixel's footprint).
@@ -262,8 +478,12 @@ fn scale_rgba(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
 
 /// Where the mattes of `media`'s stretch `range` (source ms) are kept: named by the file's
 /// content, so they're found again wherever the file goes.
-pub fn file_for(media: &Media, (from, to): (u64, u64)) -> PathBuf {
-    crate::analysis::cache_file("mattes", media, (from, to), "-2.matte")
+pub fn file_for(media: &Media, (from, to): (u64, u64), mode: Mode) -> PathBuf {
+    let suffix = match mode {
+        Mode::Refined => "-2.matte".to_string(),
+        Mode::Live(q) => format!("-live{q}.matte"),
+    };
+    crate::analysis::cache_file("mattes", media, (from, to), &suffix)
 }
 
 /// The frames of `media` from `from_ms` to `to_ms` studied, a step a frame at the file's own
@@ -272,32 +492,52 @@ pub fn file_for(media: &Media, (from, to): (u64, u64)) -> PathBuf {
 pub fn analyse(
     media: &Media,
     (from_ms, to_ms): (u64, u64),
+    mode: Mode,
     mut progress: impl FnMut(f32) -> bool,
 ) -> Result<PathBuf, MediaError> {
     let fps = media::probe(&media.path).map(|p| p.fps).ok().filter(|f| *f > 1.0 && *f < 241.0).unwrap_or(30.0);
-    let (w, h) = size_of((media.width.max(2), media.height.max(2)));
+    let (w, h) = mode.read_size((media.width.max(2), media.height.max(2)));
     let period = 1000.0 / fps;
     // the frames' own times (a file's frames are at whole periods from 0)
     let start = ((from_ms as f64 / period).floor() * period).max(0.0);
     let span = (to_ms as f64 - start).max(1.0);
     let mut reader = media::backend().video(&media.path, start.round() as u64, fps, (w, h))?;
-    let file = file_for(media, (from_ms, to_ms));
+    let file = file_for(media, (from_ms, to_ms), mode);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| MediaError::Failed(e.to_string()))?;
     }
     let part = file.with_extension("part");
     let io = |e: std::io::Error| MediaError::Failed(e.to_string());
     let mut out = std::io::BufWriter::new(std::fs::File::create(&part).map_err(io)?);
-    out.write_all(MAGIC).map_err(io)?;
-    out.write_all(&w.to_le_bytes()).map_err(io)?;
-    out.write_all(&h.to_le_bytes()).map_err(io)?;
-    out.write_all(&fps.to_le_bytes()).map_err(io)?;
-    out.write_all(&start.to_le_bytes()).map_err(io)?;
     let (uw, uh) = (w as usize, h as usize);
+    // the matte's size: the read size refined; Vision's own live (known from its first mask)
+    let mut msize: Option<(u32, u32)> = matches!(mode, Mode::Refined).then_some((w, h));
+    let header = |out: &mut std::io::BufWriter<std::fs::File>, (mw, mh): (u32, u32)| -> Result<(), MediaError> {
+        out.write_all(MAGIC).map_err(io)?;
+        out.write_all(&mw.to_le_bytes()).map_err(io)?;
+        out.write_all(&mh.to_le_bytes()).map_err(io)?;
+        out.write_all(&fps.to_le_bytes()).map_err(io)?;
+        out.write_all(&start.to_le_bytes()).map_err(io)
+    };
+    if let Some(m) = msize {
+        header(&mut out, m)?;
+    }
+    let mut live = match mode {
+        Mode::Live(q) => LiveMatte::new(q),
+        Mode::Refined => None,
+    };
     let mut buf = Vec::new();
     let mut prev: Option<Made> = None;
+    let mut last: Option<Vec<u8>> = None;
+    // frames before the first live mask (nothing to size them by yet): written empty once known
+    let mut waiting = 0u64;
     let mut n = 0u64;
     let mut wrote = 0u64;
+    let pack = |bytes: &[u8]| -> Result<Vec<u8>, MediaError> {
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(bytes).map_err(io)?;
+        z.finish().map_err(io)
+    };
     let result = (|| {
         while reader.next(&mut buf) {
             let at = start + n as f64 * period;
@@ -305,22 +545,67 @@ pub fn analyse(
             if at > to_ms as f64 {
                 break;
             }
+            let readable = buf.len() >= uw * uh * 4;
             // (a frame that can't be read or segmented: the one before held)
-            let made = (buf.len() >= uw * uh * 4).then(|| find(&buf, uw, uh, true, prev.as_ref())).flatten();
-            let bytes = match (&made, &prev) {
-                (Some(m), _) => m.bytes(),
-                (None, Some(p)) => p.bytes(),
-                (None, None) => vec![0u8; uw * uh],
+            let bytes: Option<Vec<u8>> = match mode {
+                Mode::Refined => {
+                    let made = readable.then(|| find(&buf, uw, uh, true, prev.as_ref())).flatten();
+                    let b = match (&made, &prev) {
+                        (Some(m), _) => Some(m.bytes()),
+                        (None, Some(p)) => Some(p.bytes()),
+                        (None, None) => Some(vec![0u8; uw * uh]),
+                    };
+                    if made.is_some() {
+                        prev = made;
+                    }
+                    b
+                }
+                Mode::Live(_) => {
+                    let found = match live.as_mut() {
+                        Some(l) if readable => l
+                            .next(&mut buf, (w, h), uw * 4, Order::Rgba)
+                            .map(|_| (l.mask.clone(), l.size.0 as usize, l.size.1 as usize)),
+                        _ => None,
+                    };
+                    match found {
+                        Some((m, mw, mh)) => {
+                            let size = (mw as u32, mh as u32);
+                            match msize {
+                                None => {
+                                    header(&mut out, size)?;
+                                    msize = Some(size);
+                                    for _ in 0..waiting {
+                                        out.write_all(&{
+                                            let p = pack(&vec![0u8; mw * mh])?;
+                                            let mut v = (p.len() as u32).to_le_bytes().to_vec();
+                                            v.extend(p);
+                                            v
+                                        })
+                                        .map_err(io)?;
+                                        wrote += 1;
+                                    }
+                                    waiting = 0;
+                                    Some(m)
+                                }
+                                // (Vision's size held: one that isn't is resampled to it)
+                                Some(ms) if ms == size => Some(m),
+                                Some((tw, th)) => Some(resample_bytes(&m, mw, mh, tw as usize, th as usize)),
+                            }
+                        }
+                        None => last.clone(),
+                    }
+                }
             };
-            if made.is_some() {
-                prev = made;
+            match (bytes, msize) {
+                (Some(b), Some(_)) => {
+                    let packed = pack(&b)?;
+                    out.write_all(&(packed.len() as u32).to_le_bytes()).map_err(io)?;
+                    out.write_all(&packed).map_err(io)?;
+                    wrote += 1;
+                    last = Some(b);
+                }
+                _ => waiting += 1,
             }
-            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-            z.write_all(&bytes).map_err(io)?;
-            let packed = z.finish().map_err(io)?;
-            out.write_all(&(packed.len() as u32).to_le_bytes()).map_err(io)?;
-            out.write_all(&packed).map_err(io)?;
-            wrote += 1;
             if !progress(((at - start) / span).clamp(0.0, 1.0) as f32) {
                 return Err(MediaError::Failed("stopped".into()));
             }
@@ -434,11 +719,12 @@ pub fn forget(file: &Path) {
 /// The studied matte of `clip` (of `media`) at source time `source_ms`: its bytes, size and a
 /// name for what it is. `None` when the clip's stretch isn't studied.
 pub fn cached(clip: &Clip, media: &Media, source_ms: u64) -> Option<Found> {
-    let range = clip.background.as_ref()?.analysed?;
+    let bg = clip.background.as_ref()?;
+    let range = bg.analysed?;
     if !(range.0 <= clip.in_ms + 1 && clip.out_ms <= range.1 + 1) {
         return None;
     }
-    let file = file_for(media, range);
+    let file = file_for(media, range, Mode::of(&bg.look));
     let track = match with_kept(|k| k.tracks.get(&file).cloned()) {
         Some(t) => t,
         None => {
@@ -470,8 +756,9 @@ pub fn cached(clip: &Clip, media: &Media, source_ms: u64) -> Option<Found> {
 
 /// Whether `clip`'s stretch has been studied and its mattes are in the cache.
 pub fn studied(clip: &Clip, media: &Media) -> bool {
-    clip.background
-        .as_ref()
-        .and_then(|b| b.analysed)
-        .is_some_and(|r| r.0 <= clip.in_ms + 1 && clip.out_ms <= r.1 + 1 && file_for(media, r).is_file())
+    clip.background.as_ref().is_some_and(|b| {
+        b.analysed.is_some_and(|r| {
+            r.0 <= clip.in_ms + 1 && clip.out_ms <= r.1 + 1 && file_for(media, r, Mode::of(&b.look)).is_file()
+        })
+    })
 }

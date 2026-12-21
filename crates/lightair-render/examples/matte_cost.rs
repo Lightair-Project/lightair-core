@@ -23,7 +23,7 @@ fn main() {
     let len = media.duration_ms;
     let t0 = Instant::now();
     let mut frames = 0;
-    let file = lightair_render::matte::analyse(&media, (0, len), |_| {
+    let file = lightair_render::matte::analyse(&media, (0, len), lightair_render::matte::Mode::Refined, |_| {
         frames += 1;
         true
     })

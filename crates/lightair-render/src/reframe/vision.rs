@@ -414,3 +414,139 @@ pub fn foreground_instances(rgba: &[u8], width: usize, height: usize) -> Vec<(Ve
     unsafe { CVPixelBufferRelease(pb) };
     out
 }
+
+/// Apple's person segmentation over a run of frames, as Live's camera background finds the
+/// person (the Effect Stack tracker's `person-vision`): one request at the quality asked (0
+/// fast, 1 balanced, 2 accurate) through a sequence handler, so the mask stays steady from frame
+/// to frame, and the mask as Vision gives it (one byte a pixel, Vision's own size). Made for one
+/// run, on one thread.
+pub struct PersonSequence {
+    request: *mut AnyObject,
+    sequence: *mut AnyObject,
+}
+
+impl PersonSequence {
+    pub fn new(quality: u32) -> Option<PersonSequence> {
+        let request_class = AnyClass::get(c"VNGeneratePersonSegmentationRequest")?;
+        let sequence_class = AnyClass::get(c"VNSequenceRequestHandler")?;
+        let (request, sequence) = autoreleasepool(|_| unsafe {
+            let request: *mut AnyObject = msg_send![request_class, new];
+            let sequence: *mut AnyObject = msg_send![sequence_class, new];
+            if !request.is_null() {
+                // (VNGeneratePersonSegmentationRequestQualityLevelAccurate 0, Balanced 1, Fast 2)
+                let level: usize = match quality {
+                    0 => 2,
+                    2 => 0,
+                    _ => 1,
+                };
+                let _: () = msg_send![request, setQualityLevel: level];
+                let _: () = msg_send![request, setOutputPixelFormat: ONE_COMPONENT_8];
+            }
+            (request, sequence)
+        });
+        if request.is_null() || sequence.is_null() {
+            unsafe {
+                if !request.is_null() {
+                    let _: () = msg_send![request, release];
+                }
+                if !sequence.is_null() {
+                    let _: () = msg_send![sequence, release];
+                }
+            }
+            return None;
+        }
+        Some(PersonSequence { request, sequence })
+    }
+
+    /// The person in the next frame (RGBA, `width`×`height`, as given: no scaling here): the
+    /// mask's bytes (255 the person) and size. `None` when Vision can't say.
+    pub fn next(&mut self, rgba: &[u8], width: usize, height: usize) -> Option<(Vec<u8>, usize, usize)> {
+        if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+            return None;
+        }
+        let mut bgra = vec![0u8; width * height * 4];
+        for (d, s) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
+            *d = [s[2], s[1], s[0], 255];
+        }
+        self.next_bgra(&mut bgra, width, height, width * 4)
+    }
+
+    /// [`PersonSequence::next`] for a BGRA picture with rows `stride` bytes apart (read, not
+    /// changed: Vision wraps the bytes as they are).
+    pub fn next_bgra(
+        &mut self,
+        bgra: &mut [u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Option<(Vec<u8>, usize, usize)> {
+        if width == 0 || height == 0 || stride < width * 4 || bgra.len() < stride * (height - 1) + width * 4 {
+            return None;
+        }
+        let array_class = AnyClass::get(c"NSArray")?;
+        let mut pb: *mut CVBuffer = std::ptr::null_mut();
+        let made = unsafe {
+            CVPixelBufferCreateWithBytes(
+                std::ptr::null(),
+                width,
+                height,
+                BGRA,
+                bgra.as_mut_ptr() as *mut c_void,
+                stride,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut pb,
+            )
+        };
+        if made != 0 || pb.is_null() {
+            return None;
+        }
+        let (request, sequence) = (self.request, self.sequence);
+        let out = autoreleasepool(|_| unsafe {
+            let requests: *mut AnyObject = msg_send![array_class, arrayWithObject: request];
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let ok: bool = msg_send![sequence, performRequests: requests, onCVPixelBuffer: pb, error: &mut error];
+            if !ok {
+                return None;
+            }
+            let results: *mut AnyObject = msg_send![request, results];
+            let n: usize = if results.is_null() { 0 } else { msg_send![results, count] };
+            if n == 0 {
+                return None;
+            }
+            let obs: *mut AnyObject = msg_send![results, objectAtIndex: 0usize];
+            let buffer: *mut CVBuffer = msg_send![obs, pixelBuffer];
+            if buffer.is_null()
+                || CVPixelBufferGetPixelFormatType(buffer) != ONE_COMPONENT_8
+                || CVPixelBufferLockBaseAddress(buffer, 1) != 0
+            {
+                return None;
+            }
+            let (mw, mh) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
+            let stride = CVPixelBufferGetBytesPerRow(buffer);
+            let base = CVPixelBufferGetBaseAddress(buffer);
+            let mut found = None;
+            if !base.is_null() && mw > 0 && mh > 0 {
+                let mut m = Vec::with_capacity(mw * mh);
+                for y in 0..mh {
+                    m.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), mw));
+                }
+                found = Some((m, mw, mh));
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, 1);
+            found
+        });
+        unsafe { CVPixelBufferRelease(pb) };
+        out
+    }
+}
+
+impl Drop for PersonSequence {
+    fn drop(&mut self) {
+        unsafe {
+            let _: () = msg_send![self.request, release];
+            let _: () = msg_send![self.sequence, release];
+        }
+    }
+}

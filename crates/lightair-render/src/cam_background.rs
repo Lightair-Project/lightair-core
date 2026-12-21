@@ -25,8 +25,14 @@ pub struct Look {
     pub colour: lightair_model::Colour,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// Vision's levels live: 0 fast, 1 balanced, 2 accurate (a study is always accurate).
+    /// Vision's levels: 0 fast, 1 balanced, 2 accurate. The Editor finds the person as Live
+    /// does, at this level, unless `refine` is on.
     pub quality: u32,
+    /// The Editor's careful matte (Vision at its most careful, what's held kept, the edge
+    /// snapped to the picture, steadied over time) in place of Live's: off, a take looks as it
+    /// did live.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refine: bool,
 }
 
 impl Default for Look {
@@ -39,6 +45,7 @@ impl Default for Look {
             colour: lightair_model::Colour::rgb(0x1A1A1A),
             image: None,
             quality: 1,
+            refine: false,
         }
     }
 }
@@ -87,6 +94,7 @@ pub fn look(source: &Source) -> Option<Look> {
         colour: s.get("bg_color").and_then(lightair_model::Colour::of).unwrap_or(lightair_model::Colour::rgb(0x1A1A1A)),
         image,
         quality: s.get("bg_quality").and_then(Value::as_u64).unwrap_or(1).min(2) as u32,
+        refine: s.get("bg_refine").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 

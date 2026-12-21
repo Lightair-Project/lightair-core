@@ -461,6 +461,14 @@ const KEY_COLOUR: Control = Control::Choice {
     options: &[("Green", Pick::Int(0)), ("Blue", Pick::Int(1))],
     default: Pick::Int(0),
 };
+/// The Editor's careful matte for a recorded camera (Vision at its most careful, what the person
+/// holds kept with them, the edge snapped to the picture, steadied over time) in place of
+/// Live's: off, a take looks exactly as it did live. Live itself doesn't show it ([`EDITOR_ONLY`]).
+const REFINE: Control = Control::Switch { key: "bg_refine", label: "Refine edges", default: false };
+
+/// Settings only the Editor uses: Live leaves them out of its effect settings.
+pub const EDITOR_ONLY: &[&str] = &["bg_refine"];
+
 const QUALITY: Control = Control::Choice {
     key: "bg_quality",
     label: "Quality",
@@ -627,7 +635,7 @@ pub const CATALOG: &[EffectDef] = &[
         description: "Blur everything behind you",
         icon: "aperture",
         needs: Needs::Person,
-        controls: &[s("bg_blur", "Amount", 60.0), FEATHER, SHIFT, SEGMENTATION, MODEL_OR_SYSTEM, QUALITY],
+        controls: &[s("bg_blur", "Amount", 60.0), FEATHER, SHIFT, SEGMENTATION, MODEL_OR_SYSTEM, QUALITY, REFINE],
         fixed: &[("bg_mode", Pick::Int(1))],
     },
     EffectDef {
@@ -637,7 +645,7 @@ pub const CATALOG: &[EffectDef] = &[
         description: "Remove the background; the objects below show through",
         icon: "eraser",
         needs: Needs::Person,
-        controls: &[FEATHER, SHIFT, SEGMENTATION, MODEL_OR_SYSTEM, KEY_COLOUR, QUALITY],
+        controls: &[FEATHER, SHIFT, SEGMENTATION, MODEL_OR_SYSTEM, KEY_COLOUR, QUALITY, REFINE],
         fixed: &[("bg_mode", Pick::Int(2))],
     },
     EffectDef {
@@ -666,6 +674,7 @@ pub const CATALOG: &[EffectDef] = &[
             SEGMENTATION,
             MODEL_OR_SYSTEM,
             QUALITY,
+            REFINE,
         ],
         fixed: &[],
     },
