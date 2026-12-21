@@ -1661,7 +1661,8 @@ pub struct Track {
     /// Its sound held back this many ms (0–1000), to line it up with the picture.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub sync_ms: i32,
-    /// Soloed: while any track is, only soloed tracks sound.
+    /// Soloed: while any sound track is, only soloed sound tracks sound; while any video track
+    /// is, only soloed video tracks are drawn ([`Sequence::picture_shown`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub solo: bool,
     /// Effects on its sound, from the audio engine's catalog or plugins: run in the mix on the
@@ -3025,13 +3026,21 @@ impl Sequence {
         v
     }
 
+    /// Track `tr`'s pictures are drawn: a video track not hidden and, while any video track is
+    /// soloed, soloed itself.
+    pub fn picture_shown(&self, tr: &Track) -> bool {
+        tr.kind == TrackKind::Video
+            && !tr.hidden
+            && (tr.solo || !self.tracks.iter().any(|t| t.kind == TrackKind::Video && t.solo))
+    }
+
     /// The video clips showing at `t`, back to front, with their track.
     pub fn video_at(&self, t: u64) -> Vec<(usize, &Clip)> {
         let mut out: Vec<(usize, &Clip)> = self
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, tr)| tr.kind == TrackKind::Video && !tr.hidden)
+            .filter(|(_, tr)| self.picture_shown(tr))
             .filter_map(|(i, tr)| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()).map(|c| (i, c)))
             .collect();
         // the top track (index 0) is in front: drawn last

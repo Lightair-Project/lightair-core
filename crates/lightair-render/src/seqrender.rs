@@ -15,7 +15,7 @@ use crate::edit::{Edit, Look};
 use crate::export::{Renderer, Source};
 use crate::media::{self, MediaError, Picture, Stream};
 use crate::sequence::{
-    Canvas, Clip, Content, Media, MediaKind, SeqRef, Sequence, ShapeKind, ShapeStyle, TakeRole, TextStyle, TrackKind,
+    Canvas, Clip, Content, Media, MediaKind, SeqRef, Sequence, ShapeKind, ShapeStyle, TakeRole, TextStyle,
     TransitionKind, Variable, media_of,
 };
 
@@ -1127,7 +1127,7 @@ impl SequenceRenderer {
     /// track.
     fn moves_at(&self, t: u64) -> Vec<(u64, f32, usize)> {
         let mut out = Vec::new();
-        for (ti, tr) in self.seq.tracks.iter().enumerate().filter(|(_, tr)| tr.kind == TrackKind::Video && !tr.hidden) {
+        for (ti, tr) in self.seq.tracks.iter().enumerate().filter(|(_, tr)| self.seq.picture_shown(tr)) {
             for w in tr.clips.windows(2).filter(|w| w[0].end_ms() == w[1].start_ms) {
                 let Some(tn) = w[1].transition.filter(|tn| tn.kind == TransitionKind::Move) else { continue };
                 let (s, e) = tn.window(w[1].start_ms);
@@ -1435,7 +1435,7 @@ impl SequenceRenderer {
             .seq
             .tracks
             .iter()
-            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
+            .filter(|tr| self.seq.picture_shown(tr))
             .flat_map(|tr| &tr.clips)
             .filter(|c| c.content.is_none() && media_of(&self.media, c.media).is_some_and(|m| m.studio_take.is_some()))
             .map(|c| (c.media, c.start_ms, c.in_ms, c.out_ms, c.speed.to_bits()))
@@ -1470,7 +1470,7 @@ impl SequenceRenderer {
         let mut out = Vec::new();
         for i in order {
             let tr = &self.seq.tracks[i];
-            if tr.kind != TrackKind::Video || tr.hidden {
+            if !self.seq.picture_shown(tr) {
                 continue;
             }
             for c in tr.clips.iter().filter(|c| c.content.is_none()) {
@@ -2117,7 +2117,7 @@ impl SequenceRenderer {
     /// the whole frame (its look around it); another screen, its file's.
     fn screen_aspect_at(&self, t: u64) -> f32 {
         let frame = self.seq.size.0 as f32 / self.seq.size.1.max(1) as f32;
-        let screen = self.seq.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && !tr.hidden).find_map(|tr| {
+        let screen = self.seq.tracks.iter().filter(|tr| self.seq.picture_shown(tr)).find_map(|tr| {
             let c = tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms())?;
             let m = media_of(&self.media, c.media)?;
             let screen = c.role == Some(TakeRole::Screen) || (c.role.is_none() && m.studio_take.is_some());
@@ -2280,7 +2280,7 @@ impl SequenceRenderer {
         self.seq
             .tracks
             .iter()
-            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
+            .filter(|tr| self.seq.picture_shown(tr))
             .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
             .find_map(|c| self.takes.get(&c.media).map(|(r, _)| r.edit().zoom_feel.camera_shrink))
             .unwrap_or(true)
@@ -2296,7 +2296,7 @@ impl SequenceRenderer {
             .seq
             .tracks
             .iter()
-            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
+            .filter(|tr| self.seq.picture_shown(tr))
             .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
             .find_map(|c| self.takes.get(&c.media).map(|(r, _)| (r.edit().look, r.edit().zoom_feel.instant)));
         let (on, degrees) = look.map_or((true, 180.0), |(l, instant)| (l.motion_blur && !instant, l.shutter));
@@ -2421,7 +2421,7 @@ impl SequenceRenderer {
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, tr)| tr.kind == TrackKind::Video && !tr.hidden)
+            .filter(|(_, tr)| self.seq.picture_shown(tr))
             .rev()
             .map(|(i, tr)| (i, tr.clips.clone()))
             .collect();

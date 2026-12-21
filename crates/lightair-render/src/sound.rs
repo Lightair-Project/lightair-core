@@ -468,9 +468,13 @@ pub(crate) fn sound_files(seq: SeqRef<'_>, t: &Track, c: &Clip) -> Vec<Source> {
 /// ([`crate::multicam::sound_clip`]).
 pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Track, std::borrow::Cow<'a, Clip>)> {
     use std::borrow::Cow;
-    let solo = seq.seq.tracks.iter().any(|t| t.solo);
-    seq.seq.tracks.iter().filter(move |t| (!t.muted || t.kind == TrackKind::Video) && (!solo || t.solo)).flat_map(
-        move |t| {
+    // (a video track's solo is its pictures': it doesn't silence the sound tracks)
+    let solo = seq.seq.tracks.iter().any(|t| t.solo && t.kind == TrackKind::Audio);
+    seq.seq
+        .tracks
+        .iter()
+        .filter(move |t| (!t.muted || t.kind == TrackKind::Video) && (!solo || (t.solo && t.kind == TrackKind::Audio)))
+        .flat_map(move |t| {
             t.clips
                 .iter()
                 .filter(|c| !c.muted && c.content.is_none() && (c.volume > 0.0 || !c.volume_keys.is_empty()))
@@ -479,8 +483,7 @@ pub(crate) fn sounding<'a>(seq: SeqRef<'a>) -> impl Iterator<Item = (&'a Track, 
                     None => Some(Cow::Borrowed(c)),
                 })
                 .map(move |c| (t, c))
-        },
-    )
+        })
 }
 
 /// The sources the sequence asks to be run through a chain (voice clean-up, effects) that
@@ -549,7 +552,10 @@ mod tests {
     #[test]
     fn volume_keys_make_a_curve() {
         let mut c = Clip::new(Id::nil(), 1_000, 4_000);
-        c.volume_keys = vec![VolumeKey { at_ms: 1_000, volume: 1.0, bend: 0.0 }, VolumeKey { at_ms: 3_000, volume: 0.2, bend: 0.0 }];
+        c.volume_keys = vec![
+            VolumeKey { at_ms: 1_000, volume: 1.0, bend: 0.0 },
+            VolumeKey { at_ms: 3_000, volume: 0.2, bend: 0.0 },
+        ];
         assert_eq!(c.volume_at(1_500), 1.0, "before the first key");
         assert!((c.volume_at(3_000) - 0.6).abs() < 1e-4, "halfway, in a straight line");
         assert_eq!(c.volume_at(4_500), 0.2);
