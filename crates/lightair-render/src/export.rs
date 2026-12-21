@@ -57,13 +57,17 @@ pub fn raw_extra_sounds(take: &serde_json::Value, folder: &Path) -> Vec<(PathBuf
 }
 
 impl Source {
-    /// A raw recording's folder: its screen, its tracks' sound files and its input log (from
-    /// take.json; its bus, mix and master files aren't among them: [`raw_extra_sounds`]).
+    /// A raw recording's folder: its screen (else its camera), its tracks' sound files and its
+    /// input log (from take.json; its bus, mix and master files aren't among them:
+    /// [`raw_extra_sounds`]). `None` when it recorded neither.
     pub fn of_studio_take(folder: &Path) -> Option<Source> {
         let studio_take: serde_json::Value =
             serde_json::from_slice(&std::fs::read(folder.join("take.json")).ok()?).ok()?;
         let videos: Vec<&serde_json::Value> = studio_take["video"].as_array()?.iter().collect();
-        let video = studio_take_screen(&videos).or_else(|| videos.first().copied())?;
+        // its screen, else its camera (a raw recording's other pictures, a browser source or a
+        // video, are objects of the scene, not the take's main picture; older takes said no kind)
+        let video = studio_take_screen(&videos)
+            .or_else(|| videos.iter().find(|v| v.get("kind").is_none_or(|k| k == "camera")).copied())?;
         let audio = studio_take["audio"]
             .as_array()
             .map(|a| a.iter().filter_map(|f| f.as_str().map(|f| folder.join(f))).collect())

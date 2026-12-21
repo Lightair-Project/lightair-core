@@ -250,6 +250,20 @@ impl Media {
     /// it stays behind it; then each recorded mixer track's sound. A studio_take without a scene:
     /// its parts ([`Media::studio_take_parts`]), unplaced.
     pub fn studio_take_layout(folder: &Path) -> Vec<Part> {
+        let mut out = Media::studio_take_layout_of(folder);
+        for p in &mut out {
+            if let Some(m) = &mut p.media {
+                m.set_raw_take(folder);
+            }
+        }
+        out
+    }
+
+    fn studio_take_layout_of(folder: &Path) -> Vec<Part> {
+        // a raw recording with its timeline: every object as it showed
+        if let Some(timeline) = lightair_store::raw_timeline::Timeline::read(folder) {
+            return crate::raw_layout::layout(folder, &timeline);
+        }
         let parts = Media::studio_take_parts(folder);
         let Some(scene) = lightair_store::studio_take_scene::StudioTakeScene::read(folder) else {
             return parts.into_iter().map(Part::of).collect();
@@ -307,22 +321,21 @@ impl Media {
                     let Some(file) = v["file"].as_str() else { continue };
                     let Ok(mut m) = Media::from_file(&folder.join(file)) else { continue };
                     m.name = layer.name.clone();
-                    Part { name: layer.name.clone(), media: Some(m), content: None, place, mute_own_sound: false }
+                    Part { name: layer.name.clone(), media: Some(m), place, ..Part::default() }
                 }
                 What::Image { file } => {
                     let Ok(mut m) = Media::from_file(&folder.join(file)) else { continue };
                     m.name = layer.name.clone();
-                    Part { name: layer.name.clone(), media: Some(m), content: None, place, mute_own_sound: false }
+                    Part { name: layer.name.clone(), media: Some(m), place, ..Part::default() }
                 }
                 What::Video { path } => {
                     let Ok(mut m) = Media::from_file(path) else { continue };
                     m.name = layer.name.clone();
-                    Part { name: layer.name.clone(), media: Some(m), content: None, place, mute_own_sound: false }
+                    Part { name: layer.name.clone(), media: Some(m), place, ..Part::default() }
                 }
                 What::Text { text, size, color, bold } => Part {
                     name: layer.name.clone(),
                     media: None,
-                    mute_own_sound: false,
                     content: Some(Content::Text(TextStyle {
                         text: text.clone(),
                         size: *size,
@@ -335,11 +348,11 @@ impl Media {
                         font: None,
                     })),
                     place,
+                    ..Part::default()
                 },
                 What::Colour { color, alpha } => Part {
                     name: layer.name.clone(),
                     media: None,
-                    mute_own_sound: false,
                     content: Some(Content::Shape(ShapeStyle {
                         shape: ShapeKind::Rectangle,
                         width: layer.w * canvas_w,
@@ -349,6 +362,13 @@ impl Media {
                         radius: 0.0,
                     })),
                     place,
+                    ..Part::default()
+                },
+                What::StyledText { settings } => Part {
+                    name: layer.name.clone(),
+                    content: Some(Content::Text(TextStyle::of_live_text(settings))),
+                    place,
+                    ..Part::default()
                 },
                 What::Other { .. } => continue,
             };
@@ -364,16 +384,31 @@ impl Media {
     /// as plain videos, and each recorded mixer track's sound as a medium of its own. The main
     /// picture first.
     pub fn studio_take_parts(folder: &Path) -> Vec<Media> {
-        let Some(mut main) = Media::from_studio_take(folder) else { return Vec::new() };
-        let stems = std::mem::take(&mut main.audio);
-        let mut out = vec![main.clone()];
         let studio_take: serde_json::Value = std::fs::read(folder.join("take.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        // (a raw recording with no screen or camera has no main picture: its sounds still play)
+        let (main, stems) = match Media::from_studio_take(folder) {
+            Some(mut main) => {
+                let stems = std::mem::take(&mut main.audio);
+                (Some(main), stems)
+            }
+            None if studio_take.is_object() => (
+                None,
+                studio_take["audio"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| Some(folder.join(f.as_str()?)))
+                    .collect(),
+            ),
+            None => return Vec::new(),
+        };
+        let mut out: Vec<Media> = main.iter().cloned().collect();
         for v in studio_take["video"].as_array().into_iter().flatten() {
             let Some(file) = v["file"].as_str().map(|f| folder.join(f)) else { continue };
-            if file == main.path {
+            if main.as_ref().is_some_and(|m| file == m.path) {
                 continue;
             }
             if let Ok(mut m) = Media::from_file(&file) {
@@ -403,9 +438,12 @@ impl Media {
         let calls = crate::guests::call_sounds_aside(folder, &take)
             .into_iter()
             .map(|f| (f.clone(), format!("{} (on the call)", crate::export::studio_take_track_name(&take, &f))));
+        // (and a guest's picture as it was on air, when their own recording is in the take)
+        let live = crate::raw_layout::guest_pictures_aside(folder, &take);
         crate::export::raw_extra_sounds(&take, folder)
             .into_iter()
             .chain(calls)
+            .chain(live)
             .filter_map(|(file, name)| {
                 let mut m = Media::from_file(&file).ok()?;
                 m.name = name;
@@ -1304,7 +1342,7 @@ pub struct Placement {
 
 /// A part of something added to the Editor: a medium or made content, and where it goes (its
 /// place in a studio_take's scene; `None`: as media go).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Part {
     pub name: String,
     pub media: Option<Media>,
@@ -1312,11 +1350,45 @@ pub struct Part {
     pub place: Option<Placement>,
     /// Its own sound, when it's taken apart, starts muted (other parts have it in parts).
     pub mute_own_sound: bool,
+    /// When it showed in a raw recording (its timeline): a clip for each, on a track of its own.
+    /// Empty: it lasts as the rest do.
+    pub spans: Vec<Span>,
+    /// It never showed during the recording: kept on a hidden track of its own, all along.
+    pub hidden: bool,
+    /// How its picture was cut and turned on air.
+    pub look: Option<PartLook>,
+}
+
+/// A stretch of a raw recording a part showed for: from `at_ms` (the recording's clock) for
+/// `len_ms`, playing its medium from `from_ms`; where it was at its start and each time it moved
+/// (ms from the stretch's start; `None`: across the frame, as a screen with its look); faded in
+/// and out over so long (a scene switch's transition).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Span {
+    pub at_ms: u64,
+    pub len_ms: u64,
+    pub from_ms: u64,
+    pub places: Vec<(u64, Option<Placement>)>,
+    pub fade_in_ms: u64,
+    pub fade_out_ms: u64,
+    /// What it showed in this stretch, when it differs from the part's (text edited live).
+    pub content: Option<Content>,
+}
+
+/// How a raw recording's object's picture was cut and turned: its crop (fractions of the picture
+/// from each side: left, top, right, bottom), filling its box (else fitted), mirrored, rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PartLook {
+    pub crop: (f32, f32, f32, f32),
+    pub fill: bool,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub radius: f32,
 }
 
 impl Part {
     pub fn of(m: Media) -> Part {
-        Part { name: m.name.clone(), media: Some(m), content: None, place: None, mute_own_sound: false }
+        Part { name: m.name.clone(), media: Some(m), ..Part::default() }
     }
 
     /// The file it is (a studio_take's screen: the screen recording itself); `None` for made layers.
@@ -3128,14 +3200,38 @@ impl SeqMut<'_> {
         // (crate::guests), after the take's own parts
         // (only with the recording they're of: a guest's file on its own goes where it's put)
         let is_guests = |p: &Part| p.media.as_ref().is_some_and(|m| m.guest().is_some());
-        let with_host = parts.iter().any(|p| !is_guests(p));
-        let take_folder = parts.iter().find_map(|p| p.media.as_ref()?.studio_take.clone());
+        let take_folder = parts.iter().find_map(|p| p.media.as_ref()?.take_folder());
+        // (a raw recording's guests line up with it even when it brought nothing else, a show of
+        // only remote guests)
+        let with_host = parts.iter().any(|p| !is_guests(p)) || take_folder.is_some();
         let (guests, parts): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| with_host && is_guests(p));
         let len = parts.iter().filter_map(|p| p.media.as_ref()).map(|m| m.duration_ms).max().unwrap_or(5_000);
-        let mut start: Option<u64> = None;
+        // a raw recording's timeline: everything from where it's put (else the main track's end),
+        // each object at its own times
+        let timed = parts.iter().any(|p| !p.spans.is_empty());
+        // (into an empty sequence: its empty starting tracks give way to the take's own)
+        let fresh = timed && self.tracks.iter().all(|t| t.clips.is_empty());
+        let unused: Vec<Id> = if fresh { self.tracks.iter().map(|t| t.id).collect() } else { Vec::new() };
+        let mut start: Option<u64> = timed.then(|| {
+            at.unwrap_or_else(|| {
+                self.main_track().and_then(|t| self.tracks[t].clips.last().map(Clip::end_ms)).unwrap_or(0)
+            })
+        });
         let mut pictures = 0;
         let mut placed_all: Vec<Id> = Vec::new();
         for mut part in parts {
+            if !part.spans.is_empty()
+                && let Some(t) = start
+            {
+                if let Some(m) = &mut part.media
+                    && m.studio_take.is_some()
+                    && let (Some(dir), Some(item)) = (look_dir, m.item)
+                {
+                    m.look = Some(dir.join(format!("{item}.json")));
+                }
+                placed_all.extend(self.place_timed(part, t));
+                continue;
+            }
             if let Some(m) = &mut part.media
                 && m.studio_take.is_some()
                 && let (Some(dir), Some(item)) = (look_dir, m.item)
@@ -3197,15 +3293,20 @@ impl SeqMut<'_> {
             let from = start.unwrap_or(at.unwrap_or(0));
             let host = placed_all.clone();
             let pauses = take_folder.as_deref().map(lightair_store::raw_guests::pauses).unwrap_or_default();
-            placed_all.extend(self.place_guests(guests, from, &host, &pauses));
+            let theirs = self.place_guests(guests, from, &host, &pauses);
+            // where their object was on air
+            if let Some(folder) = &take_folder {
+                self.place_guest_pictures(folder, &theirs);
+            }
+            placed_all.extend(theirs);
         }
+        self.tracks.retain(|t| !(unused.contains(&t.id) && t.clips.is_empty()));
         // a studio_take's camera recordings are its camera (the layouts track arranges them)
         self.mark_take_cameras(&placed_all);
         // an unbaked sound file's track plays it as its strip did live
         self.apply_take_strips(&placed_all);
         // a raw recording's bus, mix and master files: in the project, not on the timeline
-        let folder = placed_all.iter().find_map(|c| self.media(self.clip(*c)?.media)?.studio_take.clone());
-        if let Some(folder) = folder {
+        if let Some(folder) = take_folder {
             for m in Media::raw_extras(&folder) {
                 if !self.media.iter().any(|have| have.path == m.path) {
                     self.add_media(m);
@@ -3229,7 +3330,7 @@ impl SeqMut<'_> {
     /// sync offset, fader, pan and effects), so the clean file plays as it was heard live and
     /// stays editable. Baked files' tracks are left as they are.
     fn apply_take_strips(&mut self, clips: &[Id]) {
-        let folder = clips.iter().find_map(|c| self.media(self.clip(*c)?.media)?.studio_take.clone());
+        let folder = clips.iter().find_map(|c| self.media(self.clip(*c)?.media)?.take_folder());
         let Some(folder) = folder else { return };
         let take: serde_json::Value = std::fs::read(folder.join("take.json"))
             .ok()
@@ -3272,7 +3373,7 @@ impl SeqMut<'_> {
     /// Of `clips`, those playing a studio_take's camera recording (its `take.json` says
     /// `"kind": "camera"`) when a studio_take is among them: given [`TakeRole::Camera`].
     fn mark_take_cameras(&mut self, clips: &[Id]) {
-        let folder = clips.iter().find_map(|c| self.media(self.clip(*c)?.media)?.studio_take.clone());
+        let folder = clips.iter().find_map(|c| self.media(self.clip(*c)?.media)?.take_folder());
         let Some(folder) = folder else { return };
         let take: serde_json::Value = std::fs::read(folder.join("take.json"))
             .ok()
@@ -3285,7 +3386,8 @@ impl SeqMut<'_> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|v| v["kind"].as_str() == Some("camera"))
+            // (a remote guest as on air is a camera too, when their own recording isn't here)
+            .filter(|v| matches!(v["kind"].as_str(), Some("camera" | "guest")))
             .filter_map(|v| {
                 let effects = v["effects"]
                     .as_array()
@@ -4582,7 +4684,7 @@ mod tests {
             media: None,
             content: Some(Content::Text(TextStyle::title("Hi"))),
             place: None,
-            mute_own_sound: false,
+            ..Part::default()
         };
         let placed =
             s.add_parts(vec![Part::of(screen), camera, mic, title], Some(2_000), None, Some(Path::new("/ws/looks")));

@@ -1,0 +1,490 @@
+//! A raw recording with its timeline (`lightair_store::raw_timeline`) in the Editor: every object
+//! of what was on air, each on a track of its own, a clip for each stretch it showed, at its
+//! place, moving where it moved and fading with the scene switches' transitions.
+//!
+//! - A recorded object plays its own picture-only file (`take.json`'s `video`, from when that
+//!   file started); the screen with its look (zooms, pointer) across the frame, as takes always
+//!   had it.
+//! - Pictures, colours and text are made again from their definitions: text with Live's look
+//!   (font, size, colour, alignment, outline, box), so it stays editable.
+//! - An object that never showed is kept, all along, on a hidden track.
+//! - A remote guest's picture as it was on air is set aside (kept in the project, not placed)
+//!   when their own recording is in the take; their own recording takes their object's place.
+//! - Every part knows its take (`Media::raw_take`), so a take with no screen or camera still
+//!   brings its sound, its guests and its unplaced files.
+
+use std::path::{Path, PathBuf};
+
+use lightair_model::Id;
+use lightair_store::raw_timeline::{Look, Place, Stretch, TimedObject, Timeline};
+use lightair_store::studio_take_scene::What;
+
+use crate::sequence::{
+    Clip, Content, Keyframe, Media, MediaKind, Part, PartLook, Placement, SeqMut, ShapeKind, ShapeStyle, Span,
+    TextStyle, Track, TrackKind, Transform,
+};
+
+impl Media {
+    /// The raw recording it's part of (kept in its extra fields as `"raw_take"`), when it isn't
+    /// the take's main picture (which says so in `studio_take`).
+    pub fn raw_take(&self) -> Option<PathBuf> {
+        self.extra.get("raw_take").and_then(|v| v.as_str()).map(PathBuf::from)
+    }
+
+    pub fn set_raw_take(&mut self, folder: &Path) {
+        if self.studio_take.is_none() && self.guest().is_none() {
+            self.extra.insert("raw_take".into(), serde_json::Value::String(folder.to_string_lossy().into_owned()));
+        }
+    }
+
+    /// The raw recording it's from: its main picture's, or a part's.
+    pub fn take_folder(&self) -> Option<PathBuf> {
+        self.studio_take.clone().or_else(|| self.raw_take())
+    }
+}
+
+impl TextStyle {
+    /// A Live text source's settings (`text_ft2` as the desktop writes them) as Live draws them:
+    /// its words, font (face, weight, italic), size, colour, alignment (left unless set), a black
+    /// outline, its box, and its width (a custom width with word wrap, else one line per line).
+    pub fn of_live_text(s: &serde_json::Value) -> TextStyle {
+        use lightair_model::Colour;
+        let font = &s["font"];
+        let flags = font["flags"].as_i64().unwrap_or(0);
+        let bold = flags & 1 == 1;
+        let family = font["face"].as_str().filter(|f| !f.is_empty()).map(str::to_string);
+        let wrap = s["word_wrap"].as_bool().unwrap_or(false);
+        let custom = s["custom_width"].as_u64().filter(|w| *w >= 100).map(|w| w as f32);
+        TextStyle {
+            text: s["text"].as_str().unwrap_or("").to_string(),
+            size: font["size"].as_f64().unwrap_or(72.0) as f32,
+            color: Colour::get(s, "color1", Colour::WHITE).rgb_u32(),
+            bold,
+            align: match s["align"].as_str() {
+                Some("right") => 2,
+                Some("center") | Some("centre") => 1,
+                _ => 0,
+            },
+            background: s.get("background").and_then(Colour::of).map(|c| (c.rgb_u32(), c.a as f32 / 255.0)),
+            outline: s["outline"].as_bool().unwrap_or(false).then_some(0x000000),
+            width: match custom {
+                Some(w) if wrap => w,
+                _ => 65_536.0,
+            },
+            font: family.map(|f| {
+                let r = lightair_fonts::FontRef::new(f, if bold { 700 } else { 400 });
+                if flags & 2 != 0 { r.italic() } else { r }
+            }),
+        }
+    }
+}
+
+fn read_take(folder: &Path) -> serde_json::Value {
+    std::fs::read(folder.join("take.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Whether the guest with `key` has a picture of their own (here or coming) in the take.
+fn has_own_picture(folder: &Path, key: &str) -> bool {
+    lightair_store::raw_guests::read(folder).iter().any(|g| g.key == key && g.pictures().next().is_some())
+}
+
+/// A take's guests' pictures as they were on air (`take.json`'s video entries of kind "guest"),
+/// those whose own recording is in the take: kept in the project, not placed.
+pub fn guest_pictures_aside(folder: &Path, take: &serde_json::Value) -> Vec<(PathBuf, String)> {
+    take["video"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["kind"] == "guest")
+        .filter(|v| v["guest"].as_str().is_some_and(|k| has_own_picture(folder, k)))
+        .filter_map(|v| {
+            let name = v["name"].as_str().unwrap_or("Guest");
+            Some((folder.join(v["file"].as_str()?), format!("{name} (on air)")))
+        })
+        .collect()
+}
+
+fn placement(p: &Place, canvas: (u32, u32)) -> Placement {
+    Placement { x: p.x, y: p.y, w: p.w, h: p.h, rotation: p.rotation, opacity: p.opacity, canvas }
+}
+
+/// The spans of an object's stretches; a file that started at `file_start` plays from there.
+fn spans(
+    shown: &[Stretch],
+    file_start: u64,
+    canvas: (u32, u32),
+    across: bool,
+    content: impl Fn(&What) -> Option<Content>,
+) -> Vec<Span> {
+    shown
+        .iter()
+        .map(|s| Span {
+            at_ms: s.from_ms,
+            len_ms: s.to_ms - s.from_ms,
+            from_ms: s.from_ms.saturating_sub(file_start),
+            places: s
+                .places
+                .iter()
+                .map(|(t, p)| (t.saturating_sub(s.from_ms), (!across).then(|| placement(p, canvas))))
+                .collect(),
+            fade_in_ms: s.fade_in_ms,
+            fade_out_ms: s.fade_out_ms,
+            content: s.what.as_ref().and_then(&content),
+        })
+        .collect()
+}
+
+fn look_of(look: &Look, size: (u32, u32)) -> PartLook {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    PartLook {
+        crop: (look.crop.0 as f32 / w, look.crop.1 as f32 / h, look.crop.2 as f32 / w, look.crop.3 as f32 / h),
+        fill: look.fill,
+        flip_h: look.flip_h,
+        flip_v: look.flip_v,
+        radius: look.radius,
+    }
+}
+
+/// A raw recording's parts from its timeline: each object (bottom first) with its spans, then
+/// each recorded mixer track's sound.
+pub fn layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
+    let take = read_take(folder);
+    let videos: Vec<&serde_json::Value> = take["video"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let screen = crate::export::studio_take_screen(&videos);
+    let parts = Media::studio_take_parts(folder);
+    let main = parts.first().filter(|m| m.studio_take.is_some());
+    let canvas = timeline.canvas;
+    let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
+    let content_of = |what: &What, place: &Place| -> Option<Content> {
+        Some(match what {
+            What::StyledText { settings } => Content::Text(TextStyle::of_live_text(settings)),
+            What::Text { text, size, color, bold } => Content::Text(TextStyle {
+                text: text.clone(),
+                size: *size,
+                color: *color,
+                bold: *bold,
+                align: 0,
+                background: None,
+                outline: None,
+                width: (place.w * cw).max(*size),
+                font: None,
+            }),
+            What::Colour { color, alpha } => Content::Shape(ShapeStyle {
+                shape: ShapeKind::Rectangle,
+                width: place.w * cw,
+                height: place.h * ch,
+                fill: Some((*color, *alpha)),
+                stroke: None,
+                radius: 0.0,
+            }),
+            _ => return None,
+        })
+    };
+    let mut out = Vec::new();
+    for o in &timeline.objects {
+        let Some(part) = object_part(folder, o, &videos, screen, main, canvas, timeline.duration_ms, &content_of)
+        else {
+            continue;
+        };
+        out.push(part);
+    }
+    out.extend(parts.into_iter().filter(|m| m.kind == MediaKind::Audio).map(Part::of));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn object_part(
+    folder: &Path,
+    o: &TimedObject,
+    videos: &[&serde_json::Value],
+    screen: Option<&serde_json::Value>,
+    main: Option<&Media>,
+    canvas: (u32, u32),
+    duration_ms: u64,
+    content_of: &dyn Fn(&What, &Place) -> Option<Content>,
+) -> Option<Part> {
+    let first = o.shown.first().and_then(|s| s.places.first()).map_or(o.place, |(_, p)| *p);
+    let place = Some(placement(&first, canvas));
+    let content = |w: &What| content_of(w, &first);
+    let mut part = match &o.what {
+        What::Recorded { source } => {
+            let id = source.to_string();
+            let entry = videos.iter().find(|v| v["input"].as_str() == Some(id.as_str()))?;
+            // a guest's own recording takes their place: what was on air is kept aside
+            if entry["kind"] == "guest" && entry["guest"].as_str().is_some_and(|k| has_own_picture(folder, k)) {
+                return None;
+            }
+            let start = entry["start_ms"].as_u64().unwrap_or(0);
+            // the screen, with its look across the frame
+            let (media, across) = match main.filter(|_| screen.is_some_and(|s| std::ptr::eq(s, *entry))) {
+                Some(m) => (m.clone(), true),
+                None => {
+                    let mut m = Media::from_file(&folder.join(entry["file"].as_str()?)).ok()?;
+                    m.name = o.name.clone();
+                    (m, false)
+                }
+            };
+            let size = (media.width, media.height);
+            Part {
+                name: o.name.clone(),
+                spans: spans(&o.shown, start, canvas, across, content),
+                look: (!across).then(|| look_of(&o.look, size)),
+                media: Some(media),
+                place: if across { None } else { place },
+                ..Part::default()
+            }
+        }
+        What::Image { file } => {
+            let mut m = Media::from_file(&folder.join(file)).ok()?;
+            m.name = o.name.clone();
+            let size = (m.width, m.height);
+            Part {
+                name: o.name.clone(),
+                spans: spans(&o.shown, 0, canvas, false, content),
+                look: Some(look_of(&o.look, size)),
+                media: Some(m),
+                place,
+                ..Part::default()
+            }
+        }
+        What::Video { path } => {
+            let mut m = Media::from_file(path).ok()?;
+            m.name = o.name.clone();
+            Part {
+                name: o.name.clone(),
+                spans: spans(&o.shown, 0, canvas, false, content),
+                media: Some(m),
+                place,
+                ..Part::default()
+            }
+        }
+        what => Part {
+            name: o.name.clone(),
+            content: Some(content_of(what, &first)?),
+            spans: spans(&o.shown, 0, canvas, false, content),
+            place,
+            ..Part::default()
+        },
+    };
+    if part.spans.is_empty() {
+        // never shown: kept all along, hidden (a recorded one has no file to keep)
+        if matches!(o.what, What::Recorded { .. }) {
+            return None;
+        }
+        part.hidden = true;
+        part.spans = vec![Span {
+            at_ms: 0,
+            len_ms: duration_ms.max(1),
+            places: vec![(0, Some(placement(&o.place, canvas)))],
+            ..Span::default()
+        }];
+    }
+    Some(part)
+}
+
+impl SeqMut<'_> {
+    /// Where a picture `base` big (a medium fitted to the frame, or made content) goes so that
+    /// what its crop leaves is in the box `p`, fitted (or filling it, cut to it): its transform
+    /// and its crop.
+    fn timed_transform(&self, base: (f32, f32), p: &Placement, look: &PartLook) -> (Transform, (f32, f32, f32, f32)) {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let (bx, by, bw, bh) = (p.x * w, p.y * h, p.w * w, p.h * h);
+        let (mut l, mut t, mut r, mut b) = look.crop;
+        let (cw, ch) = ((1.0 - l - r).max(0.01), (1.0 - t - b).max(0.01));
+        let (fw, fh) = (base.0.max(1.0) * cw, base.1.max(1.0) * ch);
+        let fit = (bw / fw).min(bh / fh);
+        let scale = if look.fill {
+            let s = (bw / fw).max(bh / fh);
+            // the overflow cut away, evenly
+            let over_x = ((fw * s - bw) / (base.0.max(1.0) * s)).max(0.0) / 2.0;
+            let over_y = ((fh * s - bh) / (base.1.max(1.0) * s)).max(0.0) / 2.0;
+            (l, r, t, b) = (l + over_x, r + over_x, t + over_y, b + over_y);
+            s
+        } else {
+            fit
+        };
+        // what's left after the crop is centred in the box
+        let shift = ((l - r) / 2.0 * base.0 * scale, (t - b) / 2.0 * base.1 * scale);
+        let tr = Transform {
+            x: bx + bw / 2.0 - w / 2.0 - shift.0,
+            y: by + bh / 2.0 - h / 2.0 - shift.1,
+            scale,
+            rotation: p.rotation,
+            opacity: p.opacity,
+        };
+        (tr, (l, t, r, b))
+    }
+
+    /// Places a raw recording's part that has spans from `start`: a clip for each span on a
+    /// track of its own over the rest, named for it (hidden when it never showed). The clips.
+    pub(crate) fn place_timed(&mut self, part: Part, start: u64) -> Vec<Id> {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let k = part
+            .place
+            .or_else(|| part.spans.iter().flat_map(|s| s.places.iter()).find_map(|(_, p)| *p))
+            .map_or(1.0, |p| h / p.canvas.1.max(1) as f32);
+        let scaled = |c: &Content| {
+            let mut c = c.clone();
+            match &mut c {
+                Content::Text(t) => {
+                    t.size *= k;
+                    t.width *= k;
+                    t.background = t.background.filter(|b| b.1 > 0.0);
+                }
+                Content::Shape(sh) => {
+                    sh.width *= k;
+                    sh.height *= k;
+                    sh.radius *= k;
+                }
+            }
+            c
+        };
+        let media = part.media.map(|m| self.add_media(m));
+        let kind = match media.and_then(|m| self.media(m)) {
+            Some(m) if m.kind == MediaKind::Audio => TrackKind::Audio,
+            _ => TrackKind::Video,
+        };
+        let look = part.look.unwrap_or_default();
+        let mut track = Track::empty(kind);
+        track.name = Some(part.name.clone());
+        track.hidden = part.hidden;
+        let mut ids = Vec::new();
+        for span in &part.spans {
+            let len = span.len_ms.max(1);
+            let mut clip = Clip::new(media.unwrap_or_else(Id::nil), start + span.at_ms, len);
+            // the size its picture is drawn at before it's placed
+            let base = match media.and_then(|m| self.media(m)) {
+                Some(m) => {
+                    clip.in_ms = span.from_ms;
+                    clip.out_ms = span.from_ms + len;
+                    let (_, _, fw, fh) = if m.width > 0 && m.height > 0 {
+                        crate::compose::fit(m.width as f32 / m.height as f32, 0.0, 0.0, w, h)
+                    } else {
+                        (0.0, 0.0, w, h)
+                    };
+                    (fw, fh)
+                }
+                None => {
+                    let Some(c) = span.content.as_ref().or(part.content.as_ref()).map(scaled) else { continue };
+                    let size = match &c {
+                        Content::Text(t) => {
+                            let s = crate::generate::text(t).size;
+                            (s.0 as f32, s.1 as f32)
+                        }
+                        Content::Shape(sh) => (sh.width, sh.height),
+                    };
+                    clip.content = Some(c);
+                    // (on the take's clock, as its files are: linked clips stay in step)
+                    clip.in_ms = span.at_ms;
+                    clip.out_ms = span.at_ms + len;
+                    size
+                }
+            };
+            let at = |p: &Option<Placement>| match p {
+                Some(p) => self.timed_transform(base, p, &look),
+                None => (Transform::default(), look.crop),
+            };
+            let places: Vec<(u64, Transform)> = span.places.iter().map(|(t, p)| (*t, at(p).0)).collect();
+            let first = span.places.first().map(|(_, p)| at(p));
+            if let Some((tr, crop)) = first {
+                clip.transform = tr;
+                clip.crop = crop;
+            }
+            clip.flip_h = look.flip_h;
+            clip.flip_v = look.flip_v;
+            clip.radius = look.radius;
+            clip.keyframes = keyframes(&places, len, span.fade_in_ms, span.fade_out_ms);
+            ids.push(clip.id);
+            track.clips.push(clip);
+        }
+        if track.clips.is_empty() {
+            return ids;
+        }
+        track.sort();
+        match kind {
+            // over what's there: later objects were drawn over earlier ones
+            TrackKind::Video => self.tracks.insert(0, track),
+            TrackKind::Audio => self.tracks.push(track),
+        }
+        ids
+    }
+
+    /// A raw recording's guests' own pictures among `clips` (their files, placed by
+    /// [`crate::guests`]) put where their object was on air, when the take's timeline has it.
+    pub(crate) fn place_guest_pictures(&mut self, folder: &Path, clips: &[Id]) {
+        let Some(timeline) = Timeline::read(folder) else { return };
+        for c in clips {
+            let Some(key) = self
+                .clip(*c)
+                .and_then(|cl| self.media(cl.media))
+                .and_then(|m| m.guest())
+                .filter(|g| g.kind.picture())
+                .map(|g| g.key)
+            else {
+                continue;
+            };
+            let Some(o) = timeline.objects.iter().find(|o| o.source.to_string() == key) else { continue };
+            let first = o.shown.first().and_then(|s| s.places.first()).map_or(o.place, |(_, p)| *p);
+            let p = placement(&first, timeline.canvas);
+            let size = self.clip(*c).and_then(|cl| self.media(cl.media)).map(|m| (m.width, m.height)).unwrap_or((0, 0));
+            let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+            let (_, _, fw, fh) = if size.0 > 0 && size.1 > 0 {
+                crate::compose::fit(size.0 as f32 / size.1 as f32, 0.0, 0.0, w, h)
+            } else {
+                (0.0, 0.0, w, h)
+            };
+            let look = look_of(&o.look, size);
+            let (tr, crop) = self.timed_transform((fw, fh), &p, &look);
+            if let Some(cl) = self.clip_mut(*c) {
+                cl.transform = tr;
+                cl.crop = crop;
+                cl.radius = look.radius;
+                cl.flip_h = look.flip_h;
+                cl.flip_v = look.flip_v;
+            }
+        }
+    }
+}
+
+/// A clip's keyframes for its places (ms from its start: each move a jump) and its fades in and
+/// out (its opacity from and to nothing); none when it neither moves nor fades.
+fn keyframes(places: &[(u64, Transform)], len: u64, fade_in: u64, fade_out: u64) -> Vec<Keyframe> {
+    if places.len() < 2 && fade_in == 0 && fade_out == 0 {
+        return Vec::new();
+    }
+    let place_at = |t: u64| {
+        places.iter().rev().find(|(at, _)| *at <= t).or(places.first()).map_or_else(Transform::default, |p| p.1)
+    };
+    let fade_at = |t: u64| {
+        let mut k = 1.0f32;
+        if fade_in > 0 && t < fade_in {
+            k = k.min(t as f32 / fade_in as f32);
+        }
+        if fade_out > 0 && t + fade_out > len {
+            k = k.min(len.saturating_sub(t) as f32 / fade_out as f32);
+        }
+        k
+    };
+    let mut times: Vec<u64> = vec![0, len];
+    for (at, _) in places.iter().skip(1) {
+        times.push(at.saturating_sub(1));
+        times.push(*at);
+    }
+    if fade_in > 0 {
+        times.push(fade_in.min(len));
+    }
+    if fade_out > 0 {
+        times.push(len.saturating_sub(fade_out));
+    }
+    times.sort_unstable();
+    times.dedup();
+    times
+        .into_iter()
+        .map(|t| {
+            // (just before a move: where it was)
+            let mut tr = place_at(t);
+            tr.opacity *= fade_at(t);
+            Keyframe { at_ms: t, transform: tr }
+        })
+        .collect()
+}
