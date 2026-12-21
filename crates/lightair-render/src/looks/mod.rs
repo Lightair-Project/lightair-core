@@ -13,6 +13,7 @@ pub mod masks;
 pub mod mesh;
 pub mod pigment;
 pub mod render;
+pub mod study;
 
 /// Most points one face can carry.
 pub const MAX_POINTS: usize = 720;
