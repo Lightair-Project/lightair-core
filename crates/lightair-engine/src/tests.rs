@@ -1307,6 +1307,7 @@ fn a_background_is_replaced_removed_and_blurred_behind_the_person() {
         colour: lightair_model::Colour::rgb(0x00FF00),
         image: None,
         quality: 1,
+        refine: false,
     };
     let px = |t: &wgpu::Texture, x: usize, y: usize| {
         let rgba = lightair_render::compose::read_texture(t).unwrap();
