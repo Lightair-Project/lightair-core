@@ -222,6 +222,8 @@ pub(crate) struct Context {
     /// Trickle and the data channels (the guests protocol); `None`: the same-network page's old
     /// one-offer exchange, every candidate in the answer.
     pub events: Option<Events>,
+    /// The local log of calls' routes, a line added when the call ends.
+    pub log: Option<std::path::PathBuf>,
 }
 
 /// How long ICE may gather candidates before the answer goes without the rest.
@@ -607,6 +609,7 @@ async fn run(
     ctx: Arc<Context>,
     port: u16,
 ) {
+    let started = std::time::SystemTime::now();
     let mut encoder = opus::Encoder::new(96);
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut last = Measure::default();
@@ -641,12 +644,44 @@ async fn run(
     let _ = link.pc.close().await;
     state.connected.store(false, Ordering::Relaxed);
     state.ended.store(true, Ordering::Relaxed);
-    if state.mapped.lock().take().is_some()
-        && let Some((mapper, _)) = &ctx.router
-    {
+    let mapped = state.mapped.lock().take().is_some();
+    if mapped && let Some((mapper, _)) = &ctx.router {
         mapper.close(port);
     }
+    if let Some(file) = &ctx.log {
+        log_call(file, &ctx, &state, mapped, started);
+    }
     (ctx.changed)();
+}
+
+/// One call in the local log of routes (kept on this computer, never sent): when, how long it
+/// took to connect, the route, its round trip, or that it never connected.
+fn log_call(file: &std::path::Path, ctx: &Context, state: &State, mapped: bool, started: std::time::SystemTime) {
+    use std::io::Write;
+    let stats = *state.stats.lock();
+    let after = *state.connected_after.lock();
+    let ms = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let line = json!({
+        "at": ms(started),
+        "ended": ms(std::time::SystemTime::now()),
+        "guest": ctx.key,
+        "outcome": if after.is_some() { "connected" } else { "failed" },
+        "why": if after.is_some() { Value::Null } else { json!("no path between the guest and this computer") },
+        "connectMs": after.map(|d| d.as_millis() as u64),
+        "route": stats.route.label(),
+        "routerPort": mapped,
+        "relayOnly": ctx.relay_only,
+        "rttMs": stats.rtt_ms,
+        "codec": stats.codec,
+    });
+    let wrote = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = wrote {
+        tracing::debug!(%e, "guests: the route log wasn't written");
+    }
 }
 
 /// The counters at the last measure.

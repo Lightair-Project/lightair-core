@@ -398,6 +398,7 @@ fn offer(inner: &Arc<Inner>, key: &str, gid: &str, msg: &Value) {
             }
         }),
         router: inner.router(),
+        log: inner.route_log_file(),
         events: Some(events),
     };
     inner.runtime().spawn(async move {

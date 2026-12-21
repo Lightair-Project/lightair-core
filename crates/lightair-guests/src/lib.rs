@@ -610,6 +610,11 @@ impl Inner {
         }))
     }
 
+    /// The local log of guests' calls and the routes they took (never sent).
+    pub fn route_log_file(&self) -> Option<PathBuf> {
+        self.config.identity_dir.as_ref().map(|d| d.join("guests-routes.jsonl"))
+    }
+
     fn revokes_file(&self) -> Option<PathBuf> {
         self.config.identity_dir.as_ref().map(|d| d.join("guests-pending-revokes.json"))
     }
@@ -1143,6 +1148,18 @@ impl Guests {
         let state = self.inner.state.lock();
         let p = state.invites.iter().find(|i| i.key == key)?.guest.as_ref()?.peer.as_ref()?;
         p.state.connected.load(Ordering::Relaxed).then(|| *p.state.stats.lock())
+    }
+
+    /// The last `most` calls from the local log of routes, newest last (each a JSON object: `at`,
+    /// `ended`, `guest`, `outcome` connected or failed, `why`, `connectMs`, `route` local, direct,
+    /// router or relayed, `routerPort`, `relayOnly`, `rttMs`, `codec`). Kept on this computer only,
+    /// so a host sees their own success rate.
+    pub fn route_log(&self, most: usize) -> Vec<serde_json::Value> {
+        let Some(text) = self.inner.route_log_file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+            return Vec::new();
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(most)..].iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 
     pub fn status(&self, key: &str) -> Option<Status> {

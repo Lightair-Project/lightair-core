@@ -486,6 +486,7 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
                 events: None,
                 udp_port: if port == 0 { 0 } else { port.saturating_add(1 + slot as u16) },
                 router: inner.router(),
+                log: inner.route_log_file(),
                 changed: Arc::new(move || {
                     if let Some(i) = weak.upgrade() {
                         mark_connected(&i, &k);
