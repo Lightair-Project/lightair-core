@@ -21,6 +21,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 time = "0.3"
 httparse = "1"
+# WebSockets (MIT or Apache-2.0): the guest's signalling socket here, and the Mac's to lightair.app
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+# SHA-256 (pieces' checksums, invite ids), ECDSA P-256 (the Mac's key for lightair.app) and
+# HMAC (pre-signed storage addresses): ring, already under rustls
+ring = "0.17"
 # link secrets from the system's random source
 getrandom = "0.3"
 base64 = "0.22"

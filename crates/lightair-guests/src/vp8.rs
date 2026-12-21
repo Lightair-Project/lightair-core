@@ -107,3 +107,13 @@ pub(crate) fn decoder(key: String, sink: Arc<dyn Sink>) -> Option<std::sync::mps
 pub(crate) fn is_keyframe(frame: &[u8]) -> bool {
     frame.first().is_some_and(|b| b & 1 == 0)
 }
+
+/// A VP8 keyframe's size (its header: a start code, then 14-bit width and height).
+pub(crate) fn size(frame: &[u8]) -> Option<(u32, u32)> {
+    if !is_keyframe(frame) || frame.len() < 10 || frame[3..6] != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let w = u16::from_le_bytes([frame[6], frame[7]]) & 0x3fff;
+    let h = u16::from_le_bytes([frame[8], frame[9]]) & 0x3fff;
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}

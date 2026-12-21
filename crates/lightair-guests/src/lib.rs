@@ -18,6 +18,7 @@
 //!
 //! What comes in goes to the app's [`Sink`], by the key the app gave the invite (a source's id).
 
+mod channel;
 mod http;
 mod net;
 mod netcheck;
@@ -26,12 +27,20 @@ mod opus;
 mod peer;
 mod portmap;
 mod server;
+mod signal;
+mod sps;
+mod storage;
 mod stun;
 mod tls;
+mod upload;
 mod vp8;
+mod ws;
 
 pub use netcheck::{Nat, NetworkCheck};
 pub use portmap::{Protocol, Router};
+pub use peer::{CallStats, IceServer};
+pub use signal::{Echo, EchoBy, PageReport};
+pub use upload::{UploadMode, UploadView};
 pub use vp8::Picture;
 
 use std::collections::HashSet;
@@ -51,6 +60,8 @@ pub const DEFAULT_PORT: u16 = 4470;
 pub const MOST_GUESTS: usize = 8;
 /// How long a link works unless it's revoked first.
 pub const LINK_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+/// A reusable link's "until revoked" (as an `Instant`, a long way off).
+const NO_END: Duration = Duration::from_secs(400 * 24 * 3600);
 /// Public STUN servers, for a guest outside this network to find the way in.
 pub const STUN: &[&str] = &["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"];
 /// The longest name a guest can give.
@@ -125,6 +136,44 @@ impl Microphone {
     }
 }
 
+/// The invite's preset: what the guest's page sends live and records (the guests protocol §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Preset {
+    #[default]
+    Podcast,
+    Interview,
+    Music,
+    Screen,
+    Voice,
+    Max,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 6] =
+        [Preset::Podcast, Preset::Interview, Preset::Music, Preset::Screen, Preset::Voice, Preset::Max];
+
+    /// How it's named in the protocol and stored ("podcast", "interview", …).
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Podcast => "podcast",
+            Preset::Interview => "interview",
+            Preset::Music => "music",
+            Preset::Screen => "screen",
+            Preset::Voice => "voice",
+            Preset::Max => "max",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Preset {
+        Preset::ALL.into_iter().find(|p| p.label() == s).unwrap_or_default()
+    }
+
+    /// Echo cancellation at the start: on, but for Music and Max quality.
+    pub fn echo_cancellation(self) -> bool {
+        !matches!(self, Preset::Music | Preset::Max)
+    }
+}
+
 /// What the host sets for an invite.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InviteSettings {
@@ -132,6 +181,26 @@ pub struct InviteSettings {
     pub label: String,
     pub camera: Camera,
     pub microphone: Microphone,
+    pub preset: Preset,
+    /// Hide my address: the call only through the host's relay (when one is set).
+    pub hide_address: bool,
+    /// A reusable per-person link: valid until revoked, not for [`LINK_LIFETIME`].
+    pub reusable: bool,
+}
+
+/// The host's remote controls for a guest (each `None` leaves that as it is).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Controls {
+    pub mic: Option<bool>,
+    pub camera: Option<bool>,
+    /// The live call's picture height (240–2160), rate (5–60) and bitrate (100–20000 kbit/s);
+    /// never the guest's own recording.
+    pub height: Option<u32>,
+    pub fps: Option<u32>,
+    pub max_kbps: Option<u32>,
+    /// A camera or microphone of theirs, by the id their page reported.
+    pub camera_id: Option<String>,
+    pub mic_id: Option<String>,
 }
 
 /// Where a guest is.
@@ -300,6 +369,9 @@ pub(crate) struct Guest {
     pub peer: Option<peer::Handle>,
     pub ever_connected: bool,
     pub offers: Vec<Instant>,
+    /// The guests protocol's side of the connection (`None`: the same-network page's old
+    /// exchange).
+    pub proto: Option<signal::Session>,
 }
 
 pub(crate) struct Invite {
@@ -316,6 +388,11 @@ pub(crate) struct Invite {
     pub refused: u32,
     pub knocks: Vec<Instant>,
     pub locked_until: Option<Instant>,
+    /// Echo cancellation on the guest's side, synced with their page.
+    pub echo: signal::Echo,
+    pub upload_mode: UploadMode,
+    /// Whether the host has the guest on air (the page says so).
+    pub on_air: bool,
 }
 
 impl Invite {
@@ -374,6 +451,12 @@ pub(crate) struct Inner {
     pub network: Mutex<NetworkCheck>,
     /// The ports open on the router for guests' connections.
     pub ports: Arc<portmap::Mapper>,
+    /// Guests' recordings arriving, and the Mac's download shared between them.
+    pub uploads: Mutex<upload::Uploads>,
+    /// The host's storage for guests' recordings, if set.
+    pub storage: Mutex<Option<storage::Storage>>,
+    /// Guest connections that came through the same-network server's socket: (key, gid).
+    pub local_gids: Mutex<Vec<(String, String)>>,
     network_watched: AtomicBool,
     network_stop: Arc<AtomicBool>,
 }
@@ -442,11 +525,29 @@ impl Inner {
         });
     }
 
-    /// The network changed: the router's ports closed (it may be another router) and the
-    /// network checked again.
+    /// The network changed: the router's ports closed (it may be another router), the network
+    /// checked again and every connected guest's page asked for an ICE restart (new candidates
+    /// from this computer's addresses now; the router's port opened again as it answers).
     fn network_changed(self: &Arc<Self>) {
         self.ports.close_all();
         self.check_network();
+        signal::restart_all(self);
+    }
+
+    /// TURN logins for one call from the host's relay, if one is set.
+    pub fn relay_logins(&self) -> Vec<peer::IceServer> {
+        Vec::new()
+    }
+
+    /// Whether the host has a relay set.
+    pub fn relay_configured(&self) -> bool {
+        false
+    }
+
+    /// The host's storage's origin (`https://host`), when guests' recordings go there: the page
+    /// may connect to it.
+    pub fn upload_origin(&self) -> Option<String> {
+        None
     }
 
     /// The router to open guests' ports on, if the last check found one that answers.
@@ -467,7 +568,9 @@ impl Inner {
                 ended.push(inv.key.clone());
                 return false;
             }
-            if let Some(g) = &inv.guest {
+            if let Some(g) = &inv.guest
+                && g.proto.is_none()
+            {
                 let quiet = now.duration_since(g.seen);
                 let peer_ended = g.peer.as_ref().is_some_and(|p| p.state.ended.load(Ordering::Relaxed));
                 let peer_up = g.peer.as_ref().is_some_and(|p| p.state.connected.load(Ordering::Relaxed));
@@ -492,6 +595,8 @@ impl Inner {
         for k in ended.iter().chain(&changed) {
             self.sink.changed(k);
         }
+        channel::tick(self);
+        upload::share(self);
     }
 }
 
@@ -520,6 +625,9 @@ impl Guests {
                 epoch: Instant::now(),
                 network: Mutex::new(NetworkCheck::default()),
                 ports: Arc::new(portmap::Mapper::default()),
+                uploads: Mutex::new(upload::Uploads::default()),
+                storage: Mutex::new(None),
+                local_gids: Mutex::new(Vec::new()),
                 network_watched: AtomicBool::new(false),
                 network_stop: Arc::new(AtomicBool::new(false)),
             }),
@@ -554,17 +662,22 @@ impl Guests {
                 server::start(self.inner.clone()).map_err(|e| format!("The guest server didn't start: {e}"))?;
             state.server = Some(running);
         }
+        let echo = signal::Echo::from_preset(settings.preset);
+        let lifetime = if settings.reusable { NO_END } else { LINK_LIFETIME };
         let invite = Invite {
             key: key.to_string(),
             token: secret(),
             settings: InviteSettings { label: clean_name(&settings.label), ..settings },
-            expires: Instant::now() + LINK_LIFETIME,
+            expires: Instant::now() + lifetime,
             slot,
             guest: None,
             left: false,
             refused: 0,
             knocks: Vec::new(),
             locked_until: None,
+            echo,
+            upload_mode: UploadMode::Auto,
+            on_air: false,
         };
         match had {
             Some(i) => state.invites[i] = invite,
@@ -580,7 +693,13 @@ impl Guests {
     pub fn update(&self, key: &str, settings: InviteSettings) {
         let mut state = self.inner.state.lock();
         if let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) {
+            let preset_changed = inv.settings.preset != settings.preset;
             inv.settings = InviteSettings { label: clean_name(&settings.label), ..settings };
+            if preset_changed {
+                let preset = inv.settings.preset;
+                drop(state);
+                channel::send(&self.inner, key, &serde_json::json!({"t": "preset", "preset": preset.label()}));
+            }
         }
     }
 
@@ -609,6 +728,7 @@ impl Guests {
 
     /// Stops `key`'s link: it gets a bare 404 from now on, and a guest on it is let go.
     pub fn revoke(&self, key: &str) {
+        signal::revoked(&self.inner, key);
         let mut state = self.inner.state.lock();
         let before = state.invites.len();
         state.invites.retain(|i| i.key != key);
@@ -631,6 +751,11 @@ impl Guests {
 
     /// Lets the guest waiting in `key`'s lobby in.
     pub fn admit(&self, key: &str) {
+        if self.is_v2(key) {
+            signal::admit(&self.inner, key);
+            self.inner.sink.changed(key);
+            return;
+        }
         let mut state = self.inner.state.lock();
         if let Some(g) = state.invites.iter_mut().find(|i| i.key == key).and_then(|i| i.guest.as_mut()) {
             g.admitted = true;
@@ -642,6 +767,9 @@ impl Guests {
 
     /// Turns the guest in `key`'s lobby away (their page says so; the link still works).
     pub fn decline(&self, key: &str) {
+        if self.is_v2(key) {
+            signal::decline(&self.inner, key);
+        }
         let mut state = self.inner.state.lock();
         if let Some(inv) = state.invites.iter_mut().find(|i| i.key == key)
             && let Some(g) = inv.guest.as_mut()
@@ -652,6 +780,139 @@ impl Guests {
         }
         drop(state);
         self.inner.sink.changed(key);
+    }
+
+    fn is_v2(&self, key: &str) -> bool {
+        let state = self.inner.state.lock();
+        state.invites.iter().find(|i| i.key == key).and_then(|i| i.guest.as_ref()).is_some_and(|g| g.proto.is_some())
+    }
+
+    /// Sends `key`'s guest out of the call (their page says so); the link stays valid, so they
+    /// can come back through it.
+    pub fn remove(&self, key: &str) {
+        signal::remove(&self.inner, key);
+        self.inner.sink.changed(key);
+    }
+
+    /// Echo cancellation on `key`'s guest's side, and who set it last.
+    pub fn echo(&self, key: &str) -> Option<Echo> {
+        self.inner.state.lock().invites.iter().find(|i| i.key == key).map(|i| i.echo)
+    }
+
+    /// The host turns echo cancellation on `key`'s guest's side on or off (synced to their page;
+    /// it says "Turned on by the host").
+    pub fn set_echo(&self, key: &str, on: bool) {
+        {
+            let mut state = self.inner.state.lock();
+            let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) else { return };
+            inv.echo = Echo { on, by: EchoBy::Host, seq: inv.echo.seq + 1 };
+        }
+        channel::send_echo(&self.inner, key);
+        self.inner.sink.changed(key);
+    }
+
+    /// The host's remote controls for `key`'s guest (§6.3 `set`): whatever is `Some` is applied
+    /// on their page at once. Whether they're connected to take it.
+    pub fn control(&self, key: &str, c: &Controls) -> bool {
+        let mut m = serde_json::json!({"t": "set"});
+        if let Some(v) = c.mic {
+            m["mic"] = v.into();
+        }
+        if let Some(v) = c.camera {
+            m["camera"] = v.into();
+        }
+        if let Some(v) = c.height {
+            m["height"] = v.clamp(240, 2160).into();
+        }
+        if let Some(v) = c.fps {
+            m["fps"] = v.clamp(5, 60).into();
+        }
+        if let Some(v) = c.max_kbps {
+            m["maxKbps"] = v.clamp(100, 20_000).into();
+        }
+        if let Some(v) = &c.camera_id {
+            m["cameraId"] = v.chars().take(256).collect::<String>().into();
+        }
+        if let Some(v) = &c.mic_id {
+            m["micId"] = v.chars().take(256).collect::<String>().into();
+        }
+        channel::send(&self.inner, key, &m)
+    }
+
+    /// The host talks to `key`'s guest alone (their page says so; the app mixes the talk into
+    /// their return).
+    pub fn talkback(&self, key: &str, on: bool) -> bool {
+        channel::send(&self.inner, key, &serde_json::json!({"t": "talkback", "on": on}))
+    }
+
+    /// Whether `key`'s guest is on air (their page says "You're on air").
+    pub fn set_on_air(&self, key: &str, on: bool) {
+        {
+            let mut state = self.inner.state.lock();
+            let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) else { return };
+            if inv.on_air == on {
+                return;
+            }
+            inv.on_air = on;
+        }
+        channel::send(&self.inner, key, &serde_json::json!({"t": "program", "onAir": on}));
+    }
+
+    /// When `key`'s guest's recording uploads (Auto, during or after the call).
+    pub fn set_upload_mode(&self, key: &str, mode: UploadMode) {
+        {
+            let mut state = self.inner.state.lock();
+            let Some(inv) = state.invites.iter_mut().find(|i| i.key == key) else { return };
+            inv.upload_mode = mode;
+        }
+        let dest = self.inner.upload_dest();
+        channel::send(&self.inner, key, &serde_json::json!({"t": "upload-policy", "mode": mode.label(), "dest": dest}));
+    }
+
+    /// A recording starts: every connected guest's page records its own camera and microphone
+    /// (and guests who join later start too). Their pieces are written under `folder` (the
+    /// recording's own folder: `guests/<key>/`), never anywhere a page names. `rec` is its id
+    /// (1–32 letters, digits, `-` or `_`); `raw` for a raw recording.
+    pub fn start_recording(&self, rec: &str, raw: bool, folder: &std::path::Path) -> Result<(), String> {
+        self.inner.recording(rec, if raw { "raw" } else { "recording" }, folder, true)
+    }
+
+    /// A recording guests recorded for earlier (Lightair restarted): its pieces still coming are
+    /// taken into `folder` again.
+    pub fn expect_recording(&self, rec: &str, raw: bool, folder: &std::path::Path) -> Result<(), String> {
+        self.inner.recording(rec, if raw { "raw" } else { "recording" }, folder, false)
+    }
+
+    /// The recording stops on every guest's page (their last pieces follow).
+    pub fn stop_recording(&self, rec: &str) {
+        self.inner.stop_recording(rec);
+    }
+
+    /// The show is over: guests' calls stop, their connections stay for the uploads.
+    pub fn show_ended(&self) {
+        for key in self.inner.connected_keys() {
+            channel::send(&self.inner, &key, &serde_json::json!({"t": "show-ended"}));
+        }
+    }
+
+    /// `key`'s guest's upload, for the host's view (sending, paused, after the show, here).
+    pub fn upload(&self, key: &str) -> Option<UploadView> {
+        self.inner.upload_view(key)
+    }
+
+    /// What `key`'s guest's page reports: their device, CPU and battery, what they send, too
+    /// loud, their recording's state.
+    pub fn report(&self, key: &str) -> Option<PageReport> {
+        let state = self.inner.state.lock();
+        Some(state.invites.iter().find(|i| i.key == key)?.guest.as_ref()?.proto.as_ref()?.page.clone())
+    }
+
+    /// `key`'s guest's call as this computer measures it: what comes in, loss, the picture's
+    /// size and rate, the round trip and the route.
+    pub fn stats(&self, key: &str) -> Option<CallStats> {
+        let state = self.inner.state.lock();
+        let p = state.invites.iter().find(|i| i.key == key)?.guest.as_ref()?.peer.as_ref()?;
+        p.state.connected.load(Ordering::Relaxed).then(|| *p.state.stats.lock())
     }
 
     pub fn status(&self, key: &str) -> Option<Status> {

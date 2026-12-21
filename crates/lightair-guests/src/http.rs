@@ -104,9 +104,28 @@ pub(crate) fn read_request(stream: &mut impl Read) -> Result<Request, Bad> {
 /// Headers every answer carries: nothing cached, framed or sniffed, no referrer sent on.
 const SAFE: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n";
 
-/// The page's own rules: only its own script, style and connections, the camera and microphone
-/// for this page alone.
-pub(crate) const PAGE_POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob: mediastream:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nPermissions-Policy: camera=(self), microphone=(self), geolocation=(), payment=(), usb=()\r\n";
+/// The page's own rules (the guests protocol §7): only its own script, style and connections
+/// (its socket on this server, and the host's storage when guests' recordings go there), the
+/// camera and microphone for this page alone.
+pub(crate) fn page_policy(host: Option<&str>, upload_origin: Option<&str>) -> String {
+    // the Host the page was asked for, if it's a plain host[:port]
+    let host = host.filter(|h| {
+        !h.is_empty() && h.len() <= 255 && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    });
+    let mut connect = "'self'".to_string();
+    if let Some(h) = host {
+        connect.push_str(&format!(" wss://{h}"));
+    }
+    if let Some(o) = upload_origin {
+        connect.push(' ');
+        connect.push_str(o);
+    }
+    format!(
+        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; connect-src {connect}; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+         Permissions-Policy: camera=(self), microphone=(self), display-capture=(self), speaker-selection=(self), screen-wake-lock=(self), compute-pressure=(self), geolocation=(), payment=(), usb=()\r\n\
+         X-Robots-Tag: noindex, nofollow\r\n"
+    )
+}
 
 /// Writes an answer. `extra` is more header lines, each ending in CRLF.
 pub(crate) fn respond(

@@ -216,6 +216,7 @@ fn serve(tcp: TcpStream, peer: SocketAddr, tls: &Arc<rustls::ServerConfig>, inne
     if tcp.set_read_timeout(Some(IDLE)).is_err() || tcp.set_write_timeout(Some(IDLE)).is_err() {
         return;
     }
+    let Ok(socket) = tcp.try_clone() else { return };
     let Ok(conn) = rustls::ServerConnection::new(tls.clone()) else { return };
     let mut stream: Tls = rustls::StreamOwned::new(conn, tcp);
     for _ in 0..10_000 {
@@ -227,6 +228,21 @@ fn serve(tcp: TcpStream, peer: SocketAddr, tls: &Arc<rustls::ServerConfig>, inne
                 return;
             }
         };
+        if crate::ws::wanted(&req) {
+            // the guest's signalling socket (the guests protocol §3)
+            match socket_invite(&req, peer.ip(), inner) {
+                Some(key) => {
+                    let timeout = |d: Option<Duration>| {
+                        let _ = socket.set_read_timeout(d);
+                    };
+                    crate::ws::serve(&mut stream, &req, peer.ip(), inner, key, &timeout);
+                }
+                None => {
+                    let _ = http::respond(&mut stream, 404, "", b"", "", false);
+                }
+            }
+            break;
+        }
         let keep = req.keep_alive();
         let answer = route(&req, peer.ip(), inner);
         let ok = http::respond(&mut stream, answer.status, answer.kind, &answer.body, &answer.extra, keep).is_ok();
@@ -237,6 +253,34 @@ fn serve(tcp: TcpStream, peer: SocketAddr, tls: &Arc<rustls::ServerConfig>, inne
     let _ = stream.flush();
     stream.conn.send_close_notify();
     let _ = stream.flush();
+}
+
+/// The invite whose guest socket (`/join/<secret>/ws`) `req` asks for, under the same limits as
+/// every request; `None` (a bare 404) for anything else.
+fn socket_invite(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Option<String> {
+    let now = Instant::now();
+    {
+        let mut limits = inner.limits.lock();
+        if limits.shut_out(ip, now) || !limits.any(ip, now) || !limits.open(ip, now) {
+            return None;
+        }
+    }
+    let path = req.path.split(['?', '#']).next().unwrap_or("");
+    let token = path.strip_prefix("/join/").and_then(|p| p.strip_suffix("/ws")).and_then(unb64::<24>);
+    let found = token.and_then(|token| {
+        let state = inner.state.lock();
+        let mut found = None;
+        for inv in &state.invites {
+            if same(&inv.token, &token) & (inv.expires > now) {
+                found = Some(inv.key.clone());
+            }
+        }
+        found
+    });
+    if found.is_none() {
+        inner.limits.lock().miss(ip, now);
+    }
+    found
 }
 
 struct Answer {
@@ -305,7 +349,7 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
             status: 200,
             kind: "text/html; charset=utf-8",
             body: PAGE.as_bytes().to_vec(),
-            extra: http::PAGE_POLICY.to_string(),
+            extra: http::page_policy(req.header("host"), inner.upload_origin().as_deref()),
         },
         ("GET", "page.css") => {
             Answer { status: 200, kind: "text/css; charset=utf-8", body: CSS.as_bytes().to_vec(), extra: String::new() }
@@ -379,6 +423,7 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
                         peer: None,
                         ever_connected: false,
                         offers: Vec::new(),
+                        proto: None,
                     });
                     inv.left = false;
                     drop(state);
@@ -436,7 +481,9 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
             let ctx = peer::Context {
                 key: key.clone(),
                 sink: inner.sink.clone(),
-                ice: inner.config.ice.clone(),
+                ice: inner.config.ice.iter().map(|u| peer::IceServer::stun(u)).collect(),
+                relay_only: false,
+                events: None,
                 udp_port: if port == 0 { 0 } else { port.saturating_add(1 + slot as u16) },
                 router: inner.router(),
                 changed: Arc::new(move || {
@@ -501,7 +548,7 @@ fn route(req: &Request, ip: IpAddr, inner: &Arc<Inner>) -> Answer {
 }
 
 /// A guest whose connection came up has been connected (so a drop reads as reconnecting).
-fn mark_connected(inner: &Inner, key: &str) {
+pub(crate) fn mark_connected(inner: &Inner, key: &str) {
     let mut state = inner.state.lock();
     if let Some(g) = state.invites.iter_mut().find(|i| i.key == key).and_then(|i| i.guest.as_mut())
         && g.peer.as_ref().is_some_and(|p| p.state.connected.load(Ordering::Relaxed))
