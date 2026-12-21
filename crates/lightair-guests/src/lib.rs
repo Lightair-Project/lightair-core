@@ -1135,6 +1135,13 @@ impl Guests {
         self.inner.upload_view(key)
     }
 
+    /// This Mac's download as guests' uploads share it: what they send now and what they may
+    /// use together (kbit/s; the calls come first, so this grows while every call is clean and
+    /// halves when one struggles). `None` before any upload.
+    pub fn upload_budget(&self) -> Option<(u32, u32)> {
+        self.inner.upload_budget()
+    }
+
     /// What `key`'s guest's page reports: their device, CPU and battery, what they send, too
     /// loud, their recording's state.
     pub fn report(&self, key: &str) -> Option<PageReport> {

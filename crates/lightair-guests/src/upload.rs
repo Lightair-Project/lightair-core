@@ -232,6 +232,12 @@ impl Inner {
         if self.storage.lock().is_some() { "storage" } else { "mac" }
     }
 
+    /// What guests' uploads send now (as granted) and may use together, once any has started.
+    pub(crate) fn upload_budget(&self) -> Option<(u32, u32)> {
+        let u = self.uploads.lock();
+        (u.budget > 0).then(|| (u.granted.values().sum::<u32>().min(u.budget), u.budget))
+    }
+
     /// `key`'s guest's upload, for the host's view.
     pub(crate) fn upload_view(&self, key: &str) -> Option<UploadView> {
         let page = {
