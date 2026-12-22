@@ -889,6 +889,54 @@ impl SequenceRenderer {
     /// The picture of one clip at timeline time `t` (held at its edge frame outside it):
     /// its pixels, its size, and whether it's premultiplied (made pictures).
     fn picture(&mut self, clip: &Clip, t: u64) -> Option<(Picture, (u32, u32), bool)> {
+        // Face blur on it (its own or its track's): nothing past here ever has its faces as they
+        // are, whatever it's drawn with or through
+        let Some(hide) = self.hide_of(clip, t) else { return self.plain_picture(clip, t, None) };
+        let (picture, size, premultiplied) = self.plain_picture(clip, t, Some(&hide))?;
+        // (a take's screen: hidden before its look was drawn round it)
+        if media_of(&self.media, clip.media).is_some_and(|m| m.studio_take.is_some()) {
+            return Some((picture, size, premultiplied));
+        }
+        let full = media_of(&self.media, clip.media).map_or(size.0, |m| m.width.max(1));
+        let from = self.compositor.as_texture(&picture, size)?;
+        let scale = (from.width() as f32 / full.max(1) as f32).min(1.0);
+        let hidden = crate::face_blur::hidden(&from, &hide, scale).ok()?;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Picture::Buffer(b) = &picture {
+            self.compositor.keep_until_drawn(b.clone());
+        }
+        Some((Picture::Texture(hidden), size, premultiplied))
+    }
+
+    /// What Face blur hides of clip `clip`'s picture at `t` (`None`: it has none on).
+    fn hide_of(&self, clip: &Clip, t: u64) -> Option<crate::face_blur::Hide> {
+        if clip.content.is_some() {
+            return None;
+        }
+        let own = clip.effects_at(t);
+        let on = match crate::face_blur::on(&own) {
+            Some(e) => e.clone(),
+            None => {
+                let (i, _) = self.seq.find(clip.id)?;
+                crate::face_blur::on(&self.seq.tracks[i].effects)?.clone()
+            }
+        };
+        let media = media_of(&self.media, clip.media).filter(|_| clip.compound.is_none());
+        let source = match clip.angle {
+            Some(_) => crate::multicam::picture_source(self.seq(), clip, t)?,
+            None => clip.source_held(t),
+        };
+        Some(crate::face_blur::hide(&on, media, source))
+    }
+
+    /// Clip `clip`'s picture at `t` as recorded (`hide`: what's hidden of a take's screen, which
+    /// comes with its look drawn round it).
+    fn plain_picture(
+        &mut self,
+        clip: &Clip,
+        t: u64,
+        hide: Option<&crate::face_blur::Hide>,
+    ) -> Option<(Picture, (u32, u32), bool)> {
         if let Some(content) = clip.content_at(t) {
             let r = match (&content, clip.active_word(t)) {
                 (Content::Text(style), Some(a)) => self.made.get_highlighted(style, &clip.highlight, a),
@@ -937,7 +985,7 @@ impl SequenceRenderer {
                 self.takes.insert(media.id, (r, proxy));
             }
             let fps = self.fps;
-            let frame = self.takes.get_mut(&media.id)?.0.source_frame(s, fps)?;
+            let frame = self.takes.get_mut(&media.id)?.0.source_frame_hiding(s, fps, hide)?;
             return Some((Picture::Rgba(frame), self.out, false));
         }
         if media.kind == MediaKind::Image {
@@ -3004,6 +3052,12 @@ impl SequenceRenderer {
         let end = to_ms.min(self.seq.duration_ms());
         let start = from_ms.min(end);
         crate::sound::prepare(self.seq())?;
+        // the faces to hide found first
+        let mut progress = progress;
+        crate::face_blur::prepare(self.seq(), || progress(0.0)).map_err(|e| match e.is_empty() {
+            true => MediaError::Failed("stopped".into()),
+            false => MediaError::Failed(format!("{e} Switch Face blur off on it to export its faces as they are.")),
+        })?;
         let settings = &settings.migrated();
         let cues =
             if settings.subtitles.is_off() { Vec::new() } else { crate::subtitles::cues(&self.seq, (start, end)) };

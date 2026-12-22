@@ -108,8 +108,13 @@ pub fn boxes(rgba: &[u8], width: usize, height: usize, find: Find) -> Vec<[f32; 
 /// (x, y, width, height) each, 0..1 from its top left. Also the live Face blur's finder
 /// (`lightair-host`'s `vision::faces`), on the small copy its filters make.
 pub fn boxes_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, find: Find) -> Vec<[f32; 4]> {
+    find_bgra(bgra, width, height, stride, find).unwrap_or_default()
+}
+
+/// [`boxes_bgra`], or `None` when Vision couldn't look (none found is an empty list).
+pub fn find_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, find: Find) -> Option<Vec<[f32; 4]>> {
     if width == 0 || height == 0 || stride < width * 4 || bgra.len() < stride * height {
-        return Vec::new();
+        return None;
     }
     let class = match find {
         Find::Faces => c"VNDetectFaceRectanglesRequest",
@@ -122,7 +127,7 @@ pub fn boxes_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, f
         AnyClass::get(c"NSArray"),
         AnyClass::get(c"NSDictionary"),
     ) else {
-        return Vec::new();
+        return None;
     };
     let mut pb: *mut CVBuffer = std::ptr::null_mut();
     let made = unsafe {
@@ -140,8 +145,9 @@ pub fn boxes_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, f
         )
     };
     if made != 0 || pb.is_null() {
-        return Vec::new();
+        return None;
     }
+    let mut looked = false;
     let mut out = autoreleasepool(|_| unsafe {
         let request: *mut AnyObject = msg_send![request_class, new];
         let options: *mut AnyObject = msg_send![dict_class, dictionary];
@@ -152,6 +158,7 @@ pub fn boxes_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, f
             let requests: *mut AnyObject = msg_send![array_class, arrayWithObject: request];
             let mut error: *mut AnyObject = std::ptr::null_mut();
             let ok: bool = msg_send![handler, performRequests: requests, error: &mut error];
+            looked = ok;
             if ok {
                 let results: *mut AnyObject = msg_send![request, results];
                 let n: usize = if results.is_null() { 0 } else { msg_send![results, count] };
@@ -161,7 +168,7 @@ pub fn boxes_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, f
                     let (x, w, h) = (r.origin.x as f32, r.size.width as f32, r.size.height as f32);
                     found.push([x, 1.0 - r.origin.y as f32 - h, w, h]);
                 };
-                for i in 0..n.min(16) {
+                for i in 0..n.min(if find == Find::Faces { 64 } else { 16 }) {
                     let obs: *mut AnyObject = msg_send![results, objectAtIndex: i];
                     if find == Find::Salient {
                         let objects: *mut AnyObject = msg_send![obs, salientObjects];
@@ -186,7 +193,7 @@ pub fn boxes_bgra(bgra: &mut [u8], width: usize, height: usize, stride: usize, f
     });
     unsafe { CVPixelBufferRelease(pb) };
     out.sort_by(|a, b| (b[2] * b[3]).total_cmp(&(a[2] * a[3])));
-    out
+    looked.then_some(out)
 }
 
 /// kCVPixelFormatType_OneComponent8.

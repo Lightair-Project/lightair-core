@@ -41,6 +41,7 @@ pub mod keys;
 pub mod loudness;
 pub mod loupe_glass;
 pub mod mask;
+pub mod face_blur;
 pub mod feeds;
 pub mod looks;
 pub mod matte;

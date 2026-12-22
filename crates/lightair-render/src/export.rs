@@ -245,11 +245,26 @@ impl Renderer {
     /// The frame at source time `s` (no cuts: a studio_take as a clip in a sequence), reading the
     /// screen in time order.
     pub fn source_frame(&mut self, s: u64, fps: f64) -> Option<Vec<u8>> {
+        self.source_frame_hiding(s, fps, None)
+    }
+
+    /// [`Renderer::source_frame`] with what `hide` says hidden on the screen before its look is
+    /// drawn round it (nothing when it can't be).
+    pub(crate) fn source_frame_hiding(
+        &mut self,
+        s: u64,
+        fps: f64,
+        hide: Option<&crate::face_blur::Hide>,
+    ) -> Option<Vec<u8>> {
         self.fps = fps;
         if self.stream.is_none() {
             self.stream = Some(crate::media::Stream::new(&self.source.video, self.decode_size, fps));
         }
-        let screen = self.stream.as_mut()?.frame(s)?.to_vec();
+        let mut screen = self.stream.as_mut()?.frame(s)?.to_vec();
+        if let Some(hide) = hide {
+            let scale = self.decode_size.0 as f32 / self.probe.width.max(1) as f32;
+            screen = crate::face_blur::hidden_bytes(&screen, self.decode_size, hide, scale.min(1.0)).ok()?;
+        }
         Some(self.compose(&screen, s))
     }
 

@@ -44,6 +44,11 @@ pub fn is_slot(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == EXTENSION)
 }
 
+/// The video slot `path` is in.
+pub(crate) fn sheet_of(path: &Path) -> Option<PathBuf> {
+    read(path).ok().map(|(_, sheet)| sheet)
+}
+
 /// The slot `path` is and its sheet's file.
 fn read(path: &Path) -> Result<(Slot, PathBuf), MediaError> {
     let bad = || MediaError::Unreadable(path.to_path_buf());

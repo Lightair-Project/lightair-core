@@ -1347,7 +1347,12 @@ impl Compositor {
         Ok(c)
     }
 
-    fn texture_of(device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], size: (u32, u32)) -> wgpu::Texture {
+    pub(crate) fn texture_of(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        size: (u32, u32),
+    ) -> wgpu::Texture {
         let t = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -1601,6 +1606,33 @@ impl Compositor {
 
     pub fn has_scopes(&self) -> bool {
         self.scopes.is_some()
+    }
+
+    /// Keeps the decoder's memory `b` until the GPU has done what it was given so far.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(crate) fn keep_until_drawn(&self, b: crate::texture::PixelBuffer) {
+        self.queue.on_submitted_work_done(move || drop(b));
+    }
+
+    /// `picture` (`size` pixels) as a texture this compositor draws as it would the picture itself.
+    pub(crate) fn as_texture(&self, picture: &crate::media::Picture, size: (u32, u32)) -> Option<wgpu::Texture> {
+        use crate::media::Picture;
+        match picture {
+            Picture::Texture(t) => Some(t.clone()),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Picture::Buffer(b) => {
+                let hdr = self
+                    .extended
+                    .then_some(crate::convert::HdrTarget { white_nits: self.hdr_levels.0, peak_nits: self.hdr_levels.1 });
+                let format = wgpu::TextureFormat::Rgba16Float;
+                let t = match b.is_direct() {
+                    true => b.texture(&self.device),
+                    false => b.converted_for(&self.device, &self.queue, format, None, hdr),
+                };
+                t.or_else(|| Some(Self::texture_of(&self.device, &self.queue, &b.rgba()?, size)))
+            }
+            Picture::Rgba(b) => Some(Self::texture_of(&self.device, &self.queue, b, size)),
+        }
     }
 
     #[cfg(target_os = "macos")]

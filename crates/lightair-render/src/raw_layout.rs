@@ -212,6 +212,7 @@ fn spans(
                 fade_in_ms: s.fade_in_ms,
                 fade_out_ms: s.fade_out_ms,
                 content: s.what.as_ref().and_then(&content),
+                face_blur: None,
             }
         })
         .collect()
@@ -381,7 +382,7 @@ fn object_part(
             let size = (media.width, media.height);
             Part {
                 name: o.name.clone(),
-                spans: spans(&o.shown, start, canvas, across, content),
+                spans: crate::face_blur::over(spans(&o.shown, start, canvas, across, content), entry),
                 look: (!across).then(|| look_of(&o.look, size)),
                 media: Some(media),
                 place: if across { None } else { place },
@@ -564,6 +565,7 @@ impl SeqMut<'_> {
             clip.flip_v = look.flip_v;
             clip.radius = look.radius;
             clip.effects = part.effects.clone();
+            clip.effects.extend(span.face_blur.clone());
             clip.keyframes = keyframes(&places, len, span.fade_in_ms, span.fade_out_ms);
             ids.push(clip.id);
             track.clips.push(clip);
@@ -582,8 +584,10 @@ impl SeqMut<'_> {
 
     /// A raw recording's guests' own pictures among `clips` (their files, placed by
     /// [`crate::guests`]) put where their object was on air, when the take's timeline has it.
-    pub(crate) fn place_guest_pictures(&mut self, folder: &Path, clips: &[Id]) {
-        let Some(timeline) = Timeline::read(folder) else { return };
+    /// Their Face blur is on them as it was live. The clips that made.
+    pub(crate) fn place_guest_pictures(&mut self, folder: &Path, clips: &[Id]) -> Vec<Id> {
+        let timeline = Timeline::read(folder);
+        let mut made = Vec::new();
         for c in clips {
             let Some(key) = self
                 .clip(*c)
@@ -594,6 +598,9 @@ impl SeqMut<'_> {
             else {
                 continue;
             };
+            let cut = self.blur_guest(*c, folder, &key);
+            made.extend(cut.iter().copied());
+            let Some(timeline) = &timeline else { continue };
             let Some(o) = timeline.objects.iter().find(|o| o.source.to_string() == key) else { continue };
             let first = o.shown.first().and_then(|s| s.places.first()).map_or(o.place, |(_, p)| *p);
             let p = placement(&first, timeline.canvas);
@@ -606,7 +613,8 @@ impl SeqMut<'_> {
             };
             let look = look_of(&o.look, size);
             let (tr, crop) = self.timed_transform((fw, fh), &p, &look);
-            if let Some(cl) = self.clip_mut(*c) {
+            for id in std::iter::once(*c).chain(cut) {
+                let Some(cl) = self.clip_mut(id) else { continue };
                 cl.transform = tr;
                 cl.crop = crop;
                 cl.radius = look.radius;
@@ -614,6 +622,7 @@ impl SeqMut<'_> {
                 cl.flip_v = look.flip_v;
             }
         }
+        made
     }
 }
 

@@ -1378,6 +1378,8 @@ pub struct Span {
     pub fade_out_ms: u64,
     /// What it showed in this stretch, when it differs from the part's (text edited live).
     pub content: Option<Content>,
+    /// Its Face blur in this stretch, on or off, when its file has the picture without it.
+    pub face_blur: Option<ClipEffect>,
 }
 
 /// How a raw recording's object's picture was cut and turned: its crop (fractions of the picture
@@ -2436,6 +2438,12 @@ pub fn content_name(path: &Path) -> Option<String> {
     type Known = std::collections::HashMap<(PathBuf, u64, Option<std::time::SystemTime>), String>;
     static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
     const PIECE: u64 = 64 << 10;
+    // (an object's place in a shared video: the video's content with it, as another take's can have
+    // the same place)
+    if crate::slots::is_slot(path) {
+        let own = fnv(&std::fs::read(path).ok()?, FNV);
+        return Some(format!("{}-{own:016x}", content_name(&crate::slots::sheet_of(path)?)?));
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let meta = f.metadata().ok()?;
     let len = meta.len();
@@ -3300,10 +3308,11 @@ impl SeqMut<'_> {
             let from = start.unwrap_or(at.unwrap_or(0));
             let host = placed_all.clone();
             let pauses = take_folder.as_deref().map(lightair_store::raw_guests::pauses).unwrap_or_default();
-            let theirs = self.place_guests(guests, from, &host, &pauses);
+            let mut theirs = self.place_guests(guests, from, &host, &pauses);
             // where their object was on air
             if let Some(folder) = &take_folder {
-                self.place_guest_pictures(folder, &theirs);
+                let cut = self.place_guest_pictures(folder, &theirs);
+                theirs.extend(cut);
             }
             placed_all.extend(theirs);
         }
@@ -3443,8 +3452,9 @@ impl SeqMut<'_> {
             {
                 cl.role = Some(TakeRole::Camera);
                 cl.background = background;
-                if cl.effects.is_empty() {
-                    cl.effects = effects;
+                // (its Face blur is there already)
+                if cl.effects.iter().all(|e| e.kind == crate::face_blur::KIND) {
+                    cl.effects.splice(0..0, effects);
                 }
             }
         }
@@ -3454,7 +3464,9 @@ impl SeqMut<'_> {
     pub fn place(&mut self, media: Id, start: u64, track: Option<usize>) -> Option<Id> {
         let m = self.media(media)?.clone();
         let len = if m.kind == MediaKind::Image { 5_000 } else { m.duration_ms.max(1) };
-        let clip = Clip::new(media, start, len);
+        let mut clip = Clip::new(media, start, len);
+        // (a take's file on its own: its faces hidden as they were live)
+        clip.effects.extend(crate::face_blur::was_on(&m));
         let t = self.free_track(Sequence::kind_for(&m), track, start, start + len);
         let id = clip.id;
         self.tracks[t].clips.push(clip);
