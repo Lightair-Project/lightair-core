@@ -13,7 +13,7 @@
 //!   is drawn as one, as any compound.
 //! - **Its sound goes with it** ([`Project::settle`], after every edit): what was cut out, moved or sped
 //!   up on the scenes is on the take's sound tracks too, and on the canvas's zooms.
-//! - What wasn't a scene's stays on the canvas: the show's overlays, over them all.
+//! - What wasn't a scene's stays on the canvas: the show's overlays, over them all; they go along too.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -34,7 +34,7 @@ use crate::sequence::{
 pub struct OfScene {
     /// The same for every scene and sound of one recording put on a canvas.
     pub take: Id,
-    /// The scene it is (Live's id); none: the recording's sound.
+    /// The scene it is (Live's id); none: the recording's sound, or an overlay over its scenes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<Id>,
     /// The recording's time where the scene's own begins.
@@ -392,7 +392,9 @@ impl SeqMut<'_> {
                 }
                 // (moments left over at a switch aren't an overlay's)
                 for (a, b) in left.into_iter().filter(|(a, b)| b - a >= 500) {
-                    self.tracks[*t].clips.extend(part_of(&c, a, b).map(|p| Clip { id: Id::new(), link: None, ..p }));
+                    let scene = Some(Box::new(OfScene { take, scene: None, from_ms: 0 }));
+                    let part = part_of(&c, a, b).map(|p| Clip { id: Id::new(), link: None, scene, ..p });
+                    self.tracks[*t].clips.extend(part);
                 }
             }
         }
@@ -701,7 +703,8 @@ impl Project {
                 }
                 let moves = moves(&then, &now);
                 let theirs = |c: &Clip| c.take() == Some(take) && !c.is_scene();
-                for t in was.tracks.iter().filter(|t| t.kind == TrackKind::Audio && !t.locked) {
+                // (its sound, and an overlay of the show over its scenes)
+                for t in was.tracks.iter().filter(|t| !t.locked) {
                     let had: Vec<Clip> = t.clips.iter().filter(|c| theirs(c)).cloned().collect();
                     let Some(to) = seq.tracks.iter_mut().find(|n| n.id == t.id).filter(|_| !had.is_empty()) else {
                         continue;

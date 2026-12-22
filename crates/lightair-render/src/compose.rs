@@ -1619,7 +1619,8 @@ impl Compositor {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: self.target.format(),
+            // (its bytes as they are: what draws it decodes them itself)
+            format: self.target.format().remove_srgb_suffix(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
