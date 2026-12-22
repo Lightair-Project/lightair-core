@@ -128,10 +128,16 @@ impl SequenceRenderer {
         }
         if !s.objects {
             let (a, b) = s.clips.clone();
-            return self.across(&a, &b, (s.k, true), &s.transition, t, pics);
+            let from = pics.len();
+            self.across(&a, &b, (s.k, true), &s.transition, t, pics);
+            // (mixed as light, as on air)
+            pics[from..].iter_mut().filter(|p| p.blend.is_normal()).for_each(|p| p.linear = true);
+            return;
         }
         for o in &s.over {
-            pics.push(self.colour_over(o));
+            let mut colour = self.colour_over(o);
+            colour.linear = colour.blend.is_normal();
+            pics.push(colour);
         }
         let Some(source) = s.transition.source else { return };
         let covered = |r: usize, me: &Self| {

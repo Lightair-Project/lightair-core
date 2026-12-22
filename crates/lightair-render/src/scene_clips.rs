@@ -42,6 +42,12 @@ pub struct OfScene {
     pub from_ms: u64,
 }
 
+/// A recording's file's own name, without the recording's before it ("The show · 23 Dec, 10:00 · Mic").
+pub fn own_name(m: &Media) -> &str {
+    let last = m.name.rsplit(" · ").next().unwrap_or(&m.name);
+    if m.take_folder().is_some() && !last.trim().is_empty() { last } else { &m.name }
+}
+
 /// What a scene's object was, for a Move to find it in the next scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WasObject {
@@ -352,7 +358,7 @@ impl SeqMut<'_> {
                 _ => None,
             });
             let name = if v.name.trim().is_empty() { "Scene" } else { v.name.trim() };
-            let Some(compound) = self.push_compound(name, nested) else { return None };
+            let compound = self.push_compound(name, nested)?;
             // (from the middle of the transition in to the middle of the one out)
             let (s, e) = (a + brought / 2, b - (gone - gone / 2));
             let mut clip = Clip::new(Id::nil(), s, (e - s).max(1));
@@ -400,8 +406,15 @@ impl SeqMut<'_> {
         track.sort();
         self.tracks.insert(under.map_or(pictures.first().copied().unwrap_or(0), |t| t + 1), track);
         self.tracks.retain(|t| !t.clips.is_empty() || !theirs.contains(&t.id));
-        // the sound under them: one thing, whole
+        // the sound under them: one thing, whole, each track with its strip's name
         let link = Id::new();
+        for t in 0..self.tracks.len() {
+            let first = self.tracks[t].clips.iter().find(|c| placed.contains(&c.id)).map(|c| c.media);
+            let audio = self.tracks[t].kind == TrackKind::Audio && self.tracks[t].name.is_none();
+            if let Some(m) = first.filter(|_| audio).and_then(|m| self.media(m)) {
+                self.tracks[t].name = Some(own_name(m).to_string());
+            }
+        }
         for c in self.tracks.iter_mut().filter(|t| t.kind == TrackKind::Audio).flat_map(|t| &mut t.clips) {
             if placed.contains(&c.id) {
                 c.scene = Some(Box::new(OfScene { take, scene: None, from_ms: 0 }));

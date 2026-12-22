@@ -2251,10 +2251,12 @@ impl SequenceRenderer {
             } else {
                 Unpremultiply::No
             },
-            // (what a raw take has see-through is laid over the rest as it was on air)
             keep: sh.keep.map(|(x, y, d)| (x, y, d * k)),
+            // (what a raw take has see-through, or half there, is laid over the rest as it was on air)
             linear: sh.linear
-                || (sh.blend.is_none() && clip.blend.is_normal() && media.as_ref().is_some_and(|m| m.laid_as_light())),
+                || (sh.blend.is_none()
+                    && clip.blend.is_normal()
+                    && (media.as_ref().is_some_and(|m| m.laid_as_light()) || (clip.was.is_some() && opacity < 0.999))),
             tilt,
             adjust: false,
             curves: self.curves_of(grade.as_ref()),

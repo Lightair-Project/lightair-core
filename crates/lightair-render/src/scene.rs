@@ -283,8 +283,26 @@ impl SceneRenderer {
             // one of the shared catalogue's: both scenes drawn, then put together as it says
             TransitionKind::Look(kind) => {
                 let look = crate::transitions::look(kind, p, ease_in_out(p), w / h.max(1.0), None);
-                let fa = self.draw(&a, time_s);
-                let fb = self.draw(&b, time_s);
+                // (a reveal by brightness reads the two frames; the rest only draw them)
+                let read = look.a.luma.is_some() || look.b.luma.is_some();
+                let mut frame = |draws: &[Draw]| {
+                    let bytes = self.draw(draws, time_s);
+                    match self.compositor.kept() {
+                        Some(t) => {
+                            let bytes = if read {
+                                self.compositor.keep_on_gpu(false);
+                                let bytes = self.draw(draws, time_s);
+                                self.compositor.keep_on_gpu(true);
+                                bytes
+                            } else {
+                                Vec::new()
+                            };
+                            Whole { bytes, texture: Some(t) }
+                        }
+                        None => Whole { bytes, texture: None },
+                    }
+                };
+                let (fa, fb) = (frame(&a), frame(&b));
                 return self.look_of(&fa, &fb, &look, time_s);
             }
             TransitionKind::Scene => {
@@ -304,7 +322,7 @@ impl SceneRenderer {
     /// `look` has them: each faded, moved, grown, turned, tilted, blurred, brightened, run
     /// through effects, cut to its shape or revealed by its brightness, mixed its way; then its
     /// colours over both.
-    fn look_of(&mut self, fa: &[u8], fb: &[u8], look: &crate::transitions::Look, time_s: f32) -> Vec<u8> {
+    fn look_of(&mut self, fa: &Whole, fb: &Whole, look: &crate::transitions::Look, time_s: f32) -> Vec<u8> {
         use crate::mask::MaskImage;
         use crate::transitions::Side;
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
@@ -334,7 +352,7 @@ impl SceneRenderer {
                 }
             }
         };
-        let (ma, mb) = (mask_of(&look.a, fa), mask_of(&look.b, fb));
+        let (ma, mb) = (mask_of(&look.a, &fa.bytes), mask_of(&look.b, &fb.bytes));
         let overs: Vec<([u8; 16], Option<MaskImage>)> = look
             .over
             .iter()
@@ -691,9 +709,15 @@ fn moved(a: Vec<Draw>, b: Vec<Draw>, e: f32) -> Vec<Draw> {
 }
 
 /// The desktop's Move easing (cubic in and out).
+/// A whole scene drawn: read back, or a texture where frames stay on the GPU.
+struct Whole {
+    bytes: Vec<u8>,
+    texture: Option<wgpu::Texture>,
+}
+
 /// One side of a transition (a whole frame, `size`) as a layer, as its [`crate::transitions::Side`] has it.
 fn side_layer<'a>(
-    px: &'a [u8],
+    frame: &'a Whole,
     size: (u32, u32),
     side: &'a crate::transitions::Side,
     mask: Option<&'a crate::mask::MaskImage>,
@@ -714,7 +738,10 @@ fn side_layer<'a>(
         ((gw, gh), (0.0, 0.0, 1.0, 1.0))
     };
     Some(Layer {
-        pixels: Pixels::Rgba(px),
+        pixels: match &frame.texture {
+            Some(t) => Pixels::Texture(t),
+            None => Pixels::Rgba(&frame.bytes),
+        },
         size,
         center: (cx, cy),
         draw,

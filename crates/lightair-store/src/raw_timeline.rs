@@ -315,7 +315,7 @@ impl Timeline {
             if starts.last().is_some_and(|l| l.2 == s.at_ms) {
                 starts.pop();
             }
-            starts.push((Some(s.to), s.name.clone(), s.at_ms, Some(s).filter(|_| s.at_ms > 0)));
+            starts.push((Some(s.to), s.name.clone(), s.at_ms, (s.at_ms > 0).then_some(s)));
         }
         let next = |i: usize| starts.get(i + 1).map_or(self.duration_ms, |n| n.2);
         // (a transition the next switch cut short, or the end, lasts until then)

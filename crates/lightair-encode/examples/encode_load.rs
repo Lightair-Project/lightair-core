@@ -134,7 +134,7 @@ fn main() {
                     } else {
                         bufs.0[slot as usize % 8].clone()
                     };
-                    enc.encode(&buffer, slot as i64 * 16_666_667, slot % 120 == 0).unwrap();
+                    enc.encode(&buffer, slot as i64 * 16_666_667, slot.is_multiple_of(120)).unwrap();
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     total += ms;
                     worst = worst.max(ms);

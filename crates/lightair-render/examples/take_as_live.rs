@@ -5,13 +5,15 @@
 //! `take_as_live <take folder> <program.mp4> [stills folder]`. The take's screens and cameras are the test
 //! copies' films: a grid of white lines every 120 pixels, and the frame's number in 20 bits along the
 //! top. For every pair: the number each source shows in both, where the grid's lines are on the screens,
-//! and how far apart the pictures are in brightness.
+//! and how far apart the pictures are in brightness. With `SWITCHES` set, only how far apart they are, for
+//! each switch of scene and between them (a frame's pair is the nearest of the take's three around its
+//! moment): any take, whatever its scenes show.
 
 use std::path::Path;
 
 use lightair_render::media::{Stream, probe};
 use lightair_render::seqrender::SequenceRenderer;
-use lightair_render::sequence::{Media, MediaKind, Project, SeqRef};
+use lightair_render::sequence::{Media, MediaKind, Project};
 use lightair_store::raw_timeline::Timeline;
 use lightair_store::views::{self, Views, WHOLE};
 
@@ -93,6 +95,73 @@ fn apart(a: &[f32], b: &[f32]) -> Vec<f32> {
 /// Further than this it's another line: lines are 24 pixels apart or more.
 const TOLD: f32 = 5.0;
 
+/// How far apart the take and the program are through each switch, and between them.
+fn switches(p: &Project, timeline: &Timeline, program: &Path, stills: Option<&Path>) {
+    let (w, h) = (timeline.canvas.0 as usize, timeline.canvas.1 as usize);
+    let mut r = SequenceRenderer::new(p.first()).expect("a renderer");
+    let mut tap = Stream::new(program, timeline.canvas, 60.0);
+    let scenes = p.canvases[0].sequence.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.is_scene());
+    let windows: Vec<(u64, u64, String)> = scenes
+        .filter_map(|c| {
+            let (a, b) = c.transition?.window(c.start_ms);
+            Some((a, b, format!("{:?} {:?}", c.transition?.kind, c.transition?.direction)))
+        })
+        .collect();
+    let small = |px: &[u8]| -> Vec<u8> { (0..w * h).step_by(5).map(|n| luma(px, w, n % w, n / w) as u8).collect() };
+    let mut kept: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+    let mut sums: Vec<(u32, f64, f64, u64, [u32; 3])> = vec![Default::default(); windows.len() + 1];
+    for i in 0.. {
+        let t = i * 1000 / 60;
+        if t + 60 >= timeline.duration_ms {
+            break;
+        }
+        let Some(live) = tap.frame(t).map(|f| f.to_vec()) else { break };
+        let theirs = small(&live);
+        kept.retain(|k, _| *k + 1 >= i);
+        let mut best = (f64::MAX, 1usize);
+        for d in 0..3u64 {
+            let Some(j) = (i + d).checked_sub(1) else { continue };
+            let ours = kept.entry(j).or_insert_with(|| small(&r.frame(j * 1000 / 60)));
+            let sum: u64 = ours.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+            let e = sum as f64 / theirs.len() as f64;
+            if e < best.0 {
+                best = (e, d as usize);
+            }
+        }
+        let n = windows.iter().position(|x| x.0 <= t && t < x.1).unwrap_or(windows.len());
+        let s = &mut sums[n];
+        (s.0, s.1) = (s.0 + 1, s.1 + best.0);
+        s.4[best.1] += 1;
+        if best.0 > s.2 {
+            (s.2, s.3) = (best.0, i);
+        }
+    }
+    windows.iter().map(|x| format!("{:6} ms {:4} ms {}", x.0, x.1 - x.0, x.2)).chain(["between them".into()]).zip(&sums).for_each(
+        |(name, s)| {
+            println!(
+                "{name:44} {:5} frames, {:6.2} apart on average, {:6.2} at most (frame {}), pairs a frame before/at/after {:?}",
+                s.0,
+                s.1 / s.0.max(1) as f64,
+                s.2,
+                s.3,
+                s.4
+            )
+        },
+    );
+    // the furthest of each, live beside ours
+    let Some(dir) = stills else { return };
+    let mut worst: Vec<(usize, u64)> = sums.iter().enumerate().map(|(n, s)| (n, s.3)).collect();
+    worst.extend(windows.iter().enumerate().map(|(n, x)| (n + 100, (x.0 + x.1) / 2 * 60 / 1000)));
+    worst.sort_by_key(|w| w.1);
+    let mut tap = Stream::new(program, timeline.canvas, 60.0);
+    for (n, i) in worst {
+        let Some(live) = tap.frame(i * 1000 / 60).map(|f| f.to_vec()) else { continue };
+        let ours = r.frame(i * 1000 / 60);
+        let side: Vec<u8> = live.chunks(w * 4).zip(ours.chunks(w * 4)).flat_map(|(a, b)| [a, b].concat()).collect();
+        let _ = std::fs::write(dir.join(format!("{n:03}-{i:05}.rgba")), side);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (folder, program) = (Path::new(&args[0]), Path::new(&args[1]));
@@ -103,6 +172,9 @@ fn main() {
     let (w, h) = (size.0 as usize, size.1 as usize);
     let mut p = Project::new("As live", size, 60);
     p.first_mut().add_parts(Media::studio_take_layout(folder), Some(0), None, None);
+    if std::env::var_os("SWITCHES").is_some() {
+        return switches(&p, &timeline, program, stills.map(Path::new));
+    }
     let seq = &p.canvases[0].sequence;
     println!(
         "zooms on the clips: {:?}",
@@ -139,7 +211,7 @@ fn main() {
         let v = kept.and_then(|k| k.views.at(t * 1000)).unwrap_or(WHOLE);
         ((at.0 - v.0 / v.2 * at.2, at.1 - v.1 / v.3 * at.3, at.2 / v.2, at.3 / v.3), at, v)
     };
-    let mut r = SequenceRenderer::new(SeqRef::new(&p.media, seq)).expect("a renderer");
+    let mut r = SequenceRenderer::new(p.first()).expect("a renderer");
     let _ = MediaKind::Video;
     let live = probe(program).expect("the program");
     let mut tap = Stream::new(program, size, 60.0);

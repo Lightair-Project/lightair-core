@@ -597,6 +597,11 @@ fn fs(v: V) -> @location(0) vec4<f32> {
     if (u.blend.y > 0.5) {
         o = o * textureSampleLevel(mask, samp, uv, 0.0).r;
     }
+    // (a wipe, as above)
+    let n = u.c1.zw;
+    if (dot(n, n) > 0.0) {
+        o = o * clamp(dot(v.px, n) - u.mask_info.w + 0.5, 0.0, 1.0);
+    }
     return composite(o * u.mode.z, v.pos.xy);
 }
 "#;
@@ -1599,6 +1604,29 @@ impl Compositor {
     /// targets (a phone's preview and its hardware encoders).
     pub fn keep_on_gpu(&mut self, keep: bool) {
         self.keep = keep;
+    }
+
+    /// The frame just drawn, in a texture of its own, while frames stay on the GPU
+    /// ([`Compositor::keep_on_gpu`]); `None` when they're read back.
+    pub(crate) fn kept(&self) -> Option<wgpu::Texture> {
+        if !self.keep {
+            return None;
+        }
+        let size = self.target.size();
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kept frame"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target.format(),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(self.target.as_image_copy(), t.as_image_copy(), size);
+        self.queue.submit([encoder.finish()]);
+        Some(t)
     }
 
     /// The texture frames are drawn into: the compositor's size, `Rgba8UnormSrgb` for a linear

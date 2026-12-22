@@ -254,7 +254,7 @@ fn objects(folder: &Path, timeline: &Timeline, slate: bool) -> Vec<Part> {
     let videos: Vec<&serde_json::Value> = take["video"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
     let canvas = timeline.canvas;
     let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
-    let content_of = |what: &What, place: &Place| -> Option<Content> {
+    let content_of = |what: &What, place: &Place, own: Option<(f32, f32)>, fill: bool| -> Option<Content> {
         Some(match what {
             What::StyledText { settings } => Content::Text(TextStyle::of_live_text(settings)),
             What::Text { text, size, color, bold } => Content::Text(TextStyle {
@@ -270,8 +270,9 @@ fn objects(folder: &Path, timeline: &Timeline, slate: bool) -> Vec<Part> {
             }),
             What::Colour { color, alpha } => Content::Shape(ShapeStyle {
                 shape: ShapeKind::Rectangle,
-                width: place.w * cw,
-                height: place.h * ch,
+                // (fitted in its box, it keeps its own shape)
+                width: own.filter(|_| !fill).map_or(place.w * cw, |o| (place.w * cw).min(place.h * ch * o.0 / o.1)),
+                height: own.filter(|_| !fill).map_or(place.h * ch, |o| (place.h * ch).min(place.w * cw * o.1 / o.0)),
                 fill: Some((*color, *alpha)),
                 stroke: None,
                 radius: 0.0,
@@ -464,18 +465,23 @@ fn as_edited(m: &mut Media, edit: &Edit) -> Vec<Zoom> {
     made
 }
 
+/// What a carried object is drawn from: what it is, its first place, its source's own size, filling its box.
+type ContentOf<'a> = dyn Fn(&What, &Place, Option<(f32, f32)>, bool) -> Option<Content> + 'a;
+
 fn object_part(
     folder: &Path,
     timeline: &Timeline,
     o: &TimedObject,
     videos: &[&serde_json::Value],
     slate: bool,
-    content_of: &dyn Fn(&What, &Place) -> Option<Content>,
+    content_of: &ContentOf,
 ) -> Option<Part> {
     let (canvas, duration_ms) = (timeline.canvas, timeline.duration_ms);
     let first = o.shown.first().and_then(|s| s.places.first()).map_or(o.place, |(_, p)| *p);
     let place = Some(placement(&first, canvas));
-    let content = |w: &What| content_of(w, &first);
+    let side = |k: &str| o.settings[k].as_f64().filter(|v| *v > 0.0).map(|v| v as f32);
+    let own = side("width").zip(side("height"));
+    let content = |w: &What| content_of(w, &first, own, o.look.fill);
     let mut part = match &o.what {
         What::Recorded { source } => {
             let id = source.to_string();
@@ -550,7 +556,7 @@ fn object_part(
         }
         what => Part {
             name: o.name.clone(),
-            content: Some(content_of(what, &first)?),
+            content: Some(content(what)?),
             spans: spans(&o.shown, 0, canvas, content),
             place,
             ..Part::default()
