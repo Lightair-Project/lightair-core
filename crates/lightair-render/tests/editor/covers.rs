@@ -4,7 +4,7 @@
 
 use lightair_model::Id;
 use lightair_render::covers::{self, Before, NAME};
-use lightair_render::sequence::{Media, Project, Sequence, TrackKind};
+use lightair_render::sequence::{Content, Media, Project, Sequence, TextStyle, Track, TrackKind};
 use lightair_store::privacy_cuts::CutsRecorder;
 use lightair_store::raw_timeline::Place;
 use serde_json::{Value, json};
@@ -196,7 +196,6 @@ fn grouping_the_takes_clips_without_the_cover_keeps_them_covered() {
 }
 
 #[test]
-#[ignore = "fails: a clip on a track above the cover's counts as covered (covers::covers has no track order), so the take's file added again across a cut shows it"]
 fn the_takes_file_added_again_on_top_of_the_covers_is_covered_too() {
     let (_t, mut p, clip) = two_cuts();
     let m = p.first().clip(clip).unwrap().media;
@@ -209,7 +208,6 @@ fn the_takes_file_added_again_on_top_of_the_covers_is_covered_too() {
 }
 
 #[test]
-#[ignore = "fails: the ripple moves the second copy's covers and not the copy (it's on the first covers' track, which isn't free there), and cover_uncovered takes that for covers the person took off"]
 fn ripple_deleting_the_first_of_two_copies_doesnt_uncover_the_second() {
     let (_t, mut p, clip) = two_cuts();
     let m = p.first().clip(clip).unwrap().media;
@@ -242,7 +240,7 @@ fn any_edit(p: &mut Project, dice: &mut Dice) -> String {
     let Some(id) = clips.get(dice.below(clips.len() as u64) as usize).copied() else { return "nothing".into() };
     let c = p.first().clip(id).unwrap().clone();
     let inside = c.start_ms + at % c.len_ms();
-    match dice.below(6) {
+    match dice.below(7) {
         0 => {
             p.first_mut().split(id, inside);
             format!("split at {inside}")
@@ -265,25 +263,35 @@ fn any_edit(p: &mut Project, dice: &mut Dice) -> String {
             p.make_compound(canvas, &[id], "Group");
             format!("group {}–{}", c.start_ms, c.end_ms())
         }
-        _ if c.len_ms() > 200 => {
+        5 => {
             p.first_mut().trim_end(id, inside);
-            format!("trim {}–{} to {inside}", c.start_ms, c.end_ms())
+            format!("trim the end of {}–{} to {inside}", c.start_ms, c.end_ms())
         }
-        _ => "nothing".into(),
+        _ => {
+            p.first_mut().trim_start(id, inside);
+            format!("trim the start of {}–{} to {inside}", c.start_ms, c.end_ms())
+        }
     }
 }
 
 #[test]
-#[ignore = "fails: as the two tests above (the take's file over a cover; a ripple that moves its covers and not it)"]
 fn no_run_of_edits_to_the_takes_clips_uncovers_a_cut() {
     let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
     let (_t, opened, _) = two_cuts();
-    for _ in 0..500 {
-        let mut p = opened.clone();
-        let mut did = Vec::new();
-        for _ in 0..4 {
-            edit(&mut p, |p| did.push(any_edit(p, &mut dice)));
-            assert_eq!(leaks(&p, &CUTS), NONE, "after {did:?}");
+    // and with the first cut uncovered by the person: never the other
+    let mut uncovered = opened.clone();
+    let first = cover_clips(&opened)[0];
+    edit(&mut uncovered, |p| {
+        p.first_mut().remove(first);
+    });
+    for (from, hidden) in [(opened, &CUTS[..]), (uncovered, &CUTS[1..])] {
+        for _ in 0..500 {
+            let mut p = from.clone();
+            let mut did = Vec::new();
+            for _ in 0..4 {
+                edit(&mut p, |p| did.push(any_edit(p, &mut dice)));
+                assert_eq!(leaks(&p, hidden), NONE, "after {did:?}");
+            }
         }
     }
 }
@@ -323,6 +331,107 @@ fn deleting_the_cover_shows_the_picture_and_it_stays_shown() {
 }
 
 #[test]
+fn a_cover_deleted_with_other_clips_comes_back() {
+    let (_t, mut p, _) = two_cuts();
+    let first = cover_clips(&p)[0];
+    let mut title = Id::nil();
+    edit(&mut p, |p| {
+        let words = TextStyle::of_live_text(&json!({"text": "Hi"}));
+        title = p.first_mut().place_content(Content::Text(words), 1_600, 1_000);
+    });
+    // (a marquee round both, then Delete)
+    edit(&mut p, |p| {
+        let mut s = p.first_mut();
+        s.remove(first);
+        s.remove(title);
+    });
+    assert!(p.first().clip(title).is_none());
+    assert_eq!(leaks(&p, &CUTS), NONE);
+}
+
+#[test]
+fn soloing_a_track_doesnt_take_the_cover_off_it() {
+    let (_t, mut p, clip) = two_cuts();
+    edit(&mut p, |p| {
+        let s = p.first_mut();
+        let track = s.find(clip).unwrap().0;
+        s.seq.tracks[track].solo = true;
+    });
+    let Some(mut r) = renderer(p.first()) else { return };
+    let (during, outside) = (r.frame(1_700), r.frame(1_000));
+    assert!(near(px(&during, 320, 160, 90), [0; 3], 2), "{:?}", px(&during, 320, 160, 90));
+    assert!(near(px(&outside, 320, 160, 90), [255, 0, 0], 6), "the soloed track itself shows");
+}
+
+#[test]
+#[ignore = "fails: hiding the take's track drops its covers, and an edit of empty tracks alone then counts as the person taking them off (Project::keep_covered's rest() is the same): shown again, the cut shows"]
+fn a_takes_track_hidden_and_shown_again_is_still_covered_whatever_was_done_to_empty_tracks_between() {
+    let (_t, mut p, clip) = two_cuts();
+    let hide = |p: &mut Project, hidden: bool| {
+        let s = p.first_mut();
+        let track = s.find(clip).unwrap().0;
+        s.seq.tracks[track].hidden = hidden;
+    };
+    edit(&mut p, |p| hide(p, true));
+    edit(&mut p, |p| p.first_mut().tracks.insert(0, Track::empty(TrackKind::Video)));
+    edit(&mut p, |p| hide(p, false));
+    assert_eq!(leaks(&p, &CUTS), NONE);
+}
+
+#[test]
+fn a_clip_says_what_of_it_stays_hidden_until_thats_uncovered() {
+    // (what the Editor asks before it makes a file of a clip: a freeze frame, a reversed clip)
+    let (_t, mut p, clip) = two_cuts();
+    let hides = |p: &Project, id: Id, ms: u64| {
+        let s = p.first();
+        let c = s.clip(id).unwrap();
+        covers::hidden(s, c).iter().any(|(a, b)| (*a.max(&c.in_ms)..*b.min(&c.out_ms)).contains(&ms))
+    };
+    assert!(hides(&p, clip, 1_700) && hides(&p, clip, 3_200) && !hides(&p, clip, 1_000));
+    let first = cover_clips(&p)[0];
+    edit(&mut p, |p| {
+        p.first_mut().remove(first);
+    });
+    assert!(!hides(&p, clip, 1_700) && hides(&p, clip, 3_200), "the first cut is the person's now, not the other");
+    // split between the two: the part with none hidden is free of them
+    edit(&mut p, |p| {
+        p.first_mut().split(clip, 2_500).unwrap();
+    });
+    let [left, right] = game(&p)[..] else { panic!("two halves") };
+    assert!((0..2_500).step_by(20).all(|ms| !hides(&p, left, ms)));
+    assert!(hides(&p, right, 3_200));
+}
+
+#[test]
+fn text_uncovered_in_one_cut_and_trimmed_stays_covered_in_the_other() {
+    use lightair_store::studio_take_scene::What;
+    let mut t = take(json!([{"from_ms": 1_500, "to_ms": 2_000}, {"from_ms": 3_000, "to_ms": 3_400}]));
+    let words = What::StyledText { settings: json!({"text": "My address"}) };
+    t.object("Title", Id::new(), words, FULL, &[(0, 4_000)]);
+    let mut p = t.open();
+    let title = |p: &Project| {
+        let all = p.canvases[0].sequence.tracks.iter().flat_map(|t| &t.clips);
+        all.filter(|c| c.content.is_some() && c.cover.is_none()).map(|c| c.id).next().unwrap()
+    };
+    // whether the title is the front picture at `at` (its track stays where the take put it)
+    let shows = |p: &Project, at: u64| {
+        let tracks = p.canvases[0].sequence.tracks.iter().filter(|t| !t.hidden);
+        let front = tracks.flat_map(|t| &t.clips).find(|c| (c.start_ms..c.end_ms()).contains(&at));
+        front.is_some_and(|c| c.cover.is_none() && c.content.is_some())
+    };
+    let first = cover_clips(&p)[0];
+    edit(&mut p, |p| {
+        p.first_mut().remove(first);
+    });
+    assert!(shows(&p, 1_700) && !shows(&p, 3_200));
+    let clip = title(&p);
+    edit(&mut p, |p| p.first_mut().trim_start(clip, 1_600));
+    let bare: Vec<u64> = (3_000..3_400).step_by(20).filter(|t| shows(&p, *t)).collect();
+    assert_eq!(bare, NONE, "the other cut");
+    assert!((1_600..2_000).step_by(20).all(|t| shows(&p, t)), "and what was uncovered stays so");
+}
+
+#[test]
 fn trimming_a_cover_uncovers_only_what_it_leaves() {
     let (_t, mut p, _) = two_cuts();
     let first = cover_clips(&p)[0];
@@ -353,20 +462,11 @@ fn guest_through_a_pause() -> (Take, Media) {
 }
 
 #[test]
-fn a_guests_own_file_is_covered_through_a_cut_with_a_pause_after_its_start() {
+fn a_guests_own_file_is_covered_all_through_a_cut_with_a_pause_in_it() {
     let (_t, m) = guest_through_a_pause();
-    let bare = |a: u64, b: u64| (a..b).step_by(20).filter(|ms| !covers::is_covered(&m, *ms)).collect::<Vec<_>>();
-    assert_eq!(bare(1_000, 1_500), NONE, "before the pause");
-    assert_eq!(bare(2_500, 3_000), NONE, "after it");
+    let bare: Vec<u64> = (1_000..3_000).step_by(20).filter(|ms| !covers::is_covered(&m, *ms)).collect();
+    assert_eq!(bare, NONE, "during the pause too: their recording went on");
     assert!(!covers::is_covered(&m, 500) && !covers::is_covered(&m, 3_500));
-}
-
-#[test]
-#[ignore = "fails: covers::covered leaves out what a guest's own file recorded during a pause, so a cut on all through one shows their real picture there (the source viewer, a clip trimmed out over it)"]
-fn a_guests_own_file_is_covered_during_the_pause_inside_a_cut() {
-    let (_t, m) = guest_through_a_pause();
-    let bare: Vec<u64> = (1_500..2_500).step_by(20).filter(|ms| !covers::is_covered(&m, *ms)).collect();
-    assert_eq!(bare, NONE);
 }
 
 #[test]

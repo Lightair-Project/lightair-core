@@ -6,5 +6,6 @@ mod colours;
 mod document;
 mod hierarchy;
 mod recording;
+mod secrets;
 mod templates;
 mod transitions;

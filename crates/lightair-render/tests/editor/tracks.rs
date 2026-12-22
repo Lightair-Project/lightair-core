@@ -75,3 +75,16 @@ fn a_soloed_video_track_shows_its_pictures_alone_and_the_sound_still_plays() {
     let f = r.frame(1_000);
     assert!(near(px(&f, W, 160, 90), [0, 0, 255], 8), "only the soloed picture: {:?}", px(&f, W, 160, 90));
 }
+
+#[test]
+fn a_clip_shorter_than_the_shortest_trim_is_left_as_it_is_when_trimmed_shorter() {
+    let mut p = crate::project();
+    let mut s = p.first_mut();
+    let red = crate::medium(&mut s, "/m/ff0000.solid");
+    let clip = crate::clip_on_new_track(&mut s, TrackKind::Video, red, 1_000, |c| c.out_ms = 50);
+    s.place(red, 1_050, Some(0)).unwrap();
+    s.trim_end(clip, 1_010);
+    s.trim_start(clip, 1_040);
+    let c = s.clip(clip).unwrap();
+    assert_eq!((c.start_ms, c.end_ms(), c.in_ms), (1_000, 1_050, 0));
+}

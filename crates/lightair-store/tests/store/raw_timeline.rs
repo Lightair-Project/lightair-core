@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lightair_model::{Id, Layout, Object, Scene, Source, TransitionKind, TransitionSettings, Workspace};
+use lightair_store::privacy_cuts::CutsRecorder;
 use lightair_store::raw_timeline::{Handling, Place, TimedObject, Timeline, TimelineRecorder, handling};
-use lightair_store::studio_take_scene::What;
+use lightair_store::studio_take_scene::{StudioTakeScene, What};
 use serde_json::{Value, json};
 
 /// A show being changed as a person would, one 1920×1080 canvas.
@@ -268,38 +269,81 @@ fn written(folder: &Path) -> String {
     out
 }
 
-/// A take of a show with a widget whose settings hold a token and an address with one in it.
-fn take_with_a_secretive_widget() -> (tempfile::TempDir, String) {
+/// A take with everything it keeps of a show whose sources hold secrets in every place they can: a
+/// widget, a browser source, a stream and a text, on air and in a privacy cut's slate.
+fn take_of_a_secretive_show() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Show::new();
-    let w = s.source(
+    let widget = s.source(
         "Donations",
         "browser_source",
-        json!({"url": "lightair://widget/w1?key=pagekey123", "width": 800,
-               "widget": {"id": "w1", "kind": "custom", "key": "pagekey123",
-                          "fields": {"apiToken": "tok-SECRET-1", "feed": "https://api.example.com/v1?token=SECRET-2"},
+        json!({"url": "lightair://widget/w1?key=SECRET-key", "width": 800,
+               "css": "body { background: url(https://cdn.example.com/a.png?token=SECRET-widget-css) }",
+               "widget": {"id": "w1", "kind": "custom", "key": "SECRET-key",
+                          "fields": {"apiToken": "SECRET-field", "feed": "https://api.example.com/v1?token=SECRET-feed"},
                           "custom": {"html": "", "css": "", "js": "lightair.fetch(lightair.fields.feed)", "fields": ""}}}),
     );
-    s.ws.program = Some(s.scene("Main", &[("Donations", w, FULL)]));
+    let page = |n: &str| {
+        json!({"url": format!("https://user:SECRET-login-{n}@alerts.example.com/SECRET-path-{n}?t=SECRET-query-{n}"),
+               "css": format!("@import 'https://fonts.example.com/SECRET-css-{n}.css'; .a {{ color: red }}"),
+               "headers": [{"Authorization": format!("SECRET-header-{n}")}]})
+    };
+    let alerts = s.source("Alerts", "browser_source", page("air"));
+    let slate = s.source("Slate page", "browser_source", page("slate"));
+    let stream = json!({"input": "srt://relay.example.com:9000?passphrase=SECRET-srt", "is_local_file": false});
+    let stream = s.source("Feed", "ffmpeg_source", stream);
+    let words = json!({"text": "Hello", "feed_url": "https://words.example.com/SECRET-text"});
+    let title = s.source("Title", "text_ft2_source_v2", words);
+    s.ws.program = Some(s.scene(
+        "Main",
+        &[
+            ("Donations", widget, FULL),
+            ("https://alerts.example.com/SECRET-name", alerts, FULL),
+            ("Feed", stream, FULL),
+            ("Title", title, FULL),
+        ],
+    ));
+    let back = s.scene("Back", &[("wss://slate.example.com/SECRET-slate-name", slate, FULL)]);
+
+    let mut cuts = CutsRecorder::new(dir.path());
     let mut r = TimelineRecorder::new(&s.ws, dir.path());
-    r.kept_as_data(w, format!("widgets/{w}"), Value::Null);
+    r.kept_as_data(widget, format!("widgets/{widget}"), Value::Null);
     r.note(&s.ws, 0);
+    cuts.note(Some(Some(back)), &s.ws, 500).unwrap();
     r.finish(1_000);
+    cuts.finish(1_000).unwrap();
+    StudioTakeScene::of(&s.ws, dir.path()).unwrap().write(dir.path()).unwrap();
     let all = written(dir.path());
-    assert!(all.contains("Donations"), "the take has the widget: {all}");
     (dir, all)
 }
 
 #[test]
-fn a_widgets_key_is_never_in_the_takes_timeline() {
-    let (_dir, all) = take_with_a_secretive_widget();
-    assert!(!all.contains("pagekey123"));
+fn nothing_secret_of_a_shows_sources_is_in_what_the_take_keeps_of_it() {
+    let (dir, all) = take_of_a_secretive_show();
+    for file in ["timeline.json", "slate.json", "scene.json"] {
+        assert!(dir.path().join(file).is_file(), "{file} is written");
+    }
+    let found: Vec<&str> =
+        all.match_indices("SECRET-").map(|(i, _)| all[i..].split(['"', '?', ' ']).next().unwrap()).collect();
+    assert!(found.is_empty(), "{found:?}");
+    // where each address goes is kept, and what the text says
+    for kept in ["https://alerts.example.com", "https://fonts.example.com", "srt://relay.example.com:9000", "Hello"] {
+        assert!(all.contains(kept), "{kept}");
+    }
 }
 
 #[test]
-#[ignore = "fails: timeline.json (and slate.json) keep a widget's settings with its secrets and the addresses it fetches as they are (raw_timeline::kept_settings only takes the key out)"]
-fn a_widgets_secret_settings_and_the_addresses_it_fetches_are_never_in_the_takes_timeline() {
-    let (_dir, all) = take_with_a_secretive_widget();
-    assert!(!all.contains("SECRET-1"), "a setting named as a secret");
-    assert!(!all.contains("SECRET-2"), "the address it fetches");
+#[ignore = "fails: timeline.json's switches keep a scene's name as it is (TimelineRecorder::note), where an object's has its addresses cut to where they go"]
+fn a_scenes_name_keeps_no_more_of_an_address_than_an_objects_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Show::new();
+    let c = s.source("Red", "color_source_v3", json!({}));
+    let one = s.scene("One", &[("Red", c, FULL)]);
+    let two = s.scene("https://example.com/SECRET-scene", &[("Red", c, FULL)]);
+    s.ws.program = Some(one);
+    let mut r = TimelineRecorder::start(&s.ws, dir.path());
+    s.ws.program = Some(two);
+    r.note(&s.ws, 500);
+    r.finish(1_000);
+    assert!(!written(dir.path()).contains("SECRET-scene"));
 }

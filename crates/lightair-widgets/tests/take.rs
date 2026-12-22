@@ -38,6 +38,10 @@ impl Show {
     }
 
     fn record(&self, i: &Instance, drawn: Drawn) -> Result<(), String> {
+        self.record_with(i, drawn, "")
+    }
+
+    fn record_with(&self, i: &Instance, drawn: Drawn, css: &str) -> Result<(), String> {
         self.w.record(
             &i.id,
             &Setup {
@@ -47,7 +51,7 @@ impl Show {
                 drawn,
                 size: (400, 300),
                 zoom: 1.0,
-                css: String::new(),
+                css: css.into(),
                 fps: (60, 1),
                 started: Instant::now(),
                 started_ms: 1_766_325_600_000,
@@ -124,7 +128,8 @@ fn no_key_secret_setting_or_fetched_address_is_written_in_the_take() {
                         "client_secret": {"type": "text", "value": ""}, "title": {"type": "text", "value": ""}});
     let code = custom(
         &format!("{DECLARATION}<h1>{{{{title}}}}</h1><i data-t=\"{{{{apiToken}}}}\"></i>"),
-        "lightair.fetch(lightair.fields.feed); var t = '{{apiToken}}', f = '{{feed}}';",
+        "lightair.fetch(lightair.fields.feed); var t = '{{apiToken}}', f = '{{feed}}', \
+         w = 'https://user:CODE-LOGIN-5@example.com/', q = 'https://example.com/a?access_token=CODE-TOKEN-6';",
         schema,
     );
     let mut i = Instance::new("custom", Some(code));
@@ -132,7 +137,8 @@ fn no_key_secret_setting_or_fetched_address_is_written_in_the_take() {
         json!({"feed": feed, "apiToken": "API-TOKEN-1", "client_secret": "CLIENT-SECRET-2", "title": "Top fans"});
     let show = Show::new(&i);
     let mut page = show.page(&i);
-    show.record(&i, Drawn::Page).unwrap();
+    let css = "body { background: url(https://cdn.example.com/a.png?token=CSS-TOKEN-7) }";
+    show.record_with(&i, Drawn::Page, css).unwrap();
     page.send(Message::text(json!({"type": "fetch", "url": feed, "ref": 1}).to_string())).unwrap();
     assert_eq!(next(&mut page, "fetched")["body"], ANSWER);
     // the token changed during the take
@@ -144,7 +150,9 @@ fn no_key_secret_setting_or_fetched_address_is_written_in_the_take() {
     let files = written(show.take.path());
     let has = |s: &str| files.iter().filter(|(_, t)| t.contains(s)).map(|(f, _)| f.as_str()).collect::<Vec<_>>();
     assert!(!has(ANSWER).is_empty() && !has("Top fans").is_empty(), "the take has what the widget showed");
-    for secret in [&i.key, "API-TOKEN-1", "CLIENT-SECRET-2", "API-TOKEN-3", "FETCH-TOKEN-9", "v1/donations"] {
+    let written_out = ["CODE-LOGIN-5", "CODE-TOKEN-6", "CSS-TOKEN-7"];
+    let given = [&i.key, "API-TOKEN-1", "CLIENT-SECRET-2", "API-TOKEN-3", "FETCH-TOKEN-9", "v1/donations"];
+    for secret in given.into_iter().chain(written_out) {
         assert!(has(secret).is_empty(), "{secret} is in {:?}", has(secret));
     }
 }
