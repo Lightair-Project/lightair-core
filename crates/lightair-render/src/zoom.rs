@@ -28,7 +28,7 @@ const SPREAD: f32 = 0.35;
 pub const DEFAULT_SCALE: f32 = 2.0;
 
 /// The input log's display frame (points): where its positions are measured from.
-fn display(log: &Log) -> (f32, f32, f32, f32) {
+pub(crate) fn display(log: &Log) -> (f32, f32, f32, f32) {
     let mut origin = (0.0, 0.0);
     let mut size = (1.0, 1.0);
     for r in &log.records {
@@ -87,7 +87,7 @@ pub fn auto(log: &Log, duration_ms: u64) -> Vec<Zoom> {
             scale: DEFAULT_SCALE,
             focus: if spread > SPREAD { Focus::Pointer } else { Focus::Point { x: cx, y: cy } },
             auto: true,
-            loupe: None,
+            ..Zoom::new(0, 0, 1.0, Focus::Pointer)
         };
         match zooms.last_mut() {
             Some(prev) if zoom.start_ms <= prev.end_ms + MERGE_MS => {
@@ -140,6 +140,9 @@ impl View {
 /// The camera through a whole take, sampled at 240 Hz.
 pub struct Camera {
     samples: Vec<View>,
+    /// The cameras that stay put through some of a canvas's zooms (their media): at each sample how
+    /// much (0 moving with the rest .. 1), and how small they are.
+    stays: Vec<(lightair_model::Id, Vec<(f32, f32)>)>,
 }
 
 const HZ: f64 = 240.0;
@@ -205,7 +208,79 @@ impl Camera {
             let half = 0.5 / s.max(1.0);
             samples.push(View { scale: s.max(1.0), x: x.clamp(half, 1.0 - half), y: y.clamp(half, 1.0 - half) });
         }
-        Camera { samples }
+        Camera { samples, stays: Vec::new() }
+    }
+
+    /// A canvas's camera: each zoom moving as it says ([`crate::edit::CanvasFeel`]), and the cameras
+    /// each has staying put ([`Zoom::stay`]).
+    pub fn of_canvas(zooms: &[Zoom], duration_ms: u64, pointer: impl Fn(u64) -> Option<(f32, f32)>) -> Camera {
+        let n = (duration_ms as f64 / 1000.0 * HZ).ceil() as usize + 1;
+        let dt = (1.0 / HZ) as f32;
+        let mut samples = Vec::with_capacity(n);
+        let mut ids: Vec<lightair_model::Id> = zooms.iter().flat_map(|z| z.stay.iter().copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut stays: Vec<(lightair_model::Id, Vec<(f32, f32)>)> =
+            ids.into_iter().map(|id| (id, Vec::with_capacity(n))).collect();
+        let mut weights = vec![(0.0f32, 0.0f32); stays.len()];
+        let (mut s, mut x, mut y) = (1.0f32, 0.5f32, 0.5f32);
+        let (mut vs, mut vx, mut vy) = (0.0f32, 0.0f32, 0.0f32);
+        // the zoom it's in, or on its way out of
+        let mut last: Option<&Zoom> = None;
+        for i in 0..n {
+            let t = (i as f64 / HZ * 1000.0) as u64;
+            let zoom = zooms.iter().find(|z| z.loupe.is_none() && z.start_ms <= t && t < z.end_ms);
+            last = zoom.or(last);
+            let feel = last.map(Zoom::canvas_feel).unwrap_or_default();
+            let pace = feel.speed.clamp(0.2, 4.0);
+            let (w_zoom, w_pan) = if feel.instant { (400.0, 400.0) } else { (7.0 * pace, 5.0 * pace) };
+            let damping = if feel.springy && !feel.instant { 0.55 } else { 1.0 };
+            let (ts, tx, ty) = match zoom {
+                Some(z) => {
+                    let (fx, fy) = match z.focus {
+                        Focus::Point { x, y } => (x, y),
+                        Focus::Pointer => pointer(t).unwrap_or((x, y)),
+                    };
+                    (z.scale.max(1.0), fx, fy)
+                }
+                None => (1.0, 0.5, 0.5),
+            };
+            // (all of it showing, a camera that stays is where one that moves is: no way to go)
+            let out = s <= 1.0001;
+            (s, vs) = step(s, vs, ts, w_zoom, damping, dt);
+            (x, vx) = step(x, vx, tx, w_pan, damping, dt);
+            (y, vy) = step(y, vy, ty, w_pan, damping, dt);
+            let half = 0.5 / s.max(1.0);
+            samples.push(View { scale: s.max(1.0), x: x.clamp(half, 1.0 - half), y: y.clamp(half, 1.0 - half) });
+            for ((id, stay), (w, v)) in stays.iter_mut().zip(&mut weights) {
+                let named = last.filter(|z| z.stay.contains(id));
+                let want = if named.is_some() { 1.0 } else { 0.0 };
+                if out {
+                    (*w, *v) = (want, 0.0);
+                } else {
+                    (*w, *v) = spring(*w, *v, want, w_zoom, dt);
+                }
+                let k = match named {
+                    Some(z) => crate::shrink::factor(crate::shrink::progress(s, z.scale), z.stay_to),
+                    // (staying no more: as small as it was)
+                    None => stay.last().map_or(1.0, |l| l.1),
+                };
+                stay.push((w.clamp(0.0, 1.0), k));
+            }
+        }
+        Camera { samples, stays }
+    }
+
+    /// How much a camera (its medium) stays put at `t_ms`, and how small it is then; `None`: it never
+    /// does.
+    pub fn stays(&self, camera: lightair_model::Id, t_ms: f64) -> Option<(f32, f32)> {
+        let (_, all) = self.stays.iter().find(|(id, _)| *id == camera)?;
+        let f = t_ms.max(0.0) / 1000.0 * HZ;
+        let i = f.floor() as usize;
+        let a = *all.get(i).or(all.last())?;
+        let b = all.get(i + 1).copied().unwrap_or(a);
+        let k = (f - i as f64).clamp(0.0, 1.0) as f32;
+        Some((a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k))
     }
 
     /// The view at source time `t_ms`.

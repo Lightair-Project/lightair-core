@@ -74,9 +74,17 @@ pub fn read(path: &Path) -> Option<Facts> {
         .or_else(|| {
             // card clips live in a folder named for the reel ("A001"): short, one word
             let folder = path.parent()?.file_name()?.to_string_lossy().into_owned();
-            (folder.len() <= 12 && !folder.contains(' ') && folder.chars().any(|c| c.is_ascii_digit())).then_some(folder)
+            (folder.len() <= 12 && !folder.contains(' ') && folder.chars().any(|c| c.is_ascii_digit()))
+                .then_some(folder)
         });
-    Some(Facts { rate, codec, timecode, reel, created: info.metadata.created.clone(), camera: info.metadata.encoder.clone() })
+    Some(Facts {
+        rate,
+        codec,
+        timecode,
+        reel,
+        created: info.metadata.created.clone(),
+        camera: info.metadata.encoder.clone(),
+    })
 }
 
 /// How small a proxy is (its short side, or a fraction of the original's).
@@ -254,7 +262,8 @@ pub enum PlaybackQuality {
 }
 
 impl PlaybackQuality {
-    pub const ALL: [PlaybackQuality; 4] = [PlaybackQuality::Auto, PlaybackQuality::Full, PlaybackQuality::Half, PlaybackQuality::Quarter];
+    pub const ALL: [PlaybackQuality; 4] =
+        [PlaybackQuality::Auto, PlaybackQuality::Full, PlaybackQuality::Half, PlaybackQuality::Quarter];
 
     pub fn label(self) -> &'static str {
         match self {

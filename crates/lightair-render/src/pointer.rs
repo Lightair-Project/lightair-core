@@ -18,7 +18,9 @@ pub struct Track {
     moved: Vec<u64>,
     keys: Vec<u64>,
     idle_hide: bool,
+    idle_ms: u64,
     hide_typing: bool,
+    tilts: bool,
     /// Stretches (source ms) where the pointer and its clicks are hidden by choice.
     hidden: Vec<(u64, u64)>,
 }
@@ -119,7 +121,18 @@ impl Track {
             state = Some((nx, ny, nvx, nvy));
             samples.push((nx, ny, nvx));
         }
-        Track { samples, shapes, clicks, moved, keys, idle_hide: settings.idle_hide, hide_typing: settings.hide_typing, hidden: Vec::new() }
+        Track {
+            samples,
+            shapes,
+            clicks,
+            moved,
+            keys,
+            idle_hide: settings.idle_hide,
+            idle_ms: if settings.idle_s > 0.0 { (settings.idle_s * 1000.0) as u64 } else { IDLE_MS },
+            hide_typing: settings.hide_typing,
+            tilts: settings.tilt,
+            hidden: Vec::new(),
+        }
     }
 
     /// The pointer hidden for these stretches (source ms): gone from each one's start, back
@@ -135,7 +148,7 @@ impl Track {
     }
 
     /// 1 shown .. 0 hidden through the stretches hidden by choice, quickly eased at the edges.
-    fn chosen_opacity(&self, t_ms: u64) -> f32 {
+    pub(crate) fn chosen_opacity(&self, t_ms: u64) -> f32 {
         let mut o = 1.0f32;
         for &(a, b) in &self.hidden {
             if t_ms >= a && t_ms < b {
@@ -157,7 +170,7 @@ impl Track {
             return None;
         }
         let shape = self.shapes.iter().rev().find(|(t, _)| *t <= t_ms).map_or(0, |s| s.1);
-        let tilt = (vx * screen_w_px * 0.012).clamp(-14.0, 14.0);
+        let tilt = if self.tilts { (vx * screen_w_px * 0.012).clamp(-14.0, 14.0) } else { 0.0 };
         Some(PointerDraw { x, y, shape, opacity: self.opacity_at(t_ms) * self.chosen_opacity(t_ms), tilt })
     }
 
@@ -187,7 +200,7 @@ impl Track {
             [last(&self.moved), self.clicks.iter().rev().map(|c| c.0).find(|&t| t <= t_ms)].into_iter().flatten().max();
         if self.idle_hide {
             let since = active.map_or(t_ms, |a| t_ms - a);
-            o = o.min(1.0 - (since.saturating_sub(IDLE_MS) as f32 / FADE_MS as f32).clamp(0.0, 1.0));
+            o = o.min(1.0 - (since.saturating_sub(self.idle_ms) as f32 / FADE_MS as f32).clamp(0.0, 1.0));
         }
         if self.hide_typing
             && let Some(k) = last(&self.keys)

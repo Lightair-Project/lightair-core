@@ -6,8 +6,8 @@
 
 use std::time::Instant;
 
-use lightair_render::seqrender::SequenceRenderer;
 use lightair_render::grade::{Curves, Grade, Limit, Wheel};
+use lightair_render::seqrender::SequenceRenderer;
 use lightair_render::sequence::{ClipEffect, KeyView, Keyer, Mask, MaskShape, Media, Project};
 
 type Case = (&'static str, Vec<ClipEffect>, Option<Keyer>, Option<Grade>);
@@ -71,7 +71,9 @@ fn main() {
         None,
         Some(Grade {
             limit: match Limit::around([0.0, 0.0, 1.0]) {
-                Limit::Range { hue, sat, lum, soft, invert, .. } => Limit::Range { hue, sat, lum, soft, invert, show: true },
+                Limit::Range { hue, sat, lum, soft, invert, .. } => {
+                    Limit::Range { hue, sat, lum, soft, invert, show: true }
+                }
                 l => l,
             },
             ..warm.clone()

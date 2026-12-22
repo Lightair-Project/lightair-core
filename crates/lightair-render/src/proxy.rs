@@ -217,7 +217,14 @@ fn native_proxy(
             settings = ExportSettings { video: VideoCodec::H264, ten_bit: false, ..settings };
         }
         Some(crate::media_facts::ProxyFormat::ProRes) => {
-            settings = ExportSettings { container: Container::Mov, video: VideoCodec::ProRes, profile: 0, ten_bit: true, rate: Rate::Quality(100), ..settings };
+            settings = ExportSettings {
+                container: Container::Mov,
+                video: VideoCodec::ProRes,
+                profile: 0,
+                ten_bit: true,
+                rate: Rate::Quality(100),
+                ..settings
+            };
         }
         _ => {}
     }

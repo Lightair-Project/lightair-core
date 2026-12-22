@@ -39,8 +39,7 @@ fn main() {
     w.flush().unwrap();
 
     let mut edit = Edit::new(8_000);
-    edit.zooms =
-        vec![Zoom { start_ms: 1_000, end_ms: 7_000, scale: 2.0, focus: Focus::Point { x: 0.7, y: 0.6 }, auto: false, loupe: None }];
+    edit.zooms = vec![Zoom::new(1_000, 7_000, 2.0, Focus::Point { x: 0.7, y: 0.6 })];
     edit.backdrop = lightair_render::sequence::Background::of_screen_backdrop(0);
     edit.look.padding = 0.05;
     for (name, on) in [("off", false), ("on", true)] {

@@ -79,7 +79,8 @@ struct Look {
 
 fn look(rgba: &[u8], w: usize, h: usize) -> Look {
     let px = &rgba.as_chunks::<4>().0[..w * h];
-    let grey: Vec<f32> = px.iter().map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect();
+    let grey: Vec<f32> =
+        px.iter().map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0).collect();
     let mut hist = [0f32; BINS];
     for g in &grey {
         hist[((g * BINS as f32) as usize).min(BINS - 1)] += 1.0;
@@ -117,10 +118,15 @@ fn distance(a: &Look, b: &Look) -> f32 {
 
 /// The frames of `media` from `from_ms` to `to_ms` scored. `progress(fraction)` returns false to
 /// stop (an error then).
-pub fn analyse(media: &Media, (from_ms, to_ms): (u64, u64), mut progress: impl FnMut(f32) -> bool) -> Result<Scores, MediaError> {
+pub fn analyse(
+    media: &Media,
+    (from_ms, to_ms): (u64, u64),
+    mut progress: impl FnMut(f32) -> bool,
+) -> Result<Scores, MediaError> {
     let (mw, mh) = (media.width.max(1), media.height.max(1));
     let file = media.proxy().unwrap_or_else(|| media.path.clone());
-    let fps = media::probe(&media.path).map(|p| p.fps).ok().filter(|f| *f > 1.0 && *f < 241.0).unwrap_or(30.0).min(MAX_FPS);
+    let fps =
+        media::probe(&media.path).map(|p| p.fps).ok().filter(|f| *f > 1.0 && *f < 241.0).unwrap_or(30.0).min(MAX_FPS);
     let k = (WIDTH as f32 / mw as f32).min(1.0);
     let size = (((mw as f32 * k) as u32).max(32) & !1, ((mh as f32 * k) as u32).max(32) & !1);
     let period = 1000.0 / fps;

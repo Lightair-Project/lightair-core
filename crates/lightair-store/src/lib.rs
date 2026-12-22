@@ -26,6 +26,7 @@ pub mod raw_guests;
 pub mod raw_timeline;
 pub mod recordings;
 pub mod studio_take_scene;
+pub mod views;
 pub use import_obs::{EstimatedObject, ImportError, ImportReport, import_obs_collection};
 
 use std::collections::BTreeMap;

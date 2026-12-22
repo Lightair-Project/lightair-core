@@ -3,8 +3,9 @@
 //! place, moving where it moved and fading with the scene switches' transitions.
 //!
 //! - A recorded object plays its own picture-only file (`take.json`'s `video`, from when that
-//!   file started); the screen with its look (zooms, pointer) across the frame, as takes always
-//!   had it.
+//!   file started). A screen is in its place like any other, with its look and what its zooms and
+//!   pointer did ([`crate::take_screen`]): its zooms are on its clips, as they were live. A take from
+//!   before those were kept has them made again from its clicks.
 //! - A widget kept as data is a web composition ([`Media::recorded_widget`]): its page run again
 //!   with what it was handed on air. One whose data stopped being kept during the take is that,
 //!   then its recorded picture.
@@ -17,18 +18,21 @@
 //! - A remote guest's picture as it was on air is set aside (kept in the project, not placed)
 //!   when their own recording is in the take; their own recording takes their object's place.
 //! - Every part knows its take (`Media::raw_take`), so a take with no screen or camera still
-//!   brings its sound, its guests and its unplaced files.
+//!   brings its sound, its guests and its unplaced files; and its clips the object they were
+//!   (`Clip::object`), so the cameras a zoomed screen shrinks are found.
 
 use std::path::{Path, PathBuf};
 
-use lightair_model::Id;
+use lightair_model::{Id, ScreenZoomPointer};
 use lightair_store::raw_timeline::{Look, Place, Stretch, TimedObject, Timeline};
 use lightair_store::studio_take_scene::What;
 
+use crate::edit::{Edit, Focus, Zoom};
 use crate::sequence::{
     Clip, ClipEffect, CompositionInfo, Content, Keyframe, Media, MediaKind, Part, PartLook, Placement, SeqMut,
     ShapeKind, ShapeStyle, Span, TextStyle, Track, TrackKind, Transform,
 };
+use crate::take_screen::TakeScreen;
 
 impl Media {
     /// The raw recording it's part of (kept in its extra fields as `"raw_take"`), when it isn't
@@ -110,9 +114,11 @@ pub fn widget_notes(folder: &Path) -> Vec<String> {
     let mut out: Vec<String> = t.pictures.iter().map(|(_, name, why)| format!("“{name}” is a video: {why}.")).collect();
     let take = read_take(folder);
     let blank = take["video"].as_array().into_iter().flatten().filter(|v| v["blank"] == true);
-    out.extend(blank.filter_map(|v| {
-        Some(format!("“{}” is blank: its page drew nothing while it recorded.", v["name"].as_str()?))
-    }));
+    out.extend(
+        blank.filter_map(|v| {
+            Some(format!("“{}” is blank: its page drew nothing while it recorded.", v["name"].as_str()?))
+        }),
+    );
     for o in &t.objects {
         let whats = std::iter::once(&o.what).chain(o.shown.iter().filter_map(|s| s.what.as_ref()));
         for w in whats {
@@ -196,7 +202,6 @@ fn spans(
     shown: &[Stretch],
     file_start: u64,
     canvas: (u32, u32),
-    across: bool,
     content: impl Fn(&What) -> Option<Content>,
 ) -> Vec<Span> {
     shown
@@ -209,11 +214,7 @@ fn spans(
                 at_ms: from,
                 len_ms: s.to_ms - from,
                 from_ms: from - file_start,
-                places: s
-                    .places
-                    .iter()
-                    .map(|(t, p)| (t.saturating_sub(from), (!across).then(|| placement(p, canvas))))
-                    .collect(),
+                places: s.places.iter().map(|(t, p)| (t.saturating_sub(from), Some(placement(p, canvas)))).collect(),
                 fade_in_ms: s.fade_in_ms,
                 fade_out_ms: s.fade_out_ms,
                 content: s.what.as_ref().and_then(&content),
@@ -243,8 +244,7 @@ pub fn layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
 }
 
 /// A slate's objects (bottom first) with their spans, from the timeline kept of the slates sent
-/// during a take's privacy cuts: each in its place as it was sent (a screen isn't across the
-/// frame, a guest is as on air).
+/// during a take's privacy cuts: each in its place as it was sent (a guest is as on air).
 pub(crate) fn slate_layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
     objects(folder, timeline, true).into_iter().filter(|p| !p.hidden).collect()
 }
@@ -252,9 +252,6 @@ pub(crate) fn slate_layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
 fn objects(folder: &Path, timeline: &Timeline, slate: bool) -> Vec<Part> {
     let take = read_take(folder);
     let videos: Vec<&serde_json::Value> = take["video"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-    let screen = crate::export::studio_take_screen(&videos);
-    let parts = Media::studio_take_parts(folder);
-    let main = parts.first().filter(|m| m.studio_take.is_some() && !slate);
     let canvas = timeline.canvas;
     let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
     let content_of = |what: &What, place: &Place| -> Option<Content> {
@@ -285,10 +282,9 @@ fn objects(folder: &Path, timeline: &Timeline, slate: bool) -> Vec<Part> {
     let mut out = Vec::new();
     let by_file = |o: TimedObject| by_file(&o, &videos);
     for (o, videos) in timeline.objects.iter().flat_map(by_kept).flat_map(by_file) {
-        let Some(part) = object_part(folder, &o, &videos, screen, main, canvas, timeline.duration_ms, slate, &content_of)
-        else {
-            continue;
-        };
+        let Some(mut part) = object_part(folder, timeline, &o, &videos, slate, &content_of) else { continue };
+        part.object = Some(o.id);
+        part.shrinks = o.shrinks.clone().map(Box::new);
         out.push(part);
     }
     out
@@ -348,18 +344,134 @@ fn effects_of(o: &TimedObject) -> Vec<ClipEffect> {
     .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How a screen looked live for most of the time it showed.
+fn live_look(o: &TimedObject) -> Option<ScreenZoomPointer> {
+    let shown =
+        |a: u64, b: u64| -> u64 { o.shown.iter().map(|s| s.to_ms.min(b).saturating_sub(s.from_ms.max(a))).sum() };
+    let until = |i: usize| o.looks.get(i + 1).map_or(u64::MAX, |n| n.0);
+    let most = o.looks.iter().enumerate().max_by_key(|(i, (from, _))| shown(*from, until(*i)));
+    most.map_or_else(|| o.screen.as_deref().cloned(), |(_, (_, look))| look.clone())
+}
+
+/// `m`, the file of screen object `o`, as that screen: how it looked, and what the take kept of it.
+/// Its zooms when those aren't the recorded ones.
+fn screen_medium(
+    folder: &Path,
+    timeline: &Timeline,
+    o: &TimedObject,
+    entry: &serde_json::Value,
+    m: &mut Media,
+) -> Option<Vec<Zoom>> {
+    let start = entry["start_ms"].as_u64().unwrap_or(0);
+    let recorded = timeline.version > 0;
+    let mut s = TakeScreen::new(o.id, o.source, start, live_look(o).filter(|_| recorded));
+    s.recorded = recorded;
+    s.pointer_in_file = entry["pointer"] == true;
+    s.cameras = timeline
+        .objects
+        .iter()
+        .filter(|c| c.scene == o.scene && lightair_model::kinds::is_camera(&c.kind))
+        .map(|c| (c.id, c.name.clone()))
+        .collect();
+    m.studio_take = Some(folder.to_path_buf());
+    // (its zooms are its clips': a reader from before that draws none of its own)
+    m.zooms = Some(Vec::new());
+    m.screen = Some(Box::new(s));
+    if recorded {
+        return None;
+    }
+    let edit = Edit::load(&folder.join("edit.json")).ok()?;
+    Some(as_edited(m, &edit))
+}
+
+/// The main picture of a take from before there were timelines, as a screen when it's one.
+pub(crate) fn old_screen(folder: &Path, mut m: Media) -> Part {
+    let take = read_take(folder);
+    let videos: Vec<&serde_json::Value> = take["video"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let entry = crate::export::studio_take_screen(&videos)
+        .filter(|v| v["file"].as_str().is_some_and(|f| folder.join(f) == m.path) && m.studio_take.is_some());
+    let Some(entry) = entry else { return Part::of(m) };
+    let source: Id = serde_json::from_value(entry["input"].clone()).unwrap_or_else(|_| Id::nil());
+    m.screen = Some(Box::new(TakeScreen::new(source, source, entry["start_ms"].as_u64().unwrap_or(0), None)));
+    m.zooms = Some(Vec::new());
+    // (one never looked at yet: with its clicks' zooms, as it was to open)
+    let edit = Edit::load(&folder.join("edit.json")).unwrap_or_else(|_| {
+        let mut e = Edit::new(m.duration_ms.max(1));
+        if let Some(log) = m.take_log() {
+            e.zooms = crate::zoom::auto(&log, m.duration_ms);
+        }
+        e
+    });
+    let zooms = as_edited(&mut m, &edit);
+    Part { zooms: Some(zooms), ..Part::of(m) }
+}
+
+/// The screen of `part`, from a take that didn't keep how it looked, as `edit` (its look in the
+/// workspace) has it.
+pub(crate) fn looks_as(part: &mut Part, edit: &Edit) {
+    if let Some(m) = &mut part.media {
+        part.zooms = Some(as_edited(m, edit));
+    }
+}
+
+/// `m`, a screen whose live look isn't known, looking as `edit` says: its zooms, on it.
+fn as_edited(m: &mut Media, edit: &Edit) -> Vec<Zoom> {
+    let duration = m.duration_ms;
+    let log = m.take_log();
+    let zooms: Vec<Zoom> = edit.zooms.iter().filter(|z| z.loupe.is_none()).cloned().collect();
+    // made from its clicks: made again as they're made live, in on the click; else as they are
+    let clicks = log.as_ref().map(|l| crate::zoom::auto(l, duration)).unwrap_or_default();
+    let theirs = |z: &Zoom| clicks.iter().any(|c| c.start_ms == z.start_ms && c.end_ms == z.end_ms);
+    let from_clicks = !zooms.is_empty() && zooms.iter().all(theirs);
+    let always = matches!(&zooms[..], [z] if z.start_ms == 0 && z.end_ms >= duration && z.focus == Focus::Pointer);
+    let p = edit.pointer;
+    let look = ScreenZoomPointer {
+        zoom: match (always, zooms.is_empty()) {
+            (true, _) => ScreenZoomPointer::ZOOM_ALWAYS,
+            (_, true) => ScreenZoomPointer::ZOOM_OFF,
+            _ => ScreenZoomPointer::ZOOM_CLICKS,
+        },
+        zoom_scale: zooms.first().map_or(2.0, |z| z.scale),
+        pointer_drawn: true,
+        pointer_hidden: p.hidden,
+        pointer_style: p.style,
+        pointer_size: p.size,
+        pointer_smoothing: p.smoothing,
+        pointer_idle_s: match (p.idle_hide, p.idle_s > 0.0) {
+            (true, true) => p.idle_s,
+            (true, false) => 2.0,
+            _ => 0.0,
+        },
+        clicks: p.clicks,
+        keys: edit.keys,
+        click_sound: edit.click_sound,
+        ..ScreenZoomPointer::default()
+    };
+    let made = match from_clicks {
+        true => crate::screen_zoom::made(&look, log.as_deref(), duration),
+        false => zooms,
+    };
+    if let Some(s) = &mut m.screen {
+        (s.live, s.look) = (Some(look.clone()), Some(look));
+        s.frame = crate::edit::Look { backdrop: -1, ..edit.look };
+        s.backdrop = edit.backdrop_now();
+        s.masks = edit.masks.clone();
+        s.hide_typing = p.hide_typing;
+        s.keys_hidden = edit.keys_hidden.clone();
+        s.pointer_hidden = edit.pointer_hidden.clone();
+    }
+    made
+}
+
 fn object_part(
     folder: &Path,
+    timeline: &Timeline,
     o: &TimedObject,
     videos: &[&serde_json::Value],
-    screen: Option<&serde_json::Value>,
-    main: Option<&Media>,
-    canvas: (u32, u32),
-    duration_ms: u64,
     slate: bool,
     content_of: &dyn Fn(&What, &Place) -> Option<Content>,
 ) -> Option<Part> {
+    let (canvas, duration_ms) = (timeline.canvas, timeline.duration_ms);
     let first = o.shown.first().and_then(|s| s.places.first()).map_or(o.place, |(_, p)| *p);
     let place = Some(placement(&first, canvas));
     let content = |w: &What| content_of(w, &first);
@@ -368,29 +480,31 @@ fn object_part(
             let id = source.to_string();
             let entry = videos.iter().find(|v| v["input"].as_str() == Some(id.as_str()))?;
             // a guest's own recording takes their place: what was on air is kept aside
-            if !slate && entry["kind"] == "guest" && entry["guest"].as_str().is_some_and(|k| has_own_picture(folder, k)) {
+            if !slate && entry["kind"] == "guest" && entry["guest"].as_str().is_some_and(|k| has_own_picture(folder, k))
+            {
                 return None;
             }
             let start = entry["start_ms"].as_u64().unwrap_or(0);
-            // the screen, with its look across the frame
-            let (media, across) = match main.filter(|_| screen.is_some_and(|s| std::ptr::eq(s, *entry))) {
-                Some(m) => (m.clone(), true),
-                None => {
-                    let mut m = Media::from_file(&folder.join(entry["file"].as_str()?)).ok()?;
-                    m.name = o.name.clone();
-                    if entry["alpha"] == true {
-                        m.set_premultiplied();
-                    }
-                    (m, false)
-                }
-            };
-            let size = (media.width, media.height);
+            let mut m = Media::from_file(&folder.join(entry["file"].as_str()?)).ok()?;
+            m.name = o.name.clone();
+            if entry["alpha"] == true {
+                m.set_premultiplied();
+            }
+            let mut zooms = None;
+            if entry["kind"] == "screen" && !slate {
+                zooms = screen_medium(folder, timeline, o, entry, &mut m);
+            }
+            // (its crop counts in the pixels it was captured with, not its file's)
+            let captured = |i: usize| entry["captured"][i].as_u64().map(|v| v as u32);
+            let size = captured(0).zip(captured(1)).unwrap_or((m.width, m.height));
             Part {
                 name: o.name.clone(),
-                spans: crate::face_blur::over(spans(&o.shown, start, canvas, across, content), entry),
-                look: (!across).then(|| look_of(&o.look, size)),
-                media: Some(media),
-                place: if across { None } else { place },
+                spans: crate::face_blur::over(spans(&o.shown, start, canvas, content), entry),
+                look: Some(look_of(&o.look, size)),
+                media: Some(m),
+                place,
+                zooms,
+                zooms_on_canvas: timeline.zooms == Some(lightair_store::raw_timeline::Zooms::Canvas),
                 ..Part::default()
             }
         }
@@ -401,7 +515,7 @@ fn object_part(
             Part {
                 name: o.name.clone(),
                 // (its time is the take's)
-                spans: spans(&o.shown, 0, canvas, false, content),
+                spans: spans(&o.shown, 0, canvas, content),
                 look: Some(look_of(&o.look, size)),
                 media: Some(m),
                 place,
@@ -415,7 +529,7 @@ fn object_part(
             let size = (m.width, m.height);
             Part {
                 name: o.name.clone(),
-                spans: spans(&o.shown, 0, canvas, false, content),
+                spans: spans(&o.shown, 0, canvas, content),
                 look: Some(look_of(&o.look, size)),
                 media: Some(m),
                 place,
@@ -427,7 +541,7 @@ fn object_part(
             m.name = o.name.clone();
             Part {
                 name: o.name.clone(),
-                spans: spans(&o.shown, 0, canvas, false, content),
+                spans: spans(&o.shown, 0, canvas, content),
                 media: Some(m),
                 place,
                 ..Part::default()
@@ -436,7 +550,7 @@ fn object_part(
         what => Part {
             name: o.name.clone(),
             content: Some(content_of(what, &first)?),
-            spans: spans(&o.shown, 0, canvas, false, content),
+            spans: spans(&o.shown, 0, canvas, content),
             place,
             ..Part::default()
         },
@@ -576,6 +690,8 @@ impl SeqMut<'_> {
             clip.effects = part.effects.clone();
             clip.effects.extend(span.face_blur.clone());
             clip.keyframes = keyframes(&places, len, span.fade_in_ms, span.fade_out_ms);
+            clip.object = part.object;
+            clip.shrinks = part.shrinks.clone();
             ids.push(clip.id);
             track.clips.push(clip);
         }
@@ -588,7 +704,81 @@ impl SeqMut<'_> {
             TrackKind::Video => self.tracks.insert(0, track),
             TrackKind::Audio => self.tracks.push(track),
         }
+        self.place_screen(&ids, part.zooms, part.zooms_on_canvas);
         ids
+    }
+
+    /// The zooms of a take's screen just placed as `clips`: on them (`zooms`, else those it did
+    /// live), or (`on_canvas`) on the canvas's zoom track, looking where they did, the cameras its
+    /// look names staying put.
+    pub(crate) fn place_screen(&mut self, clips: &[Id], zooms: Option<Vec<Zoom>>, on_canvas: bool) {
+        let Some(m) = clips.first().and_then(|c| self.clip(*c)).and_then(|c| self.media(c.media)) else { return };
+        if m.screen.is_none() {
+            return;
+        }
+        let zooms = zooms.unwrap_or_else(|| m.live_zooms());
+        for c in clips {
+            if let Some(c) = self.clip_mut(*c) {
+                c.zooms = zooms.clone();
+            }
+        }
+        if on_canvas {
+            for c in clips {
+                self.zooms_to_canvas(*c, None);
+            }
+        }
+    }
+
+    /// Moves a screen clip's zooms (`only`: that one, by its place in the clip's) onto the canvas's
+    /// zoom track: when they were, as far in, looking at the same place on the canvas (or at the
+    /// pointer still), the cameras its look shrinks staying put and getting as small. One is left
+    /// where it is when another zoom of the canvas is there. How many moved.
+    pub fn zooms_to_canvas(&mut self, clip: Id, only: Option<usize>) -> usize {
+        let Some(c) = self.clip(clip).cloned() else { return 0 };
+        let Some(m) = self.media(c.media).cloned() else { return 0 };
+        let look = m.screen.as_ref().and_then(|s| s.look.clone());
+        // the cameras it shrinks, by their media here
+        let stay: Vec<Id> = look
+            .iter()
+            .flat_map(|l| &l.shrink)
+            .filter_map(|o| self.tracks.iter().flat_map(|t| &t.clips).find(|c| c.object == Some(*o)).map(|c| c.media))
+            .collect();
+        let mut moved = Vec::new();
+        for (i, z) in c.zooms.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)) {
+            let (s0, s1) = (z.start_ms.max(c.in_ms), z.end_ms.min(c.out_ms));
+            if s1 <= s0 {
+                continue;
+            }
+            let at = |s: u64| c.start_ms + c.rel_of((s - c.in_ms) as f64).round() as u64;
+            let (a, b) = (at(s0), at(s1));
+            if self.zooms.iter().any(|o| a < o.end_ms && o.start_ms < b) {
+                continue;
+            }
+            let focus = match z.focus {
+                Focus::Pointer => Focus::Pointer,
+                Focus::Point { x, y } => {
+                    let half = 0.5 / z.scale.max(1.0);
+                    // (what it showed the middle of: its view stays on the screen)
+                    let p = (x.clamp(half, 1.0 - half), y.clamp(half, 1.0 - half));
+                    let (x, y) = self.view().point_of(&c, &m, p, a);
+                    // and the canvas's on the canvas
+                    Focus::Point { x: x.clamp(half, 1.0 - half), y: y.clamp(half, 1.0 - half) }
+                }
+            };
+            let to = look.as_ref().map_or(0.65, |l| l.shrink_to);
+            self.zooms.push(Zoom { auto: z.auto, stay: stay.clone(), stay_to: to, ..Zoom::new(a, b, z.scale, focus) });
+            moved.push((i, (z.start_ms, z.end_ms)));
+        }
+        self.zooms.sort_by_key(|z| z.start_ms);
+        if let Some(c) = self.clip_mut(clip) {
+            let mut i = 0;
+            c.zooms.retain(|_| {
+                i += 1;
+                !moved.iter().any(|(m, _)| *m == i - 1)
+            });
+            c.zooms_gone.extend(moved.iter().map(|m| m.1));
+        }
+        moved.len()
     }
 
     /// A raw recording's guests' own pictures among `clips` (their files, placed by
@@ -629,6 +819,8 @@ impl SeqMut<'_> {
                 cl.radius = look.radius;
                 cl.flip_h = look.flip_h;
                 cl.flip_v = look.flip_v;
+                cl.object = Some(o.id);
+                cl.shrinks = o.shrinks.clone().map(Box::new);
             }
         }
         made

@@ -190,9 +190,15 @@ pub struct Media {
     pub tracks: Vec<String>,
     /// A studio_take's own zooms (source time), drawn by its camera inside its look; `None`: its
     /// look's own. In a project they're moved onto the sequence's zoom track
-    /// ([`Sequence::absorb_take_zooms`]), which zooms the whole canvas, and left empty here.
+    /// ([`Sequence::absorb_take_zooms`]), which zooms the whole canvas, and left empty here. (A take's
+    /// screen with a `screen` has none here: they're on its clips.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zooms: Option<Vec<crate::edit::Zoom>>,
+    /// A take's screen as it was live and as it looks now: its picture is its own, placed as any
+    /// other, its zooms on its clips. `None` with a `studio_take`: one from before those were kept,
+    /// drawn across the frame with its look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Box<crate::take_screen::TakeScreen>>,
     /// The bin (folder) it's in, in the media panel; `None`: the top.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<String>,
@@ -237,6 +243,7 @@ impl Media {
                 Vec::new()
             },
             zooms: None,
+            screen: None,
             bin: None,
             tags: Vec::new(),
             composition: None,
@@ -245,9 +252,8 @@ impl Media {
     }
 
     /// A Studio studio_take as layers, as its scene was (its `scene.json`): each layer in drawing
-    /// order where it was (cameras, pictures, video files, text, colours), with the screen drawn
-    /// with its look across the frame (when it has one) where its layer was, so what was behind
-    /// it stays behind it; then each recorded mixer track's sound. A studio_take without a scene:
+    /// order where it was (cameras, pictures, video files, text, colours, the screen with its look);
+    /// then each recorded mixer track's sound. A studio_take without a scene:
     /// its parts ([`Media::studio_take_parts`]), unplaced.
     pub fn studio_take_layout(folder: &Path) -> Vec<Part> {
         let mut out = Media::studio_take_layout_of(folder);
@@ -267,7 +273,7 @@ impl Media {
         }
         let parts = Media::studio_take_parts(folder);
         let Some(scene) = lightair_store::studio_take_scene::StudioTakeScene::read(folder) else {
-            return parts.into_iter().map(Part::of).collect();
+            return parts.into_iter().map(|m| crate::raw_layout::old_screen(folder, m)).collect();
         };
         let studio_take: serde_json::Value = std::fs::read(folder.join("take.json"))
             .ok()
@@ -288,16 +294,28 @@ impl Media {
         if screen.is_some()
             && let Some(main) = parts.first()
         {
-            // named as its layer was in the scene
-            let named = screen_layer.map(|i| scene.objects[i].name.clone());
-            screen_part = Some(Part { name: named.unwrap_or_else(|| "Screen".into()), ..Part::of(main.clone()) });
+            // named as its layer was in the scene, and where that was
+            let layer = screen_layer.map(|i| &scene.objects[i]);
+            screen_part = Some(Part {
+                name: layer.map_or_else(|| "Screen".into(), |l| l.name.clone()),
+                place: layer.map(|l| Placement {
+                    x: l.x,
+                    y: l.y,
+                    w: l.w,
+                    h: l.h,
+                    rotation: l.rotation,
+                    opacity: l.opacity,
+                    canvas: scene.canvas,
+                }),
+                ..crate::raw_layout::old_screen(folder, main.clone())
+            });
         }
         // a screen with no layer of its own goes at the back
         if screen_layer.is_none() {
             out.extend(screen_part.take());
         }
         for (i, layer) in scene.objects.iter().enumerate() {
-            // the screen, with its look, across the frame, where its layer was
+            // the screen, with its look, where its layer was
             if Some(i) == screen_layer {
                 out.extend(screen_part.take());
             }
@@ -472,6 +490,7 @@ impl Media {
             transcript: None,
             tracks: Vec::new(),
             zooms: None,
+            screen: None,
             bin: None,
             tags: Vec::new(),
             composition: None,
@@ -961,6 +980,20 @@ pub struct Clip {
     /// splits or is copied).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<ClipMarker>,
+    /// A take's screen: its zooms (its medium's time, in order), which move only the picture inside
+    /// its box ([`crate::screen_zoom`]); and the stretches where the person deleted or moved one
+    /// its look had made, so making them again leaves those alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zooms: Vec<crate::edit::Zoom>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zooms_gone: Vec<(u64, u64)>,
+    /// The object it was in a raw take's show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<Id>,
+    /// A take's camera: what shrinks with it and towards where, while a screen that names it is
+    /// zoomed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrinks: Option<Box<lightair_store::raw_timeline::Shrinks>>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1369,6 +1402,13 @@ pub struct Part {
     pub effects: Vec<ClipEffect>,
     /// The raw recording it's from.
     pub take: Option<PathBuf>,
+    /// The object it was in that show, and how it shrinks when it's a camera.
+    pub object: Option<Id>,
+    pub shrinks: Option<Box<lightair_store::raw_timeline::Shrinks>>,
+    /// A screen's zooms, when they aren't its medium's own ([`Media::live_zooms`]); and whether they
+    /// go on the canvas's zoom track instead of its clips.
+    pub zooms: Option<Vec<crate::edit::Zoom>>,
+    pub zooms_on_canvas: bool,
 }
 
 /// A stretch of a raw recording a part showed for: from `at_ms` (the recording's clock) for
@@ -1592,6 +1632,10 @@ impl Clip {
             role: None,
             background: None,
             markers: Vec::new(),
+            zooms: Vec::new(),
+            zooms_gone: Vec::new(),
+            object: None,
+            shrinks: None,
             extra: Default::default(),
         }
     }
@@ -1849,10 +1893,22 @@ impl Track {
     }
 }
 
+/// The version of a new timeline: a zoom on its zoom track moves everything on the canvas, cameras too,
+/// but those ticked to stay put ([`crate::edit::Zoom::stay`]).
+pub const SEQUENCE_VERSION: u32 = 1;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// The sequence. Tracks are in display order: video tracks first, the top one in front; then
 /// audio tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequence {
+    /// How its zooms work ([`SEQUENCE_VERSION`]); 0: made before that, when a zoom of the canvas left
+    /// a take's cameras where they were.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub version: u32,
     pub size: (u32, u32),
     /// Frames a second (23.976, 29.97… too; projects from before wrote a whole number). Read
     /// as an exact fraction by [`Sequence::rate`] (29.97 is 30000/1001, however it was written):
@@ -2374,6 +2430,7 @@ impl Media {
             transcript: None,
             tracks: Vec::new(),
             zooms: None,
+            screen: None,
             bin: None,
             tags: Vec::new(),
             composition: None,
@@ -2479,6 +2536,7 @@ impl Sequence {
     /// Empty: one video track and one audio track.
     pub fn new(size: (u32, u32), fps: u32) -> Sequence {
         Sequence {
+            version: SEQUENCE_VERSION,
             size,
             fps: fps as f64,
             non_drop: false,
@@ -3262,7 +3320,12 @@ impl SeqMut<'_> {
         // each object at its own times
         let timed = parts.iter().any(|p| !p.spans.is_empty());
         // (into an empty sequence: its empty starting tracks give way to the take's own)
-        let fresh = timed && self.tracks.iter().all(|t| t.clips.is_empty());
+        let empty = self.tracks.iter().all(|t| t.clips.is_empty());
+        let fresh = timed && empty;
+        // (nothing in it was made by the old rules)
+        if empty && self.zooms.is_empty() {
+            self.version = SEQUENCE_VERSION;
+        }
         let unused: Vec<Id> = if fresh { self.tracks.iter().map(|t| t.id).collect() } else { Vec::new() };
         let mut start: Option<u64> = timed.then(|| {
             at.unwrap_or_else(|| {
@@ -3272,27 +3335,31 @@ impl SeqMut<'_> {
         let mut pictures = 0;
         let mut placed_all: Vec<Id> = Vec::new();
         for mut part in parts {
-            if !part.spans.is_empty()
-                && let Some(t) = start
-            {
-                if let Some(m) = &mut part.media
-                    && m.studio_take.is_some()
-                    && let (Some(dir), Some(item)) = (look_dir, m.item)
-                {
-                    m.look = Some(dir.join(format!("{item}.json")));
-                }
-                placed_all.extend(self.place_timed(part, t));
-                continue;
-            }
             if let Some(m) = &mut part.media
                 && m.studio_take.is_some()
                 && let (Some(dir), Some(item)) = (look_dir, m.item)
             {
-                m.look = Some(dir.join(format!("{item}.json")));
+                let look = dir.join(format!("{item}.json"));
+                match m.screen.as_ref().map(|s| s.recorded) {
+                    None => m.look = Some(look),
+                    // (from before takes kept their screens' looks: as it was made to look since)
+                    Some(false) if let Ok(edit) = crate::edit::Edit::load(&look) => {
+                        crate::raw_layout::looks_as(&mut part, &edit)
+                    }
+                    Some(_) => {}
+                }
             }
+            if !part.spans.is_empty()
+                && let Some(t) = start
+            {
+                placed_all.extend(self.place_timed(part, t));
+                continue;
+            }
+            let screen = part.media.as_ref().is_some_and(|m| m.screen.is_some()).then(|| part.zooms.take());
             let video = part.media.as_ref().is_some_and(|m| m.kind == MediaKind::Video);
             let unplaced = part.place.is_none();
             let quiet = part.mute_own_sound;
+            let part_canvas = part.zooms_on_canvas;
             let placed = match start {
                 Some(t) => self.place_part(part, t, len, None),
                 // the first: where it was dropped (or the main track's end)
@@ -3319,6 +3386,9 @@ impl SeqMut<'_> {
                 start = self.clip(c).map(|c| c.start_ms);
             }
             placed_all.push(c);
+            if let Some(zooms) = screen {
+                self.place_screen(&[c], zooms, part_canvas);
+            }
             // a video's sound on an audio track of its own, linked (one per audio track of its file)
             let sounds = self.detach_sounds(c);
             if quiet {
@@ -3580,6 +3650,9 @@ impl SeqMut<'_> {
             grade: None,
             role: None,
             background: None,
+            zooms: Vec::new(),
+            zooms_gone: Vec::new(),
+            shrinks: None,
             ..cl
         };
         let id = sound.id;
@@ -3643,7 +3716,9 @@ impl SeqMut<'_> {
             .iter()
             // a take not on this device yet keeps its own (its look can't be read)
             .filter(|m| {
-                m.studio_take.as_ref().is_some_and(|f| f.is_dir()) && m.zooms.as_ref().is_none_or(|z| !z.is_empty())
+                m.fills_frame()
+                    && m.studio_take.as_ref().is_some_and(|f| f.is_dir())
+                    && m.zooms.as_ref().is_none_or(|z| !z.is_empty())
             })
             .map(|m| m.id)
             .collect();
@@ -3669,7 +3744,7 @@ impl SeqMut<'_> {
                     if self.zooms.iter().any(|o| a < o.end_ms && o.start_ms < b) {
                         continue;
                     }
-                    self.zooms.push(crate::edit::Zoom { start_ms: a, end_ms: b, ..*z });
+                    self.zooms.push(crate::edit::Zoom { start_ms: a, end_ms: b, ..z.clone() });
                 }
             }
             self.zooms.sort_by_key(|z| z.start_ms);
@@ -3868,9 +3943,11 @@ pub fn media_of(media: &[Media], id: Id) -> Option<&Media> {
     media.iter().find(|m| m.id == id)
 }
 
-/// Adds `m` to `media` unless its file is there already; its id (or the one already there's).
+/// Adds `m` to `media` unless its file is there already; its id (or the one already there's). A
+/// screen shown by two objects of a show is there for each: they look their own way.
 fn add_media_to(media: &mut Vec<Media>, m: Media) -> Id {
-    if let Some(e) = media.iter().find(|e| e.path == m.path) {
+    let object = |m: &Media| m.screen.as_ref().map(|s| s.object);
+    if let Some(e) = media.iter().find(|e| e.path == m.path && object(e) == object(&m)) {
         return e.id;
     }
     let id = m.id;
@@ -4306,6 +4383,7 @@ impl Project {
         let mut nested = Sequence::new(s.size, 30);
         nested.fps = s.fps;
         nested.non_drop = s.non_drop;
+        nested.version = s.version;
         nested.background = s.background.clone();
         nested.tracks = used
             .iter()
@@ -4783,6 +4861,7 @@ mod tests {
             transcript: None,
             tracks: Vec::new(),
             zooms: None,
+            screen: None,
             bin: None,
             tags: Vec::new(),
             composition: None,

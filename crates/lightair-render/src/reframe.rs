@@ -253,8 +253,7 @@ fn pointer_study(
     (from_ms, to_ms): (u64, u64),
     progress: &mut dyn FnMut(f32) -> bool,
 ) -> Result<Study, MediaError> {
-    let log = lightair_store::input_log::Log::read(&folder.join("input.bin"))
-        .map_err(|_| MediaError::Unreadable(folder.join("input.bin")))?;
+    let log = media.take_log().ok_or_else(|| MediaError::Unreadable(folder.join("input.bin")))?;
     let track = crate::pointer::Track::build(&log, media.duration_ms.max(to_ms), 0.4);
     let mut places = Vec::new();
     let step = 1000.0 / 30.0;

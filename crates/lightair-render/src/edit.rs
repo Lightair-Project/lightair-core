@@ -28,8 +28,9 @@ pub enum Focus {
 }
 
 /// A zoom: from `start_ms` to `end_ms` (source time) the screen is magnified `scale` times
-/// around `focus`; easing in and out is the zoom engine's.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// around `focus`; easing in and out is the zoom engine's. On a take's screen it moves only the
+/// picture inside its box ([`crate::screen_zoom`]); on a canvas's zoom track, everything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Zoom {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -42,6 +43,63 @@ pub struct Zoom {
     /// of zooming the whole frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loupe: Option<Loupe>,
+    /// On a take's screen: how it was live, when it's one the screen did then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveZoom>,
+    /// It plays just as it was live (its recorded movement), not by its own numbers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_live: bool,
+    /// On a take's screen: how it moves, 0 focused (quick) .. 1 smooth (`None`: as the screen's look
+    /// says).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<f32>,
+    /// On the canvas: the cameras (their media) that stay put while it's in, and get smaller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stay: Vec<lightair_model::Id>,
+    /// How small those get with it all the way in (a share of their size).
+    #[serde(default = "stay_to", skip_serializing_if = "is_stay_to")]
+    pub stay_to: f32,
+    /// On the canvas: how it moves and blurs, when that isn't the usual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feel: Option<CanvasFeel>,
+}
+
+fn stay_to() -> f32 {
+    0.65
+}
+
+fn is_stay_to(v: &f32) -> bool {
+    *v == stay_to()
+}
+
+/// How a zoom on a take's screen was live (the medium's time): when it went in, when it began to
+/// go out, when it was out, how far in, and where it looked.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LiveZoom {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub to_ms: u64,
+    pub scale: f32,
+    pub focus: Focus,
+}
+
+/// How a zoom of the whole canvas moves: its pace (1 the usual; 0.4 slower .. 2.5 faster), whether it
+/// overshoots a little and settles, or cuts straight over; and its motion blur, with how long the
+/// shutter is open (degrees of a frame).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanvasFeel {
+    pub speed: f32,
+    pub springy: bool,
+    pub instant: bool,
+    pub motion_blur: bool,
+    pub shutter: f32,
+}
+
+impl Default for CanvasFeel {
+    fn default() -> Self {
+        CanvasFeel { speed: 1.0, springy: false, instant: false, motion_blur: true, shutter: 180.0 }
+    }
 }
 
 /// A loupe's shape and size.
@@ -62,7 +120,48 @@ impl Default for Loupe {
 impl Zoom {
     /// A new zoom of the whole frame.
     pub fn new(start_ms: u64, end_ms: u64, scale: f32, focus: Focus) -> Zoom {
-        Zoom { start_ms, end_ms, scale, focus, auto: false, loupe: None }
+        Zoom {
+            start_ms,
+            end_ms,
+            scale,
+            focus,
+            auto: false,
+            loupe: None,
+            live: None,
+            as_live: false,
+            motion: None,
+            stay: Vec::new(),
+            stay_to: stay_to(),
+            feel: None,
+        }
+    }
+
+    /// One a take's screen did live, playing as it was.
+    pub fn as_live(live: LiveZoom) -> Zoom {
+        Zoom {
+            auto: true,
+            live: Some(live),
+            as_live: true,
+            ..Zoom::new(live.start_ms, live.end_ms, live.scale, live.focus)
+        }
+    }
+
+    /// Changed by the person: it's theirs from here on, and moves by its own numbers.
+    pub fn edited(&mut self) {
+        self.auto = false;
+        self.as_live = false;
+    }
+
+    /// Back to how it was live, when it was one.
+    pub fn back_to_live(&mut self) {
+        if let Some(live) = self.live {
+            *self = Zoom::as_live(live);
+        }
+    }
+
+    /// How it moves over the canvas.
+    pub fn canvas_feel(&self) -> CanvasFeel {
+        self.feel.unwrap_or_default()
     }
 }
 
@@ -95,11 +194,27 @@ pub struct Pointer {
     /// Fade the pointer out while keys are pressed.
     #[serde(default)]
     pub hide_typing: bool,
+    /// How long it has to have been still to fade (s; 0: the usual, two).
+    #[serde(default)]
+    pub idle_s: f32,
+    /// Turned a little by its speed as it moves.
+    #[serde(default = "yes")]
+    pub tilt: bool,
 }
 
 impl Default for Pointer {
     fn default() -> Self {
-        Pointer { style: 0, size: 1.5, smoothing: 0.5, hidden: false, clicks: 2, idle_hide: false, hide_typing: false }
+        Pointer {
+            style: 0,
+            size: 1.5,
+            smoothing: 0.5,
+            hidden: false,
+            clicks: 2,
+            idle_hide: false,
+            hide_typing: false,
+            idle_s: 0.0,
+            tilt: true,
+        }
     }
 }
 

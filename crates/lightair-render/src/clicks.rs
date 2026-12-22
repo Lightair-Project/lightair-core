@@ -14,7 +14,6 @@ use std::time::SystemTime;
 use lightair_model::ClickKind;
 use lightair_store::input_log::{Entry, Log};
 
-use crate::edit::Edit;
 use crate::sequence::{SeqRef, TakeRole, TrackKind};
 
 /// The sounds' sample rate.
@@ -161,6 +160,17 @@ fn click_times(folder: &std::path::Path) -> Arc<Vec<u64>> {
     times
 }
 
+/// The times (ms of its medium) of the clicks on a take's screen: of two, each has its own.
+fn clicks_on(m: &crate::sequence::Media) -> Arc<Vec<u64>> {
+    let Some(log) = m.take_log() else { return Arc::default() };
+    let (x, y, w, h) = crate::zoom::display(&log);
+    let on = |r: &lightair_store::input_log::Record| match r.entry {
+        Entry::Down { x: cx, y: cy, .. } => cx >= x && cy >= y && cx < x + w && cy < y + h,
+        _ => false,
+    };
+    Arc::new(log.records.iter().filter(|r| on(r)).map(|r| r.at.as_millis() as u64).collect())
+}
+
 /// The clicks to sound in `seq`: every take clip's, for the takes whose look turns click sounds
 /// on, placed on the timeline through the clip's cuts and speed, the hidden stretches left out.
 pub fn clicks_of(seq: SeqRef<'_>) -> Vec<Click> {
@@ -169,13 +179,12 @@ pub fn clicks_of(seq: SeqRef<'_>) -> Vec<Click> {
         for c in t.clips.iter().filter(|c| c.content.is_none() && !c.muted && c.role != Some(TakeRole::Camera)) {
             let Some(m) = seq.media(c.media) else { continue };
             let Some(folder) = &m.studio_take else { continue };
-            let look = m.look.clone().unwrap_or_else(|| folder.join("edit.json"));
-            let Ok(edit) = Edit::load(&look) else { continue };
+            let Some(edit) = m.saved_edit() else { continue };
             let sound = edit.click_sound;
             if !sound.on || sound.volume <= 0.0 || edit.pointer.hidden {
                 continue;
             }
-            let times = click_times(folder);
+            let times = if m.screen.is_some() { clicks_on(m) } else { click_times(folder) };
             for &s in times.iter().filter(|&&s| s >= c.in_ms && s < c.out_ms) {
                 if edit.pointer_hidden.iter().any(|&(a, b)| a <= s && s < b) {
                     continue;
@@ -255,7 +264,11 @@ pub fn preview(kind: ClickKind, volume: f32) {
     let volume = volume.clamp(0.0, 1.0);
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("afplay").arg("-v").arg(format!("{:.2}", (volume * 2.0).min(1.0))).arg(&path).spawn();
+        let _ = std::process::Command::new("afplay")
+            .arg("-v")
+            .arg(format!("{:.2}", (volume * 2.0).min(1.0)))
+            .arg(&path)
+            .spawn();
     }
     #[cfg(windows)]
     {

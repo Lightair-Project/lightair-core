@@ -237,7 +237,11 @@ impl crate::sequence::SeqMut<'_> {
         times.dedup();
         let keys: Vec<crate::sequence::VolumeKey> = times
             .into_iter()
-            .map(|t| crate::sequence::VolumeKey { at_ms: t - start, volume: c.volume_at(t) * curve.gain_at(t as f64), bend: 0.0 })
+            .map(|t| crate::sequence::VolumeKey {
+                at_ms: t - start,
+                volume: c.volume_at(t) * curve.gain_at(t as f64),
+                bend: 0.0,
+            })
             .collect();
         c.volume_keys = keys;
         c.volume = base;

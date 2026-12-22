@@ -11,8 +11,9 @@ use lightair_audio::dsp::Plugin;
 /// The effect kind of a plugin insert, in Live's strips and the Editor's tracks alike.
 pub const KIND: &str = "audio.plugin";
 
-type Loader =
-    dyn Fn(lightair_model::Id, &serde_json::Map<String, serde_json::Value>, u32, bool) -> Option<Arc<dyn Plugin>> + Send + Sync;
+type Loader = dyn Fn(lightair_model::Id, &serde_json::Map<String, serde_json::Value>, u32, bool) -> Option<Arc<dyn Plugin>>
+    + Send
+    + Sync;
 
 static LOADER: OnceLock<Box<Loader>> = OnceLock::new();
 

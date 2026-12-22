@@ -280,7 +280,8 @@ pub fn chapters(seq: &crate::sequence::Sequence, (start, end): (u64, u64), mode:
     if mode == ChapterMode::Off {
         return Vec::new();
     }
-    let within: Vec<&crate::sequence::Marker> = seq.markers.iter().filter(|m| (start..end).contains(&m.at_ms)).collect();
+    let within: Vec<&crate::sequence::Marker> =
+        seq.markers.iter().filter(|m| (start..end).contains(&m.at_ms)).collect();
     let marked = within.iter().any(|m| is_chapter_marker(m));
     let mut picked: Vec<&crate::sequence::Marker> =
         within.into_iter().filter(|m| !marked || is_chapter_marker(m)).collect();

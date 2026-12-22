@@ -351,7 +351,9 @@ impl Clip {
     pub fn grade_at(&self, t: u64) -> Option<crate::grade::Grade> {
         // (its keyed sets of curves blended to now)
         let mut g = self.grade.as_ref()?.at(t.saturating_sub(self.start_ms));
-        for (name, w) in [("lift", &mut g.lift), ("gamma", &mut g.gamma), ("gain", &mut g.gain), ("offset", &mut g.offset)] {
+        for (name, w) in
+            [("lift", &mut g.lift), ("gamma", &mut g.gamma), ("gain", &mut g.gain), ("offset", &mut g.offset)]
+        {
             w.r = self.prop_at(&format!("grade.{name}.r"), t, w.r);
             w.g = self.prop_at(&format!("grade.{name}.g"), t, w.g);
             w.b = self.prop_at(&format!("grade.{name}.b"), t, w.b);

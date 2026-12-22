@@ -367,9 +367,7 @@ impl PixelBuffer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let mut from = whole.as_image_copy();
@@ -400,9 +398,8 @@ impl PixelBuffer {
             let mut out = Vec::with_capacity(w as usize * h as usize * 4);
             for y in top as usize..(top + h) as usize {
                 // SAFETY: the box is inside the picture (checked above), locked for reading
-                let row = unsafe {
-                    std::slice::from_raw_parts(base.add(y * stride + left as usize * 4), w as usize * 4)
-                };
+                let row =
+                    unsafe { std::slice::from_raw_parts(base.add(y * stride + left as usize * 4), w as usize * 4) };
                 for p in row.as_chunks::<4>().0 {
                     out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
                 }

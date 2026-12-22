@@ -19,20 +19,34 @@
 //! transition it played: the objects going stay until it's over, fading out, the ones coming
 //! fade in. An object shown, hidden or moved during the take starts a stretch, ends one or adds a
 //! place to it; text edited live starts a stretch with its new look.
+//!
+//! How each screen zooms, shows its pointer, clicks and keys, and which cameras shrink with it is
+//! kept whole ([`TimedObject::screen`]); what that did, moment by moment, is in `views.bin`
+//! ([`crate::views`]). The file is written as the take goes ([`TimelineRecorder::save`]), so one
+//! that stops abruptly has it up to then.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use lightair_model::{Id, Scene, ShapeKind, Source, TransitionKind, TransitionSettings, Workspace, kinds};
+use lightair_model::{
+    Id, Scene, ScreenZoomPointer, ShapeKind, Source, TransitionKind, TransitionSettings, Workspace, kinds,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::studio_take_scene::What;
 
 pub const FILE: &str = "timeline.json";
 
+/// The version of a timeline that keeps its screens' looks and `views.bin` beside it: the Editor
+/// plays its zooms, pointers and shrinking cameras as they were. 0: recorded before that.
+pub const VERSION: u32 = 1;
+
 /// Places closer together than this replace each other (a drag lands as its last place, not
 /// every step of it).
 const MERGE_MS: u64 = 40;
+
+/// Looks set closer together than this replace each other (a slider's drag).
+const LOOK_MERGE_MS: u64 = 1_000;
 
 /// What a raw take does with a source's picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +160,36 @@ pub struct TimedObject {
     pub place: Place,
     /// When it showed (none: it never did).
     pub shown: Vec<Stretch>,
+    /// A screen: how it zoomed, showed the pointer, clicks and keys and shrank cameras (the last of
+    /// `looks`; none: it did none of it), and each way it did and from when, when it was changed
+    /// during the take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Box<ScreenZoomPointer>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub looks: Vec<(u64, Option<ScreenZoomPointer>)>,
+    /// A camera: what shrinks with it, and towards which picture's corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrinks: Option<Shrinks>,
+}
+
+/// How a camera shrinks while a screen that names it is zoomed in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shrinks {
+    /// The picture whose nearest corner it goes towards: the canvas (all of it), or its own
+    /// scene's picture where that's shown inside another.
+    pub area: Place,
+    /// The objects under it, which go along.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<Id>,
+}
+
+/// Where a take's zooms go in the Editor, when not on the screens they were of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Zooms {
+    /// The canvas's Zoom lane, over the whole picture, the cameras the screen's look names staying
+    /// put (a quick recording's).
+    Canvas,
 }
 
 /// A scene put on air during the take.
@@ -159,8 +203,14 @@ pub struct Switch {
     pub transition: TransitionSettings,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Timeline {
+    /// [`VERSION`] (0: written before it was).
+    #[serde(default)]
+    pub version: u32,
+    /// Where its zooms go in the Editor (`None`: on the screens they were of).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zooms: Option<Zooms>,
     /// The canvas's size (pixels).
     pub canvas: (u32, u32),
     pub duration_ms: u64,
@@ -223,7 +273,10 @@ impl Timeline {
     }
 
     fn write_as(&self, folder: &Path, file: &str) -> std::io::Result<()> {
-        std::fs::write(folder.join(file), serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
+        // (whole or not at all: it's written again and again while the take runs)
+        let part = folder.join(format!("{file}.part"));
+        std::fs::write(&part, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(part, folder.join(file))
     }
 }
 
@@ -237,13 +290,28 @@ struct Now {
     shown: bool,
     place: Place,
     look: Look,
+    /// A screen's look, and a camera's way of shrinking.
+    screen: Option<ScreenZoomPointer>,
+    shrinks: Option<Shrinks>,
+}
+
+/// Where `l` is, in a canvas that size.
+fn place_of(l: &lightair_model::Layout, (cw, ch): (f32, f32)) -> Place {
+    Place {
+        x: l.x / cw,
+        y: l.y / ch,
+        w: l.width * l.scale_x / cw,
+        h: l.height * l.scale_y / ch,
+        rotation: l.rotation,
+        opacity: l.opacity,
+    }
 }
 
 /// The objects of the scenes on air in `ws` (the program, then the overlays), bottom first, in
 /// the primary canvas; each scene's with its id. Sound-only sources left out.
 fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
     let expanded = ws.expand_nested();
-    let ws = expanded.as_ref().unwrap_or(ws);
+    let (engine, ws) = (ws, expanded.as_ref().unwrap_or(ws));
     let canvas = ws.primary_canvas();
     let (cw, ch) = (canvas.width.max(1) as f32, canvas.height.max(1) as f32);
     let scenes: Vec<&Scene> = ws
@@ -255,6 +323,8 @@ fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
     let mut out = Vec::new();
     let mut sources = HashMap::new();
     for scene in scenes {
+        // where the pictures of scenes shown inside this one come from (asked when a camera needs it)
+        let mut homes = None;
         for object in scene.flatten().objects {
             let Some(source) = object.source.and_then(|i| ws.sources.get(&i)) else { continue };
             if handling(source) == Handling::Sound {
@@ -269,6 +339,23 @@ fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
                 },
                 None => 0.0,
             };
+            let shrinks = kinds::is_camera(&source.kind).then(|| {
+                let homes = homes.get_or_insert_with(|| engine.nested_homes(scene.id, canvas.id));
+                let under = |s: &std::sync::Arc<Scene>| -> Option<Vec<Id>> {
+                    Some(s.objects[s.subtree(object.id)?].iter().map(|o| o.id).collect())
+                };
+                let (area, with) = match homes.get(&object.id) {
+                    Some(home) => (home.scene, home.under.clone()),
+                    None => (
+                        lightair_model::Layout::boxed(0.0, 0.0, cw, ch),
+                        engine.scenes.iter().find_map(under).unwrap_or_default(),
+                    ),
+                };
+                Shrinks {
+                    area: place_of(&area, (cw, ch)),
+                    with: with.into_iter().filter(|o| *o != object.id).collect(),
+                }
+            });
             out.push(Now {
                 id: object.id,
                 // (named by its address, as some are)
@@ -277,14 +364,9 @@ fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
                 source: source.id,
                 kind: source.kind.clone(),
                 shown: layout.is_some_and(|l| l.visible && l.opacity > 0.0),
-                place: Place {
-                    x: l.x / cw,
-                    y: l.y / ch,
-                    w: l.width * l.scale_x / cw,
-                    h: l.height * l.scale_y / ch,
-                    rotation: l.rotation,
-                    opacity: l.opacity,
-                },
+                place: place_of(&l, (cw, ch)),
+                screen: object.screen.clone().filter(|_| kinds::is_screen(&source.kind)),
+                shrinks,
                 look: Look {
                     crop: (l.crop.left, l.crop.top, l.crop.right, l.crop.bottom),
                     fill: l.fit == lightair_model::Fit::Fill,
@@ -342,6 +424,8 @@ impl TimelineRecorder {
             file,
             layers,
             timeline: Timeline {
+                version: VERSION,
+                zooms: None,
                 canvas: (canvas.width, canvas.height),
                 duration_ms: 0,
                 program: ws.program,
@@ -441,6 +525,9 @@ impl TimelineRecorder {
                         look: o.look,
                         place: o.place,
                         shown: Vec::new(),
+                        screen: o.screen.clone().map(Box::new),
+                        looks: Vec::new(),
+                        shrinks: o.shrinks.clone(),
                     });
                     self.index.insert(o.id, self.timeline.objects.len() - 1);
                     self.timeline.objects.len() - 1
@@ -453,6 +540,20 @@ impl TimelineRecorder {
                 object.effects = effects.clone();
             }
             object.name.clone_from(&o.name);
+            if object.screen.as_deref() != o.screen.as_ref() {
+                // (what it was until now, then each way it's set)
+                if object.looks.is_empty() {
+                    object.looks.push((0, object.screen.as_deref().cloned()));
+                }
+                match object.looks.last_mut() {
+                    Some((t, look)) if at_ms.saturating_sub(*t) < LOOK_MERGE_MS && *t > 0 => look.clone_from(&o.screen),
+                    _ => object.looks.push((at_ms, o.screen.clone())),
+                }
+                object.screen = o.screen.clone().map(Box::new);
+            }
+            if o.shrinks.is_some() {
+                object.shrinks.clone_from(&o.shrinks);
+            }
             // a definition changed (text edited live): a stretch of its own
             let changed = what.as_ref().filter(|w| {
                 let current = object.shown.last().and_then(|s| s.what.as_ref()).unwrap_or(&object.what);
@@ -542,15 +643,32 @@ impl TimelineRecorder {
         }
     }
 
+    /// Its zooms go there in the Editor, not on the screens they were of.
+    pub fn zooms_on(&mut self, zooms: Zooms) {
+        self.timeline.zooms = Some(zooms);
+    }
+
+    /// Writes it as it would be if the take ended at `at_ms`: a take that stops abruptly keeps that.
+    pub fn save(&self, at_ms: u64) -> std::io::Result<()> {
+        self.ended(at_ms).write_as(&self.folder, self.file)
+    }
+
     /// The take ended at `end_ms`: what's still showing shows until then. Written into the
     /// take's folder.
-    pub fn finish(mut self, end_ms: u64) -> Timeline {
-        for (_, i) in self.open.drain() {
-            if let Some(s) = self.timeline.objects[i].shown.last_mut() {
+    pub fn finish(self, end_ms: u64) -> Timeline {
+        let timeline = self.ended(end_ms);
+        let _ = timeline.write_as(&self.folder, self.file);
+        timeline
+    }
+
+    fn ended(&self, end_ms: u64) -> Timeline {
+        let mut timeline = self.timeline.clone();
+        for i in self.open.values() {
+            if let Some(s) = timeline.objects[*i].shown.last_mut() {
                 s.to_ms = end_ms.max(s.from_ms);
             }
         }
-        for o in &mut self.timeline.objects {
+        for o in &mut timeline.objects {
             for s in &mut o.shown {
                 // (a transition running past the end is cut there)
                 s.to_ms = s.to_ms.min(end_ms.max(s.from_ms));
@@ -558,8 +676,7 @@ impl TimelineRecorder {
             }
             o.shown.retain(|s| s.to_ms > s.from_ms);
         }
-        self.timeline.duration_ms = end_ms;
-        let _ = self.timeline.write_as(&self.folder, self.file);
-        self.timeline
+        timeline.duration_ms = end_ms;
+        timeline
     }
 }

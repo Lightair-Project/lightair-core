@@ -62,9 +62,9 @@ pub fn events_of(log: &Log) -> Vec<KeyEv> {
 
 // ------------------------------------------------------------------ labels
 
-use lightair_platform::input::modifiers::{ALT, COMMAND as CMD, CONTROL as CTRL, SHIFT};
 pub use lightair_platform::input::key_label as label;
 use lightair_platform::input::modifier_labels as modifier_caps;
+use lightair_platform::input::modifiers::{ALT, COMMAND as CMD, CONTROL as CTRL, SHIFT};
 
 /// A key that's shown on its own: Return, Enter, Esc, Tab, the arrows, function and page keys.
 fn is_special(label: &str) -> bool {
@@ -237,11 +237,7 @@ impl Track {
         // held: shown while the key is down (a lost key-up ends after a few seconds)
         let end = if g.open { g.end_ms.max(t_ms.min(g.start_ms + 5_000)) } else { g.end_ms };
         let gone = end + self.keys.stay_ms as u64;
-        if t_ms <= gone {
-            1.0
-        } else {
-            (1.0 - (t_ms - gone) as f32 / FADE_MS as f32).clamp(0.0, 1.0)
-        }
+        if t_ms <= gone { 1.0 } else { (1.0 - (t_ms - gone) as f32 / FADE_MS as f32).clamp(0.0, 1.0) }
     }
 
     /// What to draw over a frame `frame` pixels big at `t_ms`: the newest groups, side by side.
@@ -388,7 +384,13 @@ fn draw(caps: &[String], style: KeyStyle, h: f32) -> Raster {
             if style != KeyStyle::Outline
                 && let Some(p) = rounded(x, lip, *w, h, h * 0.2)
             {
-                pm.fill_path(&p, &paint(lip_rgb, if style == KeyStyle::Light { 1.0 } else { 0.55 }), FillRule::Winding, Transform::identity(), None);
+                pm.fill_path(
+                    &p,
+                    &paint(lip_rgb, if style == KeyStyle::Light { 1.0 } else { 0.55 }),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
             }
             if let Some(p) = rounded(x, 0.0, *w, h, h * 0.2) {
                 pm.fill_path(&p, &paint(face, face_alpha), FillRule::Winding, Transform::identity(), None);

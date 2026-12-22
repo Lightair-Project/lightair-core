@@ -34,14 +34,7 @@ fn main() {
             Keyframe { at_ms: 6_300, transform: at(-640.0, 340.0) },
         ];
     }
-    seq.zooms = vec![Zoom {
-        start_ms: 1_000,
-        end_ms: 3_500,
-        scale: 2.0,
-        focus: Focus::Point { x: 0.3, y: 0.35 },
-        auto: false,
-        loupe: None,
-    }];
+    seq.zooms = vec![Zoom::new(1_000, 3_500, 2.0, Focus::Point { x: 0.3, y: 0.35 })];
     let stretches = [
         ("still", 0, 800),
         ("zoom in", 1_000, 1_600),

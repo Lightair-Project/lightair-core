@@ -1388,6 +1388,12 @@ impl Compositor {
         self.wallpaper = picture.map(|(rgba, size)| (Self::texture_of(&self.device, &self.queue, rgba, size), size));
     }
 
+    /// The screen [`Compositor::render`] draws when its frame has no pixels of its own: a texture on
+    /// the shared device.
+    pub(crate) fn set_screen(&mut self, screen: wgpu::Texture, size: (u32, u32)) {
+        self.screen = Some((screen, size));
+    }
+
     /// Where the screen sits in the result (x, y, w, h), for a screen of `aspect`.
     pub fn screen_box(&self, aspect: f32) -> (f32, f32, f32, f32) {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
@@ -1420,8 +1426,10 @@ impl Compositor {
             self.wallpaper = raster.map(|rgba| (Self::texture_of(&self.device, &self.queue, &rgba, size), size));
             self.wallpaper_of = Some(wanted);
         }
-        // the screen's texture, made again only when its size changes
-        if self.screen.as_ref().is_none_or(|(_, s)| *s != f.screen_size) {
+        // the screen's texture, made again only when its size changes (none given: the one set,
+        // `Compositor::set_screen`)
+        if f.screen.is_empty() && self.screen.is_some() {
+        } else if self.screen.as_ref().is_none_or(|(_, s)| *s != f.screen_size) {
             let t = Self::texture_of(&self.device, &self.queue, f.screen, f.screen_size);
             self.screen = Some((t, f.screen_size));
         } else if let Some((t, s)) = &self.screen {
@@ -1621,9 +1629,10 @@ impl Compositor {
             Picture::Texture(t) => Some(t.clone()),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Picture::Buffer(b) => {
-                let hdr = self
-                    .extended
-                    .then_some(crate::convert::HdrTarget { white_nits: self.hdr_levels.0, peak_nits: self.hdr_levels.1 });
+                let hdr = self.extended.then_some(crate::convert::HdrTarget {
+                    white_nits: self.hdr_levels.0,
+                    peak_nits: self.hdr_levels.1,
+                });
                 let format = wgpu::TextureFormat::Rgba16Float;
                 let t = match b.is_direct() {
                     true => b.texture(&self.device),

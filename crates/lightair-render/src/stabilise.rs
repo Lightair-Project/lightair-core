@@ -532,7 +532,8 @@ fn motion(a: &Pyramid, b: &Pyramid) -> (Similarity, f32) {
             // on the way (a repeating pattern, something passing in front)
             let q = follow(a, b, p, guess)?;
             let back = follow(b, a, q, (p.0 - q.0, p.1 - q.1))?;
-            ((back.0 - p.0).powi(2) + (back.1 - p.1).powi(2) < 0.5).then_some(((p.0 - cx, p.1 - cy), (q.0 - cx, q.1 - cy)))
+            ((back.0 - p.0).powi(2) + (back.1 - p.1).powi(2) < 0.5)
+                .then_some(((p.0 - cx, p.1 - cy), (q.0 - cx, q.1 - cy)))
         })
         .collect();
     // too few to fit a turn to: the move most of them made (or, with none, the whole picture's),
