@@ -400,6 +400,10 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         let s = 1.0 - smoothstep(-blur, blur, d);
         // only outside the card: the inset shows the backdrop
         let outside = smoothstep(-1.0, 1.0, rounded_box(v.px - (u.shadow_rect.xy + u.shadow_rect.zw * 0.5), u.shadow_rect.zw * 0.5, u.mode.y));
+        // nothing behind it: the shadow alone, as see-through black
+        if (u.mode.z > 2.5) {
+            return vec4(0.0, 0.0, 0.0, u.dir_shadow.w * s * outside);
+        }
         c = c * (1.0 - u.dir_shadow.w * s * outside);
         return vec4(c, 1.0);
     }
@@ -851,6 +855,8 @@ pub struct Compositor {
     out_format: wgpu::TextureFormat,
     /// Frames start transparent instead of black (an export that keeps transparency).
     transparent: bool,
+    /// The screen's shadow is drawn with nothing behind it too.
+    shadow_alone: bool,
     /// A viewer's scopes and false colour, run on the frames drawn ([`Compositor::set_scope_link`]).
     scopes: Option<crate::scopes::ScopeTap>,
 }
@@ -1327,6 +1333,7 @@ impl Compositor {
             #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             out_format,
             transparent: false,
+            shadow_alone: false,
             scopes: None,
         };
         let pointer = rgb(0x0090FF);
@@ -1469,6 +1476,9 @@ impl Compositor {
         // nothing behind the screen (the frame as cleared)
         if self.wallpaper.is_some() {
             draws.push((back, Tex::Wallpaper, None, None));
+        } else if self.shadow_alone && self.look.shadow > 0.0 && framed {
+            back[14] = 3.0;
+            draws.push((back, Tex::Screen, None, None));
         }
         let (vx, vy, vw, vh) = f.view.rect();
         let mut screen = base([bx.0, bx.1, bx.2, bx.3]);
@@ -1653,6 +1663,12 @@ impl Compositor {
 
     pub fn set_transparent(&mut self, transparent: bool) {
         self.transparent = transparent;
+    }
+
+    /// The screen casts its shadow with nothing behind it too, on see-through (else only on a
+    /// backdrop).
+    pub(crate) fn set_shadow_alone(&mut self, on: bool) {
+        self.shadow_alone = on;
     }
 
     /// The decoder's buffers drawn this frame go back to it once the GPU has finished the frame

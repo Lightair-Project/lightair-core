@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lightair_model::Id;
 
-use super::{Pic, SequenceRenderer};
+use super::{Pic, SequenceRenderer, even};
 use crate::compose::{Compositor, Frame, Place, fit};
 use crate::edit::{Look, Zoom};
 use crate::media::Picture;
@@ -271,32 +271,43 @@ impl SequenceRenderer {
             }
         }
         if state.screen.framed()
-            && let Some(card) = self.card(m, &state.screen, &picture, size)
+            && let Some((card, size)) = self.card(m, &state.screen, &picture, size)
         {
             return (Picture::Texture(card), size, false);
         }
         (picture, size, false)
     }
 
-    /// `picture` with the card its look puts around it: space, what's behind it, round corners and a
-    /// shadow, in a picture of the same size.
-    fn card(&mut self, m: &Media, s: &TakeScreen, picture: &Picture, size: (u32, u32)) -> Option<wgpu::Texture> {
+    /// `picture` (`size`) with the card its look puts around it: space, what's behind it, round corners
+    /// and a shadow. As much larger than it as leaves the picture its own pixels inside, and its size.
+    fn card(
+        &mut self,
+        m: &Media,
+        s: &TakeScreen,
+        picture: &Picture,
+        screen: (u32, u32),
+    ) -> Option<(wgpu::Texture, (u32, u32))> {
+        let from = self.compositor.as_texture(picture, screen)?;
+        let most = crate::compose::shared_gpu().ok()?.device.limits().max_texture_dimension_2d.min(16_384) as f32;
+        let (w, h) = (screen.0 as f32, screen.1 as f32);
+        let grow = (1.0 / inner_box(m, s).2.max(0.05)).min(most / w.max(h).max(1.0)).max(1.0);
+        let size = (even(w * grow), even(h * grow));
         let of = (s.frame, s.backdrop.clone(), size);
         if self.screens.cards.get(&m.id).is_none_or(|c| c.of != of) {
             let mut compositor = Compositor::new(size, s.frame).ok()?;
             compositor.keep_on_gpu(true);
             compositor.set_transparent(s.backdrop.is_none());
+            compositor.set_shadow_alone(s.backdrop.is_none());
             if let Some(rgba) = s.backdrop.as_ref().and_then(|b| b.raster(size.0, size.1)) {
                 compositor.set_wallpaper(Some((&rgba, size)));
             }
             self.screens.cards.insert(m.id, Card { of, compositor });
         }
-        let from = self.compositor.as_texture(picture, size)?;
         let card = self.screens.cards.get_mut(&m.id)?;
-        card.compositor.set_screen(from, size);
+        card.compositor.set_screen(from, screen);
         let frame = Frame {
             screen: &[],
-            screen_size: size,
+            screen_size: screen,
             view: crate::zoom::View::WHOLE,
             pointer: None,
             pointer_px: 0.0,
@@ -307,7 +318,7 @@ impl SequenceRenderer {
             sharpen: 0.0,
         };
         card.compositor.render(&frame);
-        Some(card.compositor.target().clone())
+        Some((card.compositor.target().clone(), size))
     }
 
     /// What `clip` showed of its screen in the frame being drawn.
