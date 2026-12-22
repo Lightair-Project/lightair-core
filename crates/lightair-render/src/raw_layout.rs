@@ -108,6 +108,11 @@ impl Media {
 pub fn widget_notes(folder: &Path) -> Vec<String> {
     let Some(t) = Timeline::read(folder) else { return Vec::new() };
     let mut out: Vec<String> = t.pictures.iter().map(|(_, name, why)| format!("“{name}” is a video: {why}.")).collect();
+    let take = read_take(folder);
+    let blank = take["video"].as_array().into_iter().flatten().filter(|v| v["blank"] == true);
+    out.extend(blank.filter_map(|v| {
+        Some(format!("“{}” is blank: its page drew nothing while it recorded.", v["name"].as_str()?))
+    }));
     for o in &t.objects {
         let whats = std::iter::once(&o.what).chain(o.shown.iter().filter_map(|s| s.what.as_ref()));
         for w in whats {
