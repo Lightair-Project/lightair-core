@@ -73,6 +73,7 @@ impl Media {
         let pair = |v: &serde_json::Value| Some((v[0].as_u64()? as u32, v[1].as_u64()? as u32));
         let size = pair(&doc["size"])?;
         let info = CompositionInfo {
+            index: "index.html".into(),
             fps: pair(&doc["fps"]).unwrap_or((60, 1)),
             variables: serde_json::from_value(doc["variables"].clone()).unwrap_or_default(),
             hash: doc["hash"].as_str().unwrap_or("").to_string(),
@@ -104,7 +105,7 @@ impl Media {
 pub fn widget_notes(folder: &Path) -> Vec<String> {
     let Some(t) = Timeline::read(folder) else { return Vec::new() };
     let mut out: Vec<String> =
-        t.pictures.iter().map(|(_, name, why)| format!("“{name}” is its recorded picture: {why}.")).collect();
+        t.pictures.iter().map(|(_, name, why)| format!("“{name}” is a video: {why}.")).collect();
     for o in &t.objects {
         let whats = std::iter::once(&o.what).chain(o.shown.iter().filter_map(|s| s.what.as_ref()));
         for w in whats {

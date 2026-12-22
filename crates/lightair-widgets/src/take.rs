@@ -191,7 +191,7 @@ impl Instance {
         if self.custom.is_none() && catalog::by_kind(&self.kind).is_some() || self.held_to_bridge() {
             return Ok(());
         }
-        Err("it can load things from the internet by itself, so only its picture can be kept".into())
+        Err("it loads from the internet by itself".into())
     }
 }
 
