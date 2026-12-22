@@ -175,15 +175,26 @@ pub struct Timeline {
     pub pictures: Vec<(Id, String, String)>,
 }
 
-/// A source's settings as a take keeps them: a widget's page address and its key (which opens it
-/// on this computer) left out.
+/// A source's settings as a take keeps them: nothing secret (`lightair_model::secrets`: a browser
+/// source's address is only where it goes). The take needs none of it: what the source showed is in
+/// its file. The whole of it stays with the source in the workspace, found by its id.
 fn kept_settings(source: &Source) -> serde_json::Value {
     let mut s = source.settings.clone();
-    if s.get("widget").is_some_and(|w| w.is_object()) {
-        s["url"] = serde_json::Value::Null;
-        if let Some(w) = s["widget"].as_object_mut() {
-            w.remove("key");
+    // a widget's say which it is (what it was set to is in its own folder, when it's kept as data)
+    if let Some(w) = s.get("widget").filter(|w| w.is_object()) {
+        let mut kept = serde_json::json!({ "widget": { "id": w["id"], "kind": w["kind"] } });
+        for k in ["width", "height", "fps", "zoom"] {
+            if let Some(v) = s.get(k) {
+                kept[k] = v.clone();
+            }
         }
+        return kept;
+    }
+    // (the words of a text are what it shows)
+    let words = source.kind.starts_with("text_").then(|| s.get("text").cloned()).flatten();
+    lightair_model::secrets::clean(&mut s);
+    if let Some(w) = words {
+        s["text"] = w;
     }
     s
 }
@@ -260,7 +271,8 @@ fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
             };
             out.push(Now {
                 id: object.id,
-                name: object.name.clone(),
+                // (named by its address, as some are)
+                name: lightair_model::secrets::text(&object.name),
                 scene: scene.id,
                 source: source.id,
                 kind: source.kind.clone(),
@@ -522,7 +534,7 @@ impl TimelineRecorder {
                     let c = lightair_model::Colour::get(s, "color", lightair_model::Colour::WHITE);
                     Some(What::Colour { color: c.rgb_u32(), alpha: c.a as f32 / 255.0 })
                 }
-                _ => Some(What::StyledText { settings: s.clone() }),
+                _ => Some(What::StyledText { settings: kept_settings(source) }),
             },
         }
     }

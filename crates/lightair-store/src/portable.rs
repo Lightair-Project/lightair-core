@@ -19,6 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use lightair_model::Workspace;
+use lightair_model::secrets::named as secret_name;
 use serde_json::Value;
 
 use crate::StoreError;
@@ -106,26 +107,6 @@ pub fn export(dir: &Path, to: &Path) -> Result<Exported, StoreError> {
     files.extend(collected.values().map(|n| format!("assets/{n}")));
     out.files = files;
     Ok(out)
-}
-
-/// A setting's name that holds a secret.
-fn secret_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n == "key"
-        || [
-            "password",
-            "passwd",
-            "passphrase",
-            "secret",
-            "token",
-            "stream_key",
-            "streamkey",
-            "api_key",
-            "apikey",
-            "auth",
-        ]
-        .iter()
-        .any(|s| n.contains(s))
 }
 
 /// Walks `v`: secret settings out, file paths (absolute, or relative to `base`) to files that

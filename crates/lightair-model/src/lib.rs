@@ -14,6 +14,7 @@ pub mod kinds;
 pub mod model;
 pub mod nested;
 pub mod screen_layouts;
+pub mod secrets;
 pub mod templates;
 pub mod transition_look;
 

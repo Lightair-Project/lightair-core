@@ -101,8 +101,8 @@ impl StudioTakeScene {
                     What::Image { file: rel }
                 }
                 "ffmpeg_source" => match s["local_file"].as_str() {
-                    Some(p) => What::Video { path: PathBuf::from(p) },
-                    None => What::Other { kind: source.kind.clone() },
+                    Some(p) if !p.contains("://") => What::Video { path: PathBuf::from(p) },
+                    _ => What::Other { kind: source.kind.clone() },
                 },
                 k if k.starts_with("text_") => {
                     let (color, _) = colour_of(s, "color1");
@@ -120,7 +120,7 @@ impl StudioTakeScene {
                 k => What::Other { kind: k.to_string() },
             };
             objects.push(SceneObject {
-                name: object.name.clone(),
+                name: lightair_model::secrets::text(&object.name),
                 x: layout.x / cw,
                 y: layout.y / ch,
                 w: layout.width / cw,

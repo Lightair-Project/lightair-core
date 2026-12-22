@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lightair_live::{ChatEvent, Kind};
+use lightair_model::secrets;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -286,27 +287,26 @@ pub fn masked(url: &str) -> String {
     format!("{scheme}://{host}/#{}", &sha(url.as_bytes())[..12])
 }
 
-/// A setting named as a secret.
-fn is_secret(name: &str) -> bool {
-    let n: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
-    ["token", "secret", "password", "apikey", "jwt", "oauth", "cookie", "bearer", "credential"]
-        .iter()
-        .any(|s| n.contains(s))
-        || n == "key"
-        || n.ends_with("auth")
-}
-
 /// What a take never holds taken out of settings: secrets emptied, addresses its page fetches
 /// masked.
 fn cleaned(values: &mut Map<String, Value>, fetches: bool) {
     for (k, v) in values.iter_mut() {
         let Some(s) = v.as_str() else { continue };
-        if is_secret(k) {
+        if secrets::named(k) {
             *v = Value::String(String::new());
         } else if fetches && is_web(s) && !has_media_extension(s) {
             *v = Value::String(masked(s));
         }
     }
+}
+
+/// A page's code as the take keeps it: an address written out in it that holds a secret, or that the
+/// page reads, masked as its answers are (so it finds them). One put together as the page runs isn't
+/// seen here: only its parts are.
+fn cleaned_code(code: &str) -> String {
+    let read =
+        |u: &str| code.contains(&format!("lightair.fetch('{u}'")) || code.contains(&format!("lightair.fetch(\"{u}\""));
+    secrets::each_address(code, |u| (is_web(u) && (secrets::tells(u) || read(u))).then(|| masked(u)))
 }
 
 /// Whether the widget's page reads addresses through the bridge.
@@ -541,6 +541,9 @@ impl Recording {
         if let Value::Object(set) = &mut widget.fields {
             cleaned(set, reads);
         }
+        if let Some(c) = &mut widget.custom {
+            (c.html, c.css, c.js) = (cleaned_code(&c.html), cleaned_code(&c.css), cleaned_code(&c.js));
+        }
         let mut now = values;
         cleaned(&mut now, reads);
         let (tx, rx) = crossbeam_channel::unbounded::<String>();
@@ -562,7 +565,7 @@ impl Recording {
                     drawn: s.drawn,
                     size: s.size,
                     zoom: s.zoom,
-                    css: s.css.clone(),
+                    css: cleaned_code(&s.css),
                     fps: s.fps,
                     started_ms: s.started_ms,
                     duration_ms: 0,
@@ -943,7 +946,7 @@ fn moves(b: &[u8]) -> bool {
 fn variables(schema: &[fields::Field], now: &Map<String, Value>) -> Vec<Value> {
     schema
         .iter()
-        .filter(|f| !is_secret(&f.key))
+        .filter(|f| !secrets::named(&f.key))
         .filter_map(|f| {
             let kind = match f.kind.as_str() {
                 "button" | "hidden" | "sound-input" => return None,
