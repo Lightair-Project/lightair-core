@@ -378,7 +378,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "recording",
         title: "Record",
-        description: "Starts, stops, pauses or resumes recording the program, adds a chapter marker, splits the file, or tells whether it's recording.",
+        description: "Starts, stops, pauses or resumes recording the program, adds a chapter marker, splits the file, or tells whether it's recording. raw: whether recordings also keep every part on its own (each screen, camera, overlay and track), for the Editor; with `on` it's turned on or off, from the next recording.",
         actions: &[
             ("status", "record.status", ""),
             ("start", "record.start", ""),
@@ -387,7 +387,9 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("resume", "record.resume", ""),
             ("marker", "record.marker", ""),
             ("split", "record.split", ""),
+            ("raw", "record.raw", ""),
         ],
+        properties: r#"{"on": {"type": "boolean", "description": "raw: turn it on or off; left out, only tells"}}"#,
         effect: Effect::Destructive,
         ..BASE
     },
@@ -871,7 +873,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_zooms",
         title: "Editor zooms",
-        description: "The zoom track: zooms magnify the whole canvas for a while. add: one from `start_ms` (the playhead) to `end_ms` (3 s on), `scale` 1-8, looking at the pointer (`follow`) or at `x`, `y` (0-1); only over pictures, never over another zoom; set: changes zoom `zoom` (its number from 1; it's then no longer automatic); remove: takes it away; show: the zoom track drawn and played or not (`on`). It moves the cameras too, but those in `stay` (their media's ids), which stay put and get smaller, to `stay_to` (0.3-1) of their size. With `clip` (a raw recording's screen), add, set and remove are for that screen's own zooms, which move only the picture inside its box; to_canvas moves one of them (`zoom`) or all of them to the zoom track. editor_status zooms reads both.",
+        description: "The zoom track: zooms magnify the whole canvas for a while. add: one from `start_ms` (the playhead) to `end_ms` (3 s on), `scale` 1-8, looking at the pointer (`follow`) or at `x`, `y` (0-1); only over pictures, never over another zoom; set: changes zoom `zoom` (its number from 1; it's then no longer automatic); remove: takes it away; show: the zoom track drawn and played or not (`on`). It moves the cameras too, but those in `stay` (their media's ids), which stay put and get smaller, to `stay_to` (0.3-1) of their size. With `clip` (a screen recorded with Raw on), add, set and remove are for that screen's own zooms, which move only the picture inside its box; to_canvas moves one of them (`zoom`) or all of them to the zoom track. editor_status zooms reads both.",
         actions: &[
             ("add", "editor.zooms.add", ""),
             ("set", "editor.zooms.set", ""),
