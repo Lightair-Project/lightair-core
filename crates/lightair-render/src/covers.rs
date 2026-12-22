@@ -630,7 +630,7 @@ impl Project {
     /// anything was done.
     pub fn keep_covered(&mut self, before: &Before) -> bool {
         // (taken off whatever comes of it: they stand for this edit alone)
-        let mut acts: Vec<(Id, Vec<Id>)> = self.take_acts();
+        let acts = self.take_acts();
         let takes = |m: &Media| !covered(m).is_empty();
         let mut clips = self.canvases.iter().chain(&self.compounds).flat_map(|c| &c.sequence.tracks);
         // (most projects have no such take)
@@ -651,17 +651,17 @@ impl Project {
             if was == Some(now) {
                 continue;
             }
+            let acted = acts.iter().find(|a| a.0 == id).map(|a| a.1.as_slice()).unwrap_or_default();
             if let Some(was) = was {
-                let acted = acts.iter_mut().find(|a| a.0 == id).map(|a| std::mem::take(&mut a.1)).unwrap_or_default();
                 // (with anything else changed too, the covers come back: this can only refuse)
                 match rest(was) == rest(now) {
-                    true => did |= self.uncover(id, was, &acted, before),
+                    true => did |= self.uncover(id, was, acted, before),
                     false => did |= self.follow_covers(id, was, before),
                 }
             }
             did |= self.cover_bare(id, before);
             if let Some(was) = was {
-                did |= self.drop_idle_covers(id, was, before);
+                did |= self.drop_idle_covers(id, was, before, acted);
             }
         }
         did
@@ -808,8 +808,8 @@ impl Project {
     }
 
     /// Takes away the covers of sequence `id` that hid some of a cut before the edit and hide
-    /// nothing now.
-    fn drop_idle_covers(&mut self, id: Id, was: &Sequence, before: &Before) -> bool {
+    /// nothing now. (Never one the person `acted` on: hidden, it's there to be shown again.)
+    fn drop_idle_covers(&mut self, id: Id, was: &Sequence, before: &Before, acted: &[Id]) -> bool {
         let hides = |seq: &Sequence, all: &[Piece], c: Id| {
             let Some((t, i)) = seq.find(c) else { return false };
             let c = &seq.tracks[t].clips[i];
@@ -820,7 +820,11 @@ impl Project {
         let Some(s) = self.seq(id) else { return false };
         let now = pieces(s.seq, In::of(&s), 0);
         let covers = s.seq.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.cover.is_some());
-        let idle: Vec<Id> = covers.map(|c| c.id).filter(|c| hides(was, &then, *c) && !hides(s.seq, &now, *c)).collect();
+        let idle: Vec<Id> = covers
+            .map(|c| c.id)
+            .filter(|c| !acted.contains(c))
+            .filter(|c| hides(was, &then, *c) && !hides(s.seq, &now, *c))
+            .collect();
         let Some(mut s) = self.seq_mut(id) else { return false };
         for c in &idle {
             if let Some((t, i)) = s.find(*c) {
