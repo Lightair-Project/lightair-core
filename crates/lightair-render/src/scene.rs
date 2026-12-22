@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 use crate::compose::{Compositor, Cut, Layer, Pixels, Unpremultiply};
 use crate::media::Picture;
 use crate::sequence::{ClipEffect, Filter};
+use crate::shrink::Shrunk;
 
 /// A source's picture now.
 #[derive(Clone)]
@@ -46,6 +47,20 @@ pub trait Pictures {
     /// `source`'s picture now; `None`: it isn't drawn (nothing yet, or a kind this app can't
     /// show).
     fn picture(&mut self, source: &Source) -> Option<Shot>;
+
+    /// `object`'s own picture of `source`, where an app draws one source differently in each
+    /// object (a screen zoomed in one scene, not in the next).
+    fn object_picture(&mut self, object: &Object, source: &Source) -> Option<Shot> {
+        let _ = object;
+        self.picture(source)
+    }
+
+    /// How `object` is drawn smaller than it's placed now, if it is (a camera while the screen
+    /// beside it is zoomed in).
+    fn shrunk(&mut self, object: &Object) -> Option<Shrunk> {
+        let _ = object;
+        None
+    }
 
     /// The workspace's stinger (`path`) at `at_ms` into it, for a stinger transition; `None`:
     /// the switch is a cut at its cut point.
@@ -122,6 +137,8 @@ struct Draw {
     /// What a Move transition matches it by.
     object: Object,
     layout: Layout,
+    /// How much smaller than its layout it's drawn (1: not).
+    shrunk: f32,
 }
 
 pub struct SceneRenderer {
@@ -379,8 +396,13 @@ impl SceneRenderer {
                     return None;
                 }
                 let source = workspace.sources.get(&o.source?)?;
-                let shot = pictures.picture(source)?;
-                Some(placed(o.clone(), layout, source, shot, k, self.folder.as_deref()))
+                let shot = pictures.object_picture(&o, source)?;
+                let shrunk = pictures.shrunk(&o);
+                let draw = placed(o, layout, source, shot, k, self.folder.as_deref());
+                Some(match shrunk {
+                    Some(s) => draw.shrunk(s, k),
+                    None => draw,
+                })
             })
             .collect()
     }
@@ -409,6 +431,7 @@ impl SceneRenderer {
             bounds: None,
             object: Object::new("", Id::new(), []),
             layout: Layout::boxed(0.0, 0.0, w, h),
+            shrunk: 1.0,
         }
     }
 
@@ -459,6 +482,17 @@ impl SceneRenderer {
 impl Draw {
     fn with_opacity(mut self, opacity: f32) -> Draw {
         self.opacity = opacity;
+        self
+    }
+
+    /// Drawn smaller, `k` output pixels per canvas pixel; its shape and border with it (they're
+    /// the picture's).
+    fn shrunk(mut self, s: Shrunk, k: f32) -> Draw {
+        let at = s.point((self.center.0 / k, self.center.1 / k));
+        self.center = (at.0 * k, at.1 * k);
+        self.draw = (self.draw.0 * s.by, self.draw.1 * s.by);
+        self.bounds = self.bounds.map(|b| (b.0 * s.by, b.1 * s.by));
+        self.shrunk = s.by;
         self
     }
 }
@@ -533,6 +567,7 @@ fn placed(object: Object, l: Layout, source: &Source, shot: Shot, k: f32, folder
         bounds: (l.fit == Fit::Fill).then_some((bw * k / 2.0, bh * k / 2.0)),
         object,
         layout: l,
+        shrunk: 1.0,
     }
 }
 
@@ -638,7 +673,12 @@ fn moved(a: Vec<Draw>, b: Vec<Draw>, e: f32) -> Vec<Draw> {
                 let scale =
                     (lerp(fl.width, tl.width) / tl.width.max(1e-3), lerp(fl.height, tl.height) / tl.height.max(1e-3));
                 d.center = (lerp(from.center.0, d.center.0), lerp(from.center.1, d.center.1));
+                // (one drawn smaller on either side glides between how small they are)
+                let small = lerp(from.shrunk, d.shrunk) / d.shrunk.max(1e-3);
+                let scale = (scale.0 * small, scale.1 * small);
                 d.draw = (d.draw.0 * scale.0, d.draw.1 * scale.1);
+                // (the box a covering picture is cut to, with it)
+                d.bounds = d.bounds.map(|b| (b.0 * scale.0, b.1 * scale.1));
                 d.rotation = lerp(fl.rotation, tl.rotation);
                 d.tilt = (lerp(fl.tilt_x, tl.tilt_x), lerp(fl.tilt_y, tl.tilt_y));
                 d.opacity = lerp(from.opacity, d.opacity);

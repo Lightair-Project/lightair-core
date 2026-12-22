@@ -70,6 +70,7 @@ pub mod morph;
 pub mod scenes;
 pub mod sequence;
 pub mod shapes;
+pub mod shrink;
 pub mod slots;
 pub mod sound;
 pub mod speech;
