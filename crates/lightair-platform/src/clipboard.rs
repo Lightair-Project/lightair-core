@@ -9,6 +9,13 @@ pub fn copy_file(path: &Path) -> bool {
     imp::copy_file(path)
 }
 
+/// [`copy_file`] onto a pasteboard with a name of its own (macOS): a check's, which leaves the
+/// person's clipboard alone.
+#[cfg(target_os = "macos")]
+pub fn copy_file_to(path: &Path, board: &str) -> bool {
+    imp::copy_file_to(path, Some(board))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::path::Path;
@@ -19,6 +26,10 @@ mod imp {
     use objc2_foundation::NSString;
 
     pub fn copy_file(path: &Path) -> bool {
+        copy_file_to(path, None)
+    }
+
+    pub fn copy_file_to(path: &Path, named: Option<&str>) -> bool {
         let Some(text) = path.to_str() else { return false };
         if !path.is_file() {
             return false;
@@ -32,7 +43,10 @@ mod imp {
             let text = NSString::from_str(text);
             let url: Option<Retained<AnyObject>> = msg_send![url, fileURLWithPath: &*text];
             let Some(url) = url else { return false };
-            let general: Option<Retained<AnyObject>> = msg_send![board, generalPasteboard];
+            let general: Option<Retained<AnyObject>> = match named {
+                Some(name) => msg_send![board, pasteboardWithName: &*NSString::from_str(name)],
+                None => msg_send![board, generalPasteboard],
+            };
             let Some(general) = general else { return false };
             let items: Retained<AnyObject> = msg_send![array, arrayWithObject: &*url];
             let _: isize = msg_send![&*general, clearContents];
