@@ -418,13 +418,16 @@ impl SequenceRenderer {
         let object = clip.object?;
         let screens: Vec<(Clip, Media)> = self
             .seq
-            .tracks
-            .iter()
-            .filter(|tr| self.seq.picture_shown(tr))
-            .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
+            .pictured_at(t)
             .filter(|c| c.content.is_none() && c.compound.is_none() && !c.zooms.is_empty())
             .filter_map(|c| Some((c, media_of(&self.media, c.media)?)))
-            .filter(|(_, m)| m.screen.as_ref().and_then(|s| s.look.as_ref()).is_some_and(|l| !l.shrink.is_empty()))
+            // (asked for each picture of each frame: a clip and its medium are copied only for a screen
+            // whose look has this one, or the camera over it)
+            .filter(|(_, m)| {
+                m.screen.as_ref().and_then(|s| s.look.as_ref()).is_some_and(|l| {
+                    l.shrink.contains(&object) || (!l.shrink.is_empty() && self.is_under(object, &l.shrink, t))
+                })
+            })
             .map(|(c, m)| (c.clone(), m.clone()))
             .collect();
         let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
@@ -472,18 +475,22 @@ impl SequenceRenderer {
         out
     }
 
-    /// The camera of `named` showing at `t` that has `object` under it, and its middle there.
-    fn camera_over(&self, object: Id, named: &[Id], t: u64) -> Option<(Clip, (f32, f32))> {
+    /// Whether `object` is under a camera of `named` showing at `t`.
+    fn is_under(&self, object: Id, named: &[Id], t: u64) -> bool {
+        self.over(object, named, t).is_some()
+    }
+
+    /// The camera of `named` showing at `t` that has `object` under it.
+    fn over(&self, object: Id, named: &[Id], t: u64) -> Option<&Clip> {
         let under = |c: &&Clip| {
             c.object.is_some_and(|o| named.contains(&o)) && c.shrinks.as_ref().is_some_and(|s| s.with.contains(&object))
         };
-        let c = self
-            .seq
-            .tracks
-            .iter()
-            .filter(|tr| self.seq.picture_shown(tr))
-            .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
-            .find(under)?;
+        self.seq.pictured_at(t).find(under)
+    }
+
+    /// The camera of `named` showing at `t` that has `object` under it, and its middle there.
+    fn camera_over(&self, object: Id, named: &[Id], t: u64) -> Option<(Clip, (f32, f32))> {
+        let c = self.over(object, named, t)?;
         let (center, _) = self.placement(c, media_of(&self.media, c.media), None, t);
         Some((c.clone(), center))
     }

@@ -3244,13 +3244,27 @@ impl Sequence {
                 || !self.tracks.iter().any(|t| t.kind == TrackKind::Video && t.solo))
     }
 
+    /// The tracks whose pictures are drawn ([`Sequence::picture_shown`]), in order, with their places. For
+    /// going through them all: whether any is soloed is looked at once, not again for each (a long
+    /// recording's scenes make a thousand tracks).
+    pub fn pictured(&self) -> impl DoubleEndedIterator<Item = (usize, &Track)> {
+        let solo = self.tracks.iter().any(|t| t.kind == TrackKind::Video && t.solo);
+        self.tracks.iter().enumerate().filter(move |(_, tr)| {
+            tr.kind == TrackKind::Video
+                && !tr.hidden
+                && (!solo || tr.solo || tr.clips.iter().any(|c| c.cover.is_some()))
+        })
+    }
+
+    /// The clips drawn at `t`: the one showing on each of those tracks, in order.
+    pub fn pictured_at(&self, t: u64) -> impl Iterator<Item = &Clip> {
+        self.pictured().filter_map(move |(_, tr)| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
+    }
+
     /// The video clips showing at `t`, back to front, with their track.
     pub fn video_at(&self, t: u64) -> Vec<(usize, &Clip)> {
         let mut out: Vec<(usize, &Clip)> = self
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, tr)| self.picture_shown(tr))
+            .pictured()
             .filter_map(|(i, tr)| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()).map(|c| (i, c)))
             .collect();
         // the top track (index 0) is in front: drawn last

@@ -299,7 +299,7 @@ pub struct SequenceRenderer {
     /// Videos read in time order, by clip (one clip, one reader: two clips of a file at once).
     streams: HashMap<Id, Stream>,
     /// Stills, by medium: RGBA and size.
-    stills: HashMap<Id, (Vec<u8>, (u32, u32))>,
+    stills: HashMap<Id, (Picture, (u32, u32))>,
     /// Your own layouts' picture slots' files, read (by path).
     slot_images: HashMap<String, Option<Still>>,
     /// Takes, by medium: drawn with their screen recording look at the sequence's size.
@@ -312,9 +312,9 @@ pub struct SequenceRenderer {
     /// Frames drawn (`crate::frames`), by what and at what size: under and over the picture.
     frames: HashMap<u64, std::sync::Arc<crate::frames::Drawn>>,
     /// The background's gradient drawn: what, at what size, its RGBA.
-    backdrop: Option<(crate::sequence::Gradient, (u32, u32), Vec<u8>)>,
+    backdrop: Option<(crate::sequence::Gradient, (u32, u32), Picture)>,
     /// The background's picture read: its file, at what size, its RGBA.
-    picture_backdrop: Option<(String, (u32, u32), Vec<u8>)>,
+    picture_backdrop: Option<(String, (u32, u32), Option<Picture>)>,
     /// The most a preview's frames are (`None`: the sequence's size), and the size they are.
     preview: Option<(u32, u32)>,
     out: (u32, u32),
@@ -641,6 +641,9 @@ impl SequenceRenderer {
         if self.preview.is_some() && self.scope_link.is_some() && !self.compositor.has_scopes() {
             self.compositor.set_scope_link(self.scope_link.clone());
         }
+        // (what was put on its GPU goes with the one before)
+        self.stills.clear();
+        (self.backdrop, self.picture_backdrop) = (None, None);
         // (a preview only: an export reads its frames back)
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         if self.layer != 0 && self.preview.is_some() && !self.compositor.presents_into_layer() {
@@ -1087,9 +1090,14 @@ impl SequenceRenderer {
             if let std::collections::hash_map::Entry::Vacant(e) = self.stills.entry(media.id) {
                 let k = (2048.0 / media.width.max(media.height).max(1) as f32).min(1.0);
                 let size = (even(media.width as f32 * k), even(media.height as f32 * k));
-                e.insert((media::frame_at(&media.path, 0, size).ok()?, size));
+                // (put on the GPU once: its bytes copied there again for each frame cost more than
+                // drawing everything else)
+                let px = Picture::Rgba(media::frame_at(&media.path, 0, size).ok()?);
+                let kept = self.compositor.as_texture(&px, size).map_or(px, Picture::Texture);
+                e.insert((kept, size));
             }
-            return self.stills.get(&media.id).cloned().map(|(r, s)| (Picture::Rgba(r), s, false));
+            let (picture, size) = self.stills.get(&media.id)?;
+            return Some((picture.clone(), *size, false));
         }
         // the size it's drawn at (enough for its largest scale), never more than the file's own
         let (_, draw) = self.placement(clip, Some(&media), None, t);
@@ -1297,7 +1305,7 @@ impl SequenceRenderer {
     /// track.
     fn moves_at(&self, t: u64) -> Vec<(u64, f32, usize)> {
         let mut out = Vec::new();
-        for (ti, tr) in self.seq.tracks.iter().enumerate().filter(|(_, tr)| self.seq.picture_shown(tr)) {
+        for (ti, tr) in self.seq.pictured() {
             for w in tr.clips.windows(2).filter(|w| w[0].end_ms() == w[1].start_ms) {
                 let Some(tn) = w[1].transition.filter(|tn| tn.kind == TransitionKind::Move) else { continue };
                 let (s, e) = tn.window(w[1].start_ms);
@@ -1400,25 +1408,25 @@ impl SequenceRenderer {
                 let k = (640.0 / w.max(h).max(1.0)).min(1.0);
                 let size = (((w * k).round() as u32).max(2), ((h * k).round() as u32).max(2));
                 if self.backdrop.as_ref().is_none_or(|(og, os, _)| *og != g || *os != size) {
-                    let px = g.raster(size.0, size.1);
-                    self.backdrop = Some((g, size, px));
+                    let px = Picture::Rgba(g.raster(size.0, size.1));
+                    let kept = self.compositor.as_texture(&px, size).map_or(px, Picture::Texture);
+                    self.backdrop = Some((g, size, kept));
                 }
-                let px = self.backdrop.as_ref().map(|(_, _, px)| px.clone()).unwrap_or_default();
-                vec![full(Picture::Rgba(px), size)]
+                self.backdrop.iter().map(|(_, _, p)| full(p.clone(), size)).collect()
             }
             Some(Background::Picture { path }) => {
                 // read once at most 1920 wide or tall, covering the frame, kept while it stays
                 let k = (1920.0 / w.max(h).max(1.0)).min(1.0);
                 let size = (((w * k).round() as u32).max(2), ((h * k).round() as u32).max(2));
                 if self.picture_backdrop.as_ref().is_none_or(|(p, s, _)| p != path || *s != size) {
-                    let px = Background::Picture { path: path.clone() }.raster(size.0, size.1).unwrap_or_default();
-                    self.picture_backdrop = Some((path.clone(), size, px));
+                    let px =
+                        Background::Picture { path: path.clone() }.raster(size.0, size.1).filter(|px| !px.is_empty());
+                    let kept = px
+                        .map(Picture::Rgba)
+                        .map(|px| self.compositor.as_texture(&px, size).map_or(px, Picture::Texture));
+                    self.picture_backdrop = Some((path.clone(), size, kept));
                 }
-                let px = self.picture_backdrop.as_ref().map(|(_, _, px)| px.clone()).unwrap_or_default();
-                if px.is_empty() {
-                    return vec![];
-                }
-                vec![full(Picture::Rgba(px), size)]
+                self.picture_backdrop.iter().filter_map(|(_, _, p)| p.clone()).map(|p| full(p, size)).collect()
             }
             Some(Background::Blur { amount, dim }) => {
                 let Some(m) = main else { return vec![] };
@@ -1773,10 +1781,8 @@ impl SequenceRenderer {
         self.forget_moved_pointers();
         let key: Vec<LoupeKey> = self
             .seq
-            .tracks
-            .iter()
-            .filter(|tr| self.seq.picture_shown(tr))
-            .flat_map(|tr| &tr.clips)
+            .pictured()
+            .flat_map(|(_, tr)| &tr.clips)
             .filter(|c| c.content.is_none() && media_of(&self.media, c.media).is_some_and(|m| m.studio_take.is_some()))
             .map(|c| (c.media, c.start_ms, c.in_ms, c.out_ms, c.speed.to_bits()))
             .collect();
@@ -1818,10 +1824,8 @@ impl SequenceRenderer {
     fn take_pointers(&mut self) -> Pointers {
         let screens: Vec<(Clip, Media)> = self
             .seq
-            .tracks
-            .iter()
-            .filter(|tr| self.seq.picture_shown(tr))
-            .flat_map(|tr| &tr.clips)
+            .pictured()
+            .flat_map(|(_, tr)| &tr.clips)
             .filter(|c| c.content.is_none())
             .filter_map(|c| Some((c.clone(), media_of(&self.media, c.media).filter(|m| m.screen.is_some())?.clone())))
             .collect();
@@ -1840,11 +1844,9 @@ impl SequenceRenderer {
             main.into_iter().chain((0..self.seq.tracks.len()).filter(|i| Some(*i) != main)).collect();
         let (fw, fh) = (self.seq.size.0 as f32, self.seq.size.1 as f32);
         let mut out = Vec::new();
-        for i in order {
+        let drawn: std::collections::HashSet<usize> = self.seq.pictured().map(|(i, _)| i).collect();
+        for i in order.into_iter().filter(|i| drawn.contains(i)) {
             let tr = &self.seq.tracks[i];
-            if !self.seq.picture_shown(tr) {
-                continue;
-            }
             for c in tr.clips.iter().filter(|c| c.content.is_none()) {
                 let Some(m) = media_of(&self.media, c.media).filter(|m| m.fills_frame()) else { continue };
                 let Some(folder) = &m.studio_take else { continue };
@@ -2573,8 +2575,7 @@ impl SequenceRenderer {
     /// the whole frame (its look around it); another screen, its file's.
     fn screen_aspect_at(&self, t: u64) -> f32 {
         let frame = self.seq.size.0 as f32 / self.seq.size.1.max(1) as f32;
-        let screen = self.seq.tracks.iter().filter(|tr| self.seq.picture_shown(tr)).find_map(|tr| {
-            let c = tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms())?;
+        let screen = self.seq.pictured_at(t).find_map(|c| {
             let m = media_of(&self.media, c.media)?;
             let screen = c.role == Some(TakeRole::Screen) || (c.role.is_none() && m.studio_take.is_some());
             screen.then_some(m)
@@ -2738,10 +2739,7 @@ impl SequenceRenderer {
     /// the studio_take under it says; without one, it does).
     fn camera_shrinks(&self, t: u64) -> bool {
         self.seq
-            .tracks
-            .iter()
-            .filter(|tr| self.seq.picture_shown(tr))
-            .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
+            .pictured_at(t)
             .find_map(|c| self.takes.get(&c.media).map(|(r, _)| r.edit().zoom_feel.camera_shrink))
             .unwrap_or(true)
     }
@@ -2754,10 +2752,7 @@ impl SequenceRenderer {
         }
         let look = self
             .seq
-            .tracks
-            .iter()
-            .filter(|tr| self.seq.picture_shown(tr))
-            .filter_map(|tr| tr.clips.iter().find(|c| c.start_ms <= t && t < c.end_ms()))
+            .pictured_at(t)
             .find_map(|c| self.takes.get(&c.media).map(|(r, _)| (r.edit().look, r.edit().zoom_feel.instant)));
         let (on, degrees) = self
             .canvas_blur(t)
@@ -3026,14 +3021,11 @@ impl SequenceRenderer {
         let main = self.seq.main_track();
         let tracks: Vec<(usize, Vec<Clip>)> = self
             .seq
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, tr)| self.seq.picture_shown(tr))
+            .pictured()
             // (a take's scenes make many tracks, few of them with something now)
             .filter(|(i, tr)| Some(*i) == main || tr.clips.iter().any(|c| c.start_ms <= t && t < c.end_ms()))
             .rev()
-            .map(|(i, tr)| (i, tr.clips.clone()))
+            .map(|(i, tr)| (i, around(&tr.clips, t)))
             .collect();
         // the layouts track: a camera shown larger is drawn first, so smaller ones sit over it
         // (a bubble over a full frame, whatever the tracks' order)
@@ -3443,6 +3435,15 @@ impl SequenceRenderer {
 }
 
 pub use crate::sound::sound_to;
+
+/// The clip of `clips` showing at `t` with the ones beside it, which is all a frame draws of a track
+/// (empty: none shows). Copied for each frame: never the whole track's.
+fn around(clips: &[Clip], t: u64) -> Vec<Clip> {
+    match clips.iter().position(|c| c.start_ms <= t && t < c.end_ms()) {
+        Some(i) => clips[i.saturating_sub(1)..(i + 2).min(clips.len())].to_vec(),
+        None => Vec::new(),
+    }
+}
 
 /// A picture as the compositor draws it (its mask and curves from the renderer's tables).
 /// An id made from another (the picture a transition plays over its cut, kept apart from the

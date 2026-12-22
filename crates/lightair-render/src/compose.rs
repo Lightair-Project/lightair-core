@@ -1368,6 +1368,17 @@ impl Compositor {
         rgba: &[u8],
         size: (u32, u32),
     ) -> wgpu::Texture {
+        Self::texture_for(device, queue, rgba, size, wgpu::TextureUsages::empty())
+    }
+
+    /// [`Self::texture_of`], used for `more` too.
+    fn texture_for(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        size: (u32, u32),
+        more: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
         let t = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -1375,7 +1386,7 @@ impl Compositor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | more,
             view_formats: &[],
         });
         Self::upload(queue, &t, rgba, size);
@@ -1682,7 +1693,10 @@ impl Compositor {
                 };
                 t.or_else(|| Some(Self::texture_of(&self.device, &self.queue, &b.rgba()?, size)))
             }
-            Picture::Rgba(b) => Some(Self::texture_of(&self.device, &self.queue, b, size)),
+            // (kept as the picture from now on: what looks at its pixels reads them back)
+            Picture::Rgba(b) => {
+                Some(Self::texture_for(&self.device, &self.queue, b, size, wgpu::TextureUsages::COPY_SRC))
+            }
         }
     }
 

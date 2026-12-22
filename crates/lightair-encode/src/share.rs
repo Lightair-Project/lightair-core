@@ -32,9 +32,13 @@ const WAITING: u64 = 4;
 const FAR_BEHIND: u64 = 8;
 /// Parts keep at least one picture in this many.
 const MOST: u32 = 4;
-/// This many pictures held back within [`WINDOW_NS`] and the parts' rate goes down a step.
+/// This many pictures held back within [`WINDOW_NS`], twice within [`LASTS_NS`], and the parts' rate goes
+/// down a step.
 const HELD: u32 = 4;
 const WINDOW_NS: i64 = 500_000_000;
+/// Too much to encode shows again at once. Pictures held back once in some seconds are only the engine
+/// catching its breath (a keyframe in every encoder together, one just opened): the rate stays.
+const LASTS_NS: i64 = 1_500_000_000;
 /// After a step nothing counts for this long: what's in the encoders comes out first.
 const DRAIN_NS: i64 = 400_000_000;
 /// An encoder's first pictures take long to come out: nothing counts for this long.
@@ -51,12 +55,14 @@ struct Pace {
     /// Pictures held back since `window`.
     held: u32,
     window: i64,
+    /// When too many were held back last, without a step for it.
+    trouble: i64,
     patience: i64,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { step: 1, since: 0, held: 0, window: 0, patience: TRY_AGAIN_NS }
+        Pace { step: 1, since: 0, held: 0, window: 0, trouble: 0, patience: TRY_AGAIN_NS }
     }
 }
 
@@ -130,7 +136,7 @@ impl Share {
     pub const fn new() -> Share {
         Share {
             seats: Mutex::new(Vec::new()),
-            pace: Mutex::new(Pace { step: 1, since: 0, held: 0, window: 0, patience: TRY_AGAIN_NS }),
+            pace: Mutex::new(Pace { step: 1, since: 0, held: 0, window: 0, trouble: 0, patience: TRY_AGAIN_NS }),
         }
     }
 
@@ -216,13 +222,18 @@ impl Share {
         }
         pace.held += 1;
         if pace.held >= HELD && pace.step < MOST {
+            let again = pace.trouble > 0 && now_ns - pace.trouble < LASTS_NS;
+            if !again {
+                (pace.trouble, pace.window, pace.held) = (now_ns, now_ns, 0);
+                return false;
+            }
             // (too much soon after it was tried: longer before the next try)
             let patience = if pace.step == step && now_ns - pace.since < TRY_AGAIN_NS && pace.since > 0 {
                 (pace.patience * 2).min(TRY_AT_MOST_NS)
             } else {
                 pace.patience
             };
-            *pace = Pace { step: pace.step + 1, since: now_ns, held: 0, window: now_ns, patience };
+            *pace = Pace { step: pace.step + 1, since: now_ns, held: 0, window: now_ns, trouble: 0, patience };
         }
         false
     }
