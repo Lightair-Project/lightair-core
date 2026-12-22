@@ -454,6 +454,28 @@ fn a_slate_is_shown_as_it_was_sent_over_solid_black() {
 }
 
 #[test]
+fn a_cover_is_black_where_its_slate_doesnt_reach_and_when_its_slate_is_gone() {
+    let t = with_slates();
+    t.write();
+    // on an upright canvas, the show enlarged to fill it: the slate is a band across its middle
+    let mut p = project();
+    p.canvases[0].sequence.size = (180, 320);
+    p.first_mut().add_parts(Media::studio_take_layout(&t.folder), Some(0), None, None);
+    let clip = game(&p)[0];
+    p.first_mut().clip_mut(clip).unwrap().transform.scale = 4.0;
+    let Some(mut r) = renderer(p.first()) else { return };
+    let (during, after) = (r.frame(2_500), r.frame(3_500));
+    assert!(near(px(&after, 180, 90, 20), [255, 0, 0], 6), "the show fills it: {:?}", px(&after, 180, 90, 20));
+    assert!(near(px(&during, 180, 90, 160), [255; 3], 6), "the slate: {:?}", px(&during, 180, 90, 160));
+    for y in [2, 40, 280, 317] {
+        assert!(near(px(&during, 180, 90, y), [0; 3], 2), "over and under it, at {y}: {:?}", px(&during, 180, 90, y));
+    }
+    p.compounds.clear();
+    let gone = renderer(p.first()).unwrap().frame(2_500);
+    assert!(near(px(&gone, 180, 90, 160), [0; 3], 2), "{:?}", px(&gone, 180, 90, 160));
+}
+
+#[test]
 fn a_cut_whose_slate_cant_be_read_is_black() {
     let t = with_slates();
     std::fs::write(t.folder.join("slate.json"), b"not a slate").unwrap();
