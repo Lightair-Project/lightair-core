@@ -169,14 +169,17 @@ fn keyed(c: vec4<f32>, pos: vec2<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f
         // spill: the key colour's own channel held to the average of the other two
         if (u.key_b.z > 0.0) {
             let kc = u.key_a.yzw;
-            var ch = 1;
+            // the key's channel as a mask, not an index: Direct3D's older shader compiler (used
+            // where dxcompiler.dll isn't beside the program) can't write to `rgb[ch]`
+            var ch = vec3(0.0, 1.0, 0.0);
             if (kc.r >= kc.g && kc.r >= kc.b) {
-                ch = 0;
+                ch = vec3(1.0, 0.0, 0.0);
             } else if (kc.b >= kc.g) {
-                ch = 2;
+                ch = vec3(0.0, 0.0, 1.0);
             }
-            let others = (rgb.r + rgb.g + rgb.b - rgb[ch]) * 0.5;
-            rgb[ch] = mix(rgb[ch], min(rgb[ch], others), clamp(u.key_b.z, 0.0, 1.0));
+            let own = dot(rgb, ch);
+            let others = (rgb.r + rgb.g + rgb.b - own) * 0.5;
+            rgb = mix(rgb, vec3(mix(own, min(own, others), clamp(u.key_b.z, 0.0, 1.0))), ch);
         }
         // light wrap: the background, blurred, let in where the subject's edge is near
         if (u.key_c.y > 0.0 && alpha > 0.0) {
