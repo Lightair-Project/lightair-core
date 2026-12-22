@@ -531,10 +531,6 @@ pub struct Scene {
     pub name: String,
     #[serde(alias = "layers")]
     pub objects: Vec<Object>,
-    /// Screen Studio's look, live: how the scene's screen captures zoom, and how the pointer
-    /// and clicks are drawn on them (`None`: as captured).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub screen: Option<ScreenZoomPointer>,
     /// How switching to this scene looks on air; `None`: the workspace's transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<TransitionSettings>,
@@ -556,9 +552,10 @@ pub struct Scene {
     pub folder: String,
 }
 
-/// How a scene's screen captures zoom and show the pointer, live (docs/plans/screen-studio.md,
-/// "Zoom" and "Cursor"). The engine draws it on every screen capture in the scene.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// How a screen capture zooms and shows the pointer in its scene, live (docs/plans/screen-studio.md,
+/// "Zoom" and "Cursor"): each screen object's own ([`Object::screen`]), so one capture can look
+/// different in every scene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScreenZoomPointer {
     /// When it zooms: [`ScreenZoomPointer::ZOOM_OFF`], `ZOOM_CLICKS` (in to a click, out after
@@ -602,15 +599,15 @@ pub struct ScreenZoomPointer {
     pub clicks: i64,
     /// The keys pressed, drawn over the screen (off by default).
     pub keys: crate::keycaps::Keycaps,
-    /// A take keeps its camera's background blur or removal, so the Editor can change it (on by
-    /// default); off records the camera as it is.
-    pub camera_background: bool,
     /// A sound at each click, kept with the take (off by default).
     pub click_sound: crate::click_sound::ClickSound,
-    /// How often a take records the scene's screens, frames a second (0: the canvas's rate). The
-    /// screen captures run at it while it's set, so a take starts at it (120 needs a 120 Hz
-    /// display). Cameras record at their own rate.
-    pub record_fps: u32,
+    /// The scene's cameras (their objects) that get smaller while this screen is zoomed in,
+    /// towards the corner of the canvas they're nearest; none by default. One that isn't in the
+    /// scene any more counts for nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shrink: Vec<Id>,
+    /// How small they get with the screen all the way in: a share of their size (0.3–0.95).
+    pub shrink_to: f32,
 }
 
 impl ScreenZoomPointer {
@@ -618,6 +615,19 @@ impl ScreenZoomPointer {
     pub const ZOOM_CLICKS: i64 = 1;
     pub const ZOOM_ALWAYS: i64 = 2;
     pub const ZOOM_TOGGLE: i64 = 3;
+
+    /// Whether Lightair draws (or hides) the pointer on the screen itself, so its capture leaves
+    /// the system's out.
+    pub fn own_pointer(&self) -> bool {
+        self.pointer_drawn || self.pointer_hidden
+    }
+
+    /// The look with the objects it names (the cameras that shrink) renamed by `id`; one it has
+    /// no new name for is dropped.
+    pub fn renamed(mut self, id: impl Fn(Id) -> Option<Id>) -> Self {
+        self.shrink = self.shrink.into_iter().filter_map(id).collect();
+        self
+    }
 }
 
 impl Default for ScreenZoomPointer {
@@ -639,9 +649,9 @@ impl Default for ScreenZoomPointer {
             pointer_color: Colour::from_obs(0xFFFF_9000),
             clicks: 2,
             keys: Default::default(),
-            camera_background: true,
             click_sound: Default::default(),
-            record_fps: 0,
+            shrink: Vec::new(),
+            shrink_to: 0.65,
         }
     }
 }
@@ -652,7 +662,6 @@ impl Scene {
             id: Id::new(),
             name: name.into(),
             objects: Vec::new(),
-            screen: None,
             transition: None,
             stinger: None,
             transitions_from: BTreeMap::new(),
@@ -697,6 +706,10 @@ pub struct Object {
     /// them. Objects showing the same source glide anyway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<Id>,
+    /// A screen capture: how it zooms, and how the pointer, clicks and keys are drawn on it, in
+    /// this scene (`None`: as captured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenZoomPointer>,
 }
 
 /// Where and how a object appears in one canvas.

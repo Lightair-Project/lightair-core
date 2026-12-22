@@ -27,6 +27,20 @@ pub const APP_AUDIO: &str = "lightair_app_audio";
 /// mixer's "Audio input" adds). Settings: `device` (its name; "" for the system's default).
 pub const AUDIO_DEVICE: &str = "lightair_audio_device";
 
+/// A phone's camera, from Lightair on the phone.
+pub const PHONE_CAMERA: &str = "lightair_phone_camera";
+/// A stills camera's live view.
+pub const DSLR: &str = "lightair_dslr";
+/// A remote guest's camera.
+pub const GUEST: &str = "lightair_guest";
+
+/// A screen's setting: how often a raw take records it, frames a second (absent or 0: the canvas's
+/// rate). Its capture runs at it while it's set, so a take starts at it.
+pub const TAKE_FPS: &str = "take_fps";
+/// A camera's setting: `false` for a raw take to leave its background blur or removal out (else
+/// it's kept beside the camera's file, so the Editor can change it).
+pub const TAKE_BACKGROUND: &str = "take_background";
+
 /// OBS's sound-only source ids (sources made outside Lightair's kinds: older workspaces, OBS
 /// imports).
 const LIBOBS_AUDIO: [&str; 7] = [
@@ -51,6 +65,31 @@ pub const ALL: [&str; 5] = [SCREEN, CAMERA, MIC, DESKTOP_AUDIO, APP_AUDIO];
 /// Sound-only kinds.
 pub fn is_audio(kind: &str) -> bool {
     matches!(kind, MIC | DESKTOP_AUDIO | APP_AUDIO | AUDIO_DEVICE) || LIBOBS_AUDIO.contains(&kind)
+}
+
+/// A screen capture (a display, window, app or game), by any of the ids it has had.
+pub fn is_screen(kind: &str) -> bool {
+    matches!(
+        kind,
+        SCREEN | "screen_capture" | "display_capture" | "monitor_capture" | "window_capture" | "game_capture"
+    )
+}
+
+/// A camera, whatever it is: this machine's, a phone's, a stills camera's or a remote guest's.
+pub fn is_camera(kind: &str) -> bool {
+    matches!(kind, CAMERA | PHONE_CAMERA | DSLR | GUEST)
+}
+
+/// How often a raw take records the screen with these settings ([`TAKE_FPS`]); `None`: at the
+/// canvas's rate.
+pub fn take_fps(settings: &Value) -> Option<u32> {
+    settings[TAKE_FPS].as_u64().map(|f| f.min(240) as u32).filter(|f| *f > 0)
+}
+
+/// Whether a raw take keeps the background of the camera with these settings
+/// ([`TAKE_BACKGROUND`]).
+pub fn take_background(settings: &Value) -> bool {
+    settings[TAKE_BACKGROUND].as_bool().unwrap_or(true)
 }
 
 /// A microphone or audio interface, however it's captured.

@@ -123,12 +123,12 @@ fn a_format_2_workspace_opens_with_the_same_colours_as_hex() {
     let mut shape = lightair_model::Shape::new(lightair_model::ShapeKind::Rounded);
     shape.border_color = lightair_model::Colour::rgb(0x0000FF);
     layout.shape = Some(shape);
-    let mut scene = Scene::new("Main");
-    scene.screen = Some(lightair_model::ScreenZoomPointer {
+    let scene = Scene::new("Main");
+    let mut object = Object::new("Fill", fill.id, [(canvas, layout)]);
+    object.screen = Some(lightair_model::ScreenZoomPointer {
         pointer_color: lightair_model::Colour::rgb(0xFF9000),
         ..Default::default()
     });
-    let object = Object::new("Fill", fill.id, [(canvas, layout)]);
     let (fill_id, scene_id) = (fill.id, scene.id);
     for c in [
         Command::AddSource { source: fill },
@@ -160,7 +160,7 @@ fn a_format_2_workspace_opens_with_the_same_colours_as_hex() {
     });
     edit(&format!("scenes/{scene_id}.json"), &|s| {
         s["objects"][0]["layouts"][canvas.to_string()]["shape"]["border_color"] = 0xFFFF0000u32.into();
-        s["screen"]["pointer_color"] = 0xFF0090FFu32.into();
+        s["objects"][0]["screen"]["pointer_color"] = 0xFF0090FFu32.into();
     });
 
     let opened = Package::open(dir.path(), || unreachable!("package exists")).unwrap();

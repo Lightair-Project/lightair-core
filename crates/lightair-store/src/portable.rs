@@ -41,18 +41,21 @@ pub struct Exported {
 pub fn load_current(dir: &Path) -> Result<Workspace, StoreError> {
     let raw: Value = crate::read_json(&crate::manifest(dir))?;
     let included = raw.get("journal").and_then(Value::as_u64);
-    let mut workspace = crate::load_snapshot(dir)?;
+    let (mut workspace, mut looks) = crate::read_snapshot(dir)?;
     let journal_dir = dir.join("journal");
     for (n, path) in crate::rotated_logs(&journal_dir) {
         if included.is_none_or(|i| n > i) {
-            crate::replay(&path, &mut workspace)?;
+            crate::replay(&path, &mut workspace, &mut looks)?;
         }
     }
     let current = journal_dir.join("current.log");
     if current.exists() {
-        crate::replay(&current, &mut workspace)?;
+        crate::replay(&current, &mut workspace, &mut looks)?;
     }
     lightair_model::kinds::migrate(&mut workspace);
+    if let Some(looks) = looks {
+        looks.give(&mut workspace);
+    }
     Ok(workspace)
 }
 

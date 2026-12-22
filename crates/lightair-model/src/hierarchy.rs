@@ -224,7 +224,6 @@ impl Scene {
             id: self.id,
             name: self.name.clone(),
             objects,
-            screen: self.screen,
             transition: self.transition,
             stinger: self.stinger.clone(),
             transitions_from: self.transitions_from.clone(),

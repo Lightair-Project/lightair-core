@@ -8,13 +8,14 @@
 //! shows it ([`Workspace::can_nest`]); a cycle that gets in anyway (an edited file) is cut where
 //! it closes, and nesting stops four levels down.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::hierarchy::Frame;
-use crate::model::{Id, Object, Scene, Source, Workspace};
+use crate::model::{Id, Layout, Object, Scene, Source, Workspace};
 
 /// The kind of a source that shows a scene (OBS's id for it too).
 pub const KIND: &str = "scene";
@@ -140,23 +141,13 @@ impl Workspace {
             stack.pop();
             for child in children {
                 let mut c = child;
-                c.id = Id(Uuid::from_u128(o.id.0.as_u128() ^ c.id.0.as_u128().rotate_left(17)));
+                c.id = id_in(&o, c.id);
+                c.screen = c.screen.map(|s| s.renamed(|id| Some(id_in(&o, id))));
                 c.name = format!("{} › {}", o.name, c.name);
                 c.locked = true;
                 c.layouts.retain(|canvas, l| {
                     let (Some(outer), Some(size)) = (o.layouts.get(canvas), self.canvas(*canvas)) else { return false };
-                    let (cw, ch) = (size.width as f32, size.height as f32);
-                    let frame = Frame {
-                        cx: outer.x + outer.width / 2.0,
-                        cy: outer.y + outer.height / 2.0,
-                        rotation: outer.rotation,
-                        sx: outer.scale_x * outer.width / cw.max(1.0),
-                        sy: outer.scale_y * outer.height / ch.max(1.0),
-                    };
-                    let mut local = *l;
-                    local.x -= cw / 2.0;
-                    local.y -= ch / 2.0;
-                    let mut world = local.to_world(&frame);
+                    let mut world = in_box(outer, (size.width as f32, size.height as f32), l);
                     world.visible = l.visible && outer.visible;
                     world.opacity = l.opacity * outer.opacity;
                     *l = world;
@@ -167,4 +158,65 @@ impl Workspace {
         }
         out
     }
+
+    /// Where the pictures [`Workspace::expand_nested`] brings into `scene` come from, in `canvas`,
+    /// by the ids they have there.
+    pub fn nested_homes(&self, scene: Id, canvas: Id) -> BTreeMap<Id, Home> {
+        match (self.scene(scene), self.canvas(canvas)) {
+            (Some(s), Some(c)) => self.homes(s, canvas, (c.width as f32, c.height as f32), &mut vec![scene]),
+            _ => BTreeMap::new(),
+        }
+    }
+
+    fn homes(&self, scene: &Scene, canvas: Id, size: (f32, f32), stack: &mut Vec<Id>) -> BTreeMap<Id, Home> {
+        let mut out = BTreeMap::new();
+        for o in scene.flatten().objects {
+            let inner = o.source.and_then(|i| self.sources.get(&i)).and_then(|s| scene_of(s));
+            let (Some(inner), Some(outer)) = (inner, o.layouts.get(&canvas)) else { continue };
+            let Some(target) = self.scene(inner) else { continue };
+            if stack.contains(&inner) || stack.len() > DEEPEST {
+                continue;
+            }
+            let whole = in_box(outer, size, &Layout::boxed(0.0, 0.0, size.0, size.1));
+            for c in &target.objects {
+                let under = target
+                    .subtree(c.id)
+                    .map_or(vec![], |r| target.objects[r].iter().map(|x| id_in(&o, x.id)).collect());
+                out.insert(id_in(&o, c.id), Home { scene: whole, under });
+            }
+            stack.push(inner);
+            for (id, home) in self.homes(target, canvas, size, stack) {
+                let under = home.under.into_iter().map(|x| id_in(&o, x)).collect();
+                out.insert(id_in(&o, id), Home { scene: in_box(outer, size, &home.scene), under });
+            }
+            stack.pop();
+        }
+        out
+    }
+}
+
+/// Where a picture from a scene inside another comes from ([`Workspace::nested_homes`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Home {
+    /// Its own scene's whole picture, where it sits in the canvas.
+    pub scene: Layout,
+    /// It and the objects under it there, by the ids they have here.
+    pub under: Vec<Id>,
+}
+
+/// The id a picture `inner` of the scene `shown` shows has where it's shown: always the same one.
+fn id_in(shown: &Object, inner: Id) -> Id {
+    Id(Uuid::from_u128(shown.id.0.as_u128() ^ inner.0.as_u128().rotate_left(17)))
+}
+
+/// `l`, in a scene as big as the canvas (`size`), where it sits with that scene shown in `outer`.
+fn in_box(outer: &Layout, (cw, ch): (f32, f32), l: &Layout) -> Layout {
+    let frame = Frame {
+        cx: outer.x + outer.width / 2.0,
+        cy: outer.y + outer.height / 2.0,
+        rotation: outer.rotation,
+        sx: outer.scale_x * outer.width / cw.max(1.0),
+        sy: outer.scale_y * outer.height / ch.max(1.0),
+    };
+    Layout { x: l.x - cw / 2.0, y: l.y - ch / 2.0, ..*l }.to_world(&frame)
 }

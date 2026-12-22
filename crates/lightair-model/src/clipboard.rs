@@ -7,7 +7,7 @@
 //! window, microphone) is shared when the workspace already has it, since opening it twice gains
 //! nothing. Copies land where the originals were on the canvas.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -103,18 +103,24 @@ impl Clip {
                 commands.push(Command::AddSource { source: copy });
             }
         }
-        let mut object_ids: HashMap<Id, Id> = HashMap::new();
+        let object_ids: HashMap<Id, Id> = self.objects.iter().map(|l| (l.id, Id::new())).collect();
+        let mut placed: HashSet<Id> = HashSet::new();
         let mut roots = Vec::new();
         let primary = workspace.primary_canvas().id;
         let mut next = index;
         for l in &self.objects {
-            let id = Id::new();
-            object_ids.insert(l.id, id);
-            let is_root = l.parent.is_none_or(|p| !object_ids.contains_key(&p));
+            let id = object_ids[&l.id];
+            placed.insert(l.id);
+            let is_root = l.parent.is_none_or(|p| !placed.contains(&p));
             let mut object = Object {
                 id,
                 source: l.source.map(|i| source_ids.get(&i).copied().unwrap_or(i)),
                 parent: if is_root { parent } else { l.parent.and_then(|p| object_ids.get(&p).copied()) },
+                // the cameras it shrinks: their copies, or the scene's own when only it was copied
+                screen: l
+                    .screen
+                    .clone()
+                    .map(|s| s.renamed(|c| object_ids.get(&c).copied().or_else(|| sc.object(c).map(|o| o.id)))),
                 ..l.clone()
             };
             // Canvases this workspace doesn't have: keep the first layout, in the primary canvas.
@@ -175,6 +181,8 @@ impl Clip {
         first.name = old.name.clone();
         first.prefab = old.prefab.clone();
         first.prefab_id = old.prefab_id;
+        // (a screen's look is its place in the scene's, not the prefab's)
+        first.screen = old.screen.clone();
         let (paste, roots) = clip.paste(workspace, scene, old.parent, at);
         let mut commands = vec![Command::RemoveObject { scene, object: root }];
         commands.extend(paste);

@@ -13,6 +13,7 @@ pub mod keycaps;
 pub mod kinds;
 pub mod model;
 pub mod nested;
+pub mod old_looks;
 pub mod screen_layouts;
 pub mod secrets;
 pub mod templates;

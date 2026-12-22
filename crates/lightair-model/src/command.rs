@@ -70,12 +70,6 @@ pub enum Command {
         scene: Id,
         name: String,
     },
-    /// How the scene's screen captures zoom and show the pointer.
-    #[serde(alias = "SetSceneScreen")]
-    SetScreenZoomPointer {
-        scene: Id,
-        screen: Option<crate::model::ScreenZoomPointer>,
-    },
     /// A scene's own transition (used when switching to it); `None`: the workspace's.
     SetSceneTransition {
         scene: Id,
@@ -195,6 +189,17 @@ pub enum Command {
         #[serde(alias = "layer")]
         object: Id,
         locked: bool,
+    },
+
+    /// How a screen capture zooms and shows the pointer in its scene, and which of the scene's
+    /// cameras shrink while it does; `screen` null: as captured. `object` null or left out: every
+    /// screen capture in the scene.
+    #[serde(alias = "SetSceneScreen")]
+    SetScreenZoomPointer {
+        scene: Id,
+        #[serde(default)]
+        object: Option<Id>,
+        screen: Option<crate::model::ScreenZoomPointer>,
     },
 
     AddTrack {
@@ -397,6 +402,8 @@ pub enum CommandError {
     NoScene(Id),
     #[error("no object {0}")]
     NoObject(Id),
+    #[error("{0} isn't a screen capture")]
+    NotAScreen(Id),
     #[error("no input {0}")]
     NoSource(Id),
     #[error("no canvas {0}")]
@@ -518,6 +525,7 @@ impl Command {
     pub fn coalesce_key(&self) -> Option<(&'static str, Id, Id)> {
         match self {
             Command::SetLayout { object, canvas, .. } => Some(("layout", *object, *canvas)),
+            Command::SetScreenZoomPointer { scene, object, .. } => Some(("screen", *scene, object.unwrap_or(*scene))),
             Command::SetSourceSettings { source, .. } => Some(("settings", *source, *source)),
             Command::SetTrackVolume { track, .. } => Some(("volume", *track, *track)),
             Command::UpdateTrack { track } => Some(("track", track.id, track.id)),
@@ -685,7 +693,6 @@ impl Command {
                 }
             }
             Command::RenameScene { scene, name } => scene_mut(workspace, *scene)?.name = name.clone(),
-            Command::SetScreenZoomPointer { scene, screen } => scene_mut(workspace, *scene)?.screen = *screen,
             Command::MoveScene { scene, to } => {
                 let idx = workspace.scene_index(*scene).ok_or(CommandError::NoScene(*scene))?;
                 let s = workspace.scenes.remove(idx);
@@ -756,6 +763,25 @@ impl Command {
             }
             Command::SetObjectLocked { scene, object, locked } => {
                 object_mut(workspace, *scene, *object)?.locked = *locked
+            }
+            Command::SetScreenZoomPointer { scene, object, screen } => {
+                let sc = workspace.scene(*scene).ok_or(CommandError::NoScene(*scene))?;
+                let is_screen = |o: &Object| {
+                    o.source.and_then(|s| workspace.sources.get(&s)).is_some_and(|s| crate::kinds::is_screen(&s.kind))
+                };
+                let to: Vec<Id> = match object {
+                    Some(id) => {
+                        let o = sc.object(*id).ok_or(CommandError::NoObject(*id))?;
+                        if !is_screen(o) {
+                            return Err(CommandError::NotAScreen(*id));
+                        }
+                        vec![*id]
+                    }
+                    None => sc.objects.iter().filter(|o| is_screen(o)).map(|o| o.id).collect(),
+                };
+                for o in scene_mut(workspace, *scene)?.objects.iter_mut().filter(|o| to.contains(&o.id)) {
+                    o.screen = screen.clone();
+                }
             }
             Command::SetObjectPrefab { scene, object, prefab, prefab_id } => {
                 let o = object_mut(workspace, *scene, *object)?;
@@ -1207,6 +1233,7 @@ impl Object {
             layouts: canvases.into_iter().collect(),
             locked: false,
             link: None,
+            screen: None,
         }
     }
 
@@ -1222,6 +1249,7 @@ impl Object {
             layouts: canvases.into_iter().map(|(f, (x, y))| (f, Layout::boxed(x, y, 0.0, 0.0))).collect(),
             locked: false,
             link: None,
+            screen: None,
         }
     }
 

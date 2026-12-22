@@ -34,6 +34,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lightair_model::old_looks::OldLooks;
 use lightair_model::{Canvas, Command, Id, OutputSettings, Scene, Source, Track, Workspace};
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,9 @@ use serde::{Deserialize, Serialize};
 /// 2: capture sources use Lightair's portable kinds (lightair_model::kinds).
 /// 3: colours in sources and effects are "#RRGGBB(AA)", not OBS's 0xAABBGGRR numbers
 /// (lightair_model::colour).
-pub const FORMAT_VERSION: u32 = 3;
+/// 4: how a screen zooms and shows the pointer is each screen object's, not its scene's
+/// (lightair_model::old_looks).
+pub const FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -173,6 +176,16 @@ pub fn is_workspace(dir: &Path) -> bool {
 
 /// Reads the workspace files in `dir` (without replaying the journal).
 pub fn load_snapshot(dir: &Path) -> Result<Workspace, StoreError> {
+    let (mut workspace, looks) = read_snapshot(dir)?;
+    if let Some(looks) = looks {
+        looks.give(&mut workspace);
+    }
+    Ok(workspace)
+}
+
+/// As [`load_snapshot`], with an old workspace's scenes' looks (`Some`: format 3 or before) not
+/// given to its screens yet: its journal, which may say more of them, comes first ([`replay`]).
+fn read_snapshot(dir: &Path) -> Result<(Workspace, Option<OldLooks>), StoreError> {
     let raw: serde_json::Value = read_json(&manifest(dir))?;
     let version = raw.get("formatVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     if version > FORMAT_VERSION {
@@ -190,11 +203,15 @@ pub fn load_snapshot(dir: &Path) -> Result<Workspace, StoreError> {
     let outputs_path = dir.join("outputs.json");
     let outputs: OutputSettings =
         if outputs_path.exists() { read_json(&outputs_path)? } else { OutputSettings::default() };
+    let mut looks = (version < 4).then(OldLooks::default);
     let mut scenes = Vec::with_capacity(manifest.scenes.len());
     for id in &manifest.scenes {
         let path = dir.join("scenes").join(format!("{id}.json"));
         if !path.exists() {
             return Err(StoreError::MissingScene(*id));
+        }
+        if let Some(looks) = &mut looks {
+            looks.scene(&read_json(&path)?);
         }
         scenes.push(Arc::new(read_json::<Scene>(&path)?));
     }
@@ -217,7 +234,7 @@ pub fn load_snapshot(dir: &Path) -> Result<Workspace, StoreError> {
     lightair_model::kinds::migrate(&mut workspace);
     // up to 2, colours were OBS's 0xAABBGGRR numbers
     lightair_model::colour::workspace_to_hex(&mut workspace);
-    Ok(workspace)
+    Ok((workspace, looks))
 }
 
 /// Upgrades an older manifest to the current canvas, one version at a time.
@@ -231,8 +248,8 @@ fn migrate(manifest: serde_json::Value, from: u32) -> serde_json::Value {
                 v["formatVersion"] = 1.into();
                 v
             }
-            // 1 → 2: the sources' kinds; 2 → 3: colours as hex (both in load_snapshot); the
-            // manifest is the same
+            // 1 → 2: the sources' kinds; 2 → 3: colours as hex; 3 → 4: the screens' looks (all in
+            // load_snapshot); the manifest is the same
             _ => value,
         };
     }
@@ -334,13 +351,16 @@ fn rotated_logs(journal_dir: &Path) -> Vec<(u64, PathBuf)> {
 }
 
 /// Applies a journal's commands to `workspace`; how many applied. A torn last line (a crash
-/// mid-write) ends it.
-fn replay(path: &Path, workspace: &mut Workspace) -> Result<usize, StoreError> {
+/// mid-write) ends it. `looks`: an old workspace's, which its commands add to.
+fn replay(path: &Path, workspace: &mut Workspace, looks: &mut Option<OldLooks>) -> Result<usize, StoreError> {
     let file = File::open(path).map_err(io(path))?;
     let mut applied = 0;
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { break };
         let Ok(cmd) = serde_json::from_str::<Command>(&line) else { break };
+        if let Some(looks) = looks {
+            looks.command(&serde_json::from_str(&line).unwrap_or_default());
+        }
         if cmd.apply(workspace).is_ok() {
             applied += 1;
         }
@@ -371,11 +391,14 @@ impl Package {
     pub fn open(dir: &Path, initial: impl FnOnce() -> Workspace) -> Result<Opened, StoreError> {
         let mut stale = false;
         let mut included = None;
+        let mut looks = None;
         let mut workspace = if is_workspace(dir) {
             let raw = read_json::<serde_json::Value>(&manifest(dir))?;
             stale = raw.get("formatVersion").and_then(|v| v.as_u64()).is_none_or(|v| v < FORMAT_VERSION as u64);
             included = raw.get("journal").and_then(|v| v.as_u64());
-            load_snapshot(dir)?
+            let (workspace, old) = read_snapshot(dir)?;
+            looks = old;
+            workspace
         } else {
             let p = initial();
             save(dir, &p)?;
@@ -396,13 +419,16 @@ impl Package {
                 let _ = fs::remove_file(path);
                 continue;
             }
-            recovered += replay(path, &mut workspace)?;
+            recovered += replay(path, &mut workspace, &mut looks)?;
         }
         if journal_path.exists() {
-            recovered += replay(&journal_path, &mut workspace)?;
+            recovered += replay(&journal_path, &mut workspace, &mut looks)?;
         }
         // a journal from before portable kinds adds OBS's capture ids
         let migrated = lightair_model::kinds::migrate(&mut workspace);
+        if let Some(looks) = looks {
+            looks.give(&mut workspace);
+        }
         let journal = OpenOptions::new().create(true).append(true).open(&journal_path).map_err(io(&journal_path))?;
         let mut package = Package {
             dir: dir.to_path_buf(),
