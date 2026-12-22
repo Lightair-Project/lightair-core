@@ -549,7 +549,6 @@ impl SeqMut<'_> {
                         Content::Shape(sh) => (sh.width, sh.height),
                     };
                     clip.content = Some(c);
-                    clip.extra.insert("raw_take".into(), true.into());
                     // (on the take's clock, as its files are: linked clips stay in step)
                     clip.in_ms = span.at_ms;
                     clip.out_ms = span.at_ms + len;
@@ -569,6 +568,11 @@ impl SeqMut<'_> {
             clip.flip_h = look.flip_h;
             clip.flip_v = look.flip_v;
             clip.radius = look.radius;
+            // (what has no time of its own is on the take's clock)
+            let still = media.and_then(|m| self.media(m)).is_none_or(|m| m.kind == MediaKind::Image);
+            if let Some(folder) = part.take.as_ref().filter(|_| still) {
+                crate::covers::placed_by(&mut clip, folder);
+            }
             clip.effects = part.effects.clone();
             clip.effects.extend(span.face_blur.clone());
             clip.keyframes = keyframes(&places, len, span.fade_in_ms, span.fade_out_ms);

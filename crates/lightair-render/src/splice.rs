@@ -212,8 +212,13 @@ impl Sequence {
 
     /// Ripple delete: takes the `clips` away and closes the gap each leaves (the latest first),
     /// on every unlocked track with nothing else there. Locked clips stay. Whether anything
-    /// went.
+    /// went. (A privacy cut's cover isn't part of what runs: it goes with no gap to close.)
     pub fn ripple_delete(&mut self, clips: &[Id]) -> bool {
+        let (covers, clips): (Vec<Id>, Vec<Id>) =
+            clips.iter().partition(|c| self.clip(**c).is_some_and(|c| c.cover.is_some()));
+        let unlocked = |s: &Self, c: &Id| s.find(*c).is_some_and(|(t, _)| !s.tracks[t].locked);
+        let covers: Vec<Id> = covers.into_iter().filter(|c| unlocked(self, c)).collect();
+        covers.iter().for_each(|c| self.remove(*c));
         let mut spans: Vec<(u64, u64, Id)> = clips
             .iter()
             .filter_map(|id| {
@@ -223,7 +228,7 @@ impl Sequence {
             })
             .collect();
         if spans.is_empty() {
-            return false;
+            return !covers.is_empty();
         }
         spans.sort_by_key(|s| std::cmp::Reverse(s.0));
         // clips that share a stretch (a picture and its sound) go together, closed once

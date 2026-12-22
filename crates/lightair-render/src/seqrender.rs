@@ -288,6 +288,8 @@ pub struct SequenceRenderer {
     proxies: HashMap<Id, Option<PathBuf>>,
     /// Clips' masks drawn, by what they were drawn from (those off screen let go each frame).
     mask_images: HashMap<u64, crate::mask::MaskImage>,
+    /// Where it would show some of a privacy cut uncovered (worked out with its first frame).
+    bare: Option<Vec<(u64, u64)>>,
     /// The looks of this frame's clips, by id (`Pic::looks`).
     look_inputs: HashMap<u64, crate::looks::LayerLooks>,
     /// Morph cuts' two frames and the motion between them, by the cut they're for (the last
@@ -417,6 +419,7 @@ impl SequenceRenderer {
             mattes: HashMap::new(),
             curve_tables: HashMap::new(),
             show_views: false,
+            bare: None,
             placed: Vec::new(),
             canvas: None,
             loupe_pointers: None,
@@ -710,6 +713,7 @@ impl SequenceRenderer {
         self.multicams = r.multicams;
         self.variables = r.variables;
         self.values = r.values;
+        self.bare = None;
         self.proxies.clear();
         self.take_inputs.clear();
         let alive: Vec<Id> = seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
@@ -2697,6 +2701,19 @@ impl SequenceRenderer {
 
     fn draw_frame(&mut self, t: u64) -> Vec<u8> {
         self.placed.clear();
+        // some of a raw take's privacy cut that nothing covers and the person didn't uncover:
+        // black, whatever left it so ([`crate::covers`]; a compound's is its canvas's to cover)
+        if self.depth == 0 {
+            if self.bare.is_none() {
+                self.bare = Some(crate::covers::bare(self.seq()));
+            }
+            if self.bare.iter().flatten().any(|(a, b)| (*a..*b).contains(&t)) {
+                let mut black = self.white(1.0);
+                black.picture = Picture::Rgba([0, 0, 0, 255].repeat(4));
+                let layer = layer_of(&black, &self.mask_images, &self.curve_tables, &self.look_inputs);
+                return self.compositor.layers_blur(&[layer], &[]);
+            }
+        }
         let main = self.seq.main_track();
         let tracks: Vec<(usize, Vec<Clip>)> = self
             .seq

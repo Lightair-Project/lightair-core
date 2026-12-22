@@ -12,9 +12,13 @@
 //! - Such a clip ([`Clip::cover`]) is drawn over solid black the size of the frame
 //!   ([`floor`]): a slate that's see-through, missing or the wrong shape for the canvas shows
 //!   black there.
-//! - An edit that moves or adds the take's pictures without its covers doesn't uncover them
-//!   ([`Project::keep_covered`]): the cover goes along, or another is put over them. Only what was
-//!   seen without a cover before the edit, or lost it by the edit itself, stays without.
+//! - What's covered is decided for each clip, from the time of its file it shows and the take's own
+//!   cuts ([`hidden`]), not from where covers are. Only acting on a cover itself uncovers anything:
+//!   the clips under it then keep that as the person's choice ([`Clip::uncovered`]), which goes with
+//!   them (a move, a split, a copy). After every edit whatever else isn't under a cover gets one
+//!   ([`Project::keep_covered`]).
+//! - The renderer asks the same ([`bare`]): a frame that would show some of a cut with no cover over
+//!   it is black, whatever made it so.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,8 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::multicam::Multicam;
 use crate::sequence::{
-    Canvas, Clip, Content, Media, MediaKind, Part, Project, SeqMut, Sequence, ShapeKind, ShapeStyle, Span, Track,
-    TrackKind,
+    Canvas, Clip, Content, Media, MediaKind, Part, Project, SeqMut, SeqRef, Sequence, ShapeKind, ShapeStyle, Span,
+    Track, TrackKind,
 };
 
 /// The cover's track and clips.
@@ -36,8 +40,11 @@ pub const NAME: &str = "Privacy cut";
 /// How much longer than the cut a cover is at each end: a file's pictures and the switch are a
 /// frame or two apart.
 const MARGIN_MS: u64 = 50;
-/// Uncovered stretches shorter than this are the rounding of times, not pictures.
+/// Uncovered stretches this short at the ends of a cut are the rounding of times, not pictures.
 const LEAST_MS: u64 = 10;
+
+/// A cover put over less than this is this long, where the cut is.
+const SHORTEST_MS: u64 = 100;
 
 /// What a cover clip covers: a cut of the raw take in folder `take` (its name), whose cover starts
 /// at `from_ms` on the take's clock (the clip's own time 0).
@@ -61,6 +68,8 @@ pub struct Window {
 #[derive(Debug, Default)]
 struct Take {
     windows: Vec<Window>,
+    /// The cuts as they were, those on and off in one pause among them.
+    cuts: Vec<(u64, u64)>,
     starts: HashMap<String, u64>,
     pauses: Vec<(u64, u64)>,
 }
@@ -85,8 +94,10 @@ fn take(folder: &Path) -> Arc<Take> {
         return t.clone();
     }
     let mut windows: Vec<Window> = Vec::new();
+    let mut cuts = Vec::new();
     for c in Cuts::read(folder).cuts {
         let cut_to = c.to_ms.unwrap_or(u64::MAX);
+        cuts.push((c.from_ms, cut_to));
         if cut_to <= c.from_ms {
             continue;
         }
@@ -105,8 +116,8 @@ fn take(folder: &Path) -> Arc<Take> {
         .flatten()
         .filter_map(|v| Some((v["file"].as_str()?.to_string(), v["start_ms"].as_u64().unwrap_or(0))))
         .collect();
-    let pauses = if windows.is_empty() { Vec::new() } else { lightair_store::raw_guests::pauses(folder) };
-    let t = Arc::new(Take { windows, starts, pauses });
+    let pauses = if cuts.is_empty() { Vec::new() } else { lightair_store::raw_guests::pauses(folder) };
+    let t = Arc::new(Take { windows, cuts, starts, pauses });
     READ.lock().unwrap().insert(folder.to_path_buf(), (now, t.clone()));
     t
 }
@@ -152,8 +163,29 @@ pub fn covered(m: &Media) -> Vec<(u64, u64)> {
             }
         }
     }
+    // a guest's own file runs through the take's pauses: what it has of one that a cut reached (on
+    // the take's clock a pause is a moment, so whether the cut was on all through it isn't known)
+    if m.guest().is_some() {
+        for (pause, len) in t.pauses.iter().filter(|(at, _)| t.cuts.iter().any(|(a, b)| a <= at && at <= b)) {
+            let before: u64 = t.pauses.iter().filter(|(at, _)| at < pause).map(|p| p.1).sum();
+            let began = m.guest().and_then(|g| g.at_ms).unwrap_or(0);
+            let from = (pause + before) as i64 - began;
+            let (a, b) = (from.max(0) as u64, (from + *len as i64).clamp(0, m.duration_ms as i64) as u64);
+            if b > a {
+                out.push((a, b));
+            }
+        }
+    }
     out.sort_unstable();
-    out
+    // (stretches that meet are one)
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in out {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    joined
 }
 
 /// Whether viewers didn't see `m`'s picture at `ms` (its own time).
@@ -179,6 +211,7 @@ pub(crate) fn floor(clip: &Clip, size: (u32, u32)) -> Clip {
         content: Some(black(size)),
         compound: None,
         cover: None,
+        extra: Default::default(),
         crop: Default::default(),
         effects: Vec::new(),
         grade: None,
@@ -244,89 +277,212 @@ fn slate(media: &mut Vec<Media>, folder: &Path, w: &Window, end: u64, fps: f64) 
     Some(seq)
 }
 
-/// The timeline time a clip shows its own time `s` at (at one speed).
+/// The timeline time a clip first shows its own time `s` at.
 fn at_of(c: &Clip, s: u64) -> u64 {
-    c.start_ms + (s.saturating_sub(c.in_ms) as f64 / c.speed.max(0.05) as f64).round() as u64
+    if !c.speed_ramped() {
+        return c.start_ms + (s.saturating_sub(c.in_ms) as f64 / c.speed.max(0.05) as f64).round() as u64;
+    }
+    let (mut a, mut b) = (c.start_ms, c.end_ms());
+    while a < b {
+        let mid = a + (b - a) / 2;
+        if c.source_held(mid) < s { a = mid + 1 } else { b = mid }
+    }
+    a
 }
 
-/// `from` without what `cut` covers.
+/// `from` without what `cut` covers. What's left of a moment at its ends is the rounding of times
+/// (and within the covers' margin); anywhere else it's a picture.
 fn without(from: (u64, u64), cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut left = all_without(from, cut);
+    left.retain(|(x, y)| y - x > LEAST_MS || (*x != from.0 && *y != from.1));
+    left
+}
+
+/// [`without`], every moment of what's left.
+fn all_without(from: (u64, u64), cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut left = vec![from];
     for (a, b) in cut {
         left = left.into_iter().flat_map(|(x, y)| [(x, y.min(*a)), (x.max(*b), y)]).filter(|(x, y)| y > x).collect();
     }
-    left.retain(|(x, y)| y - x > LEAST_MS);
     left
 }
 
-/// A stretch of a clip viewers didn't see.
+/// Where a take placed a made picture (text, a colour) or a still, which have no time of their own:
+/// in what's kept on its clip ([`Clip::extra`]), the take's folder and how far the take's clock is
+/// from the clip's own time.
+const PLACED: &str = "raw_take";
+
+/// Says clip `c`, just placed, shows the take in `folder` from its own time on the take's clock.
+pub(crate) fn placed_by(c: &mut Clip, folder: &Path) {
+    c.extra.insert(PLACED.into(), serde_json::json!([folder, 0]));
+}
+
+fn placed(c: &Clip) -> Option<(PathBuf, i64)> {
+    serde_json::from_value(c.extra.get(PLACED)?.clone()).ok()
+}
+
+/// Clip `c`'s own time now starts over (0) `by` ms of it further on: the take's clock kept.
+pub(crate) fn restarted(c: &mut Clip, by: i64) {
+    if let Some((folder, at)) = placed(c) {
+        c.extra.insert(PLACED.into(), serde_json::json!([folder, at + by]));
+    }
+}
+
+/// What there is to look a clip up in.
+#[derive(Clone, Copy)]
+struct In<'a> {
+    media: &'a [Media],
+    compounds: &'a [Canvas],
+    multicams: &'a [Multicam],
+}
+
+impl<'a> In<'a> {
+    fn of(s: &SeqRef<'a>) -> In<'a> {
+        In { media: s.media, compounds: s.compounds, multicams: s.multicams }
+    }
+}
+
+/// The stretches of what `c` plays that viewers didn't see, in its own time.
+fn cuts_in(c: &Clip, of: In, deep: u32) -> Vec<(u64, u64)> {
+    if c.cover.is_some() || c.adjustment {
+        return Vec::new();
+    }
+    if let Some((folder, at)) = placed(c) {
+        let own = |t: u64| (t as i64).saturating_sub(at).max(0) as u64;
+        return take(&folder).windows.iter().map(|w| (own(w.from), own(w.to.min(i64::MAX as u64)))).collect();
+    }
+    if c.content.is_some() {
+        return Vec::new();
+    }
+    if let Some(id) = c.compound {
+        // (what it shows bare: covered in itself, it needs none over it)
+        let Some(inner) = of.compounds.iter().find(|k| k.id == id).filter(|_| deep < 8) else { return Vec::new() };
+        return bare_in(&inner.sequence, of, deep + 1).into_iter().map(|b| b.at).collect();
+    }
+    if let Some(r) = c.angle {
+        // (any angle can be switched to: all their cuts, on the multicam's time)
+        let cam = of.multicams.iter().find(|m| m.id == r.multicam);
+        let angle = |a: &crate::multicam::Angle| {
+            let cuts = of.media.iter().find(|m| m.id == a.media).map(covered).unwrap_or_default();
+            let start = a.offset_ms;
+            cuts.into_iter().map(move |(x, y)| (x + start, y + start))
+        };
+        return cam.map(|m| m.angles.iter().flat_map(angle).collect()).unwrap_or_default();
+    }
+    of.media.iter().find(|m| m.id == c.media).map(covered).unwrap_or_default()
+}
+
+/// The stretches of what clip `c` of `seq` plays (its own time) that stay hidden: viewers didn't see
+/// them, and the person hasn't uncovered them.
+pub fn hidden(seq: SeqRef<'_>, c: &Clip) -> Vec<(u64, u64)> {
+    cuts_in(c, In::of(&seq), 0).into_iter().flat_map(|w| without(w, &c.uncovered)).collect()
+}
+
+/// A stretch of a clip that stays hidden.
+#[derive(Clone, Copy)]
 struct Piece {
     clip: Id,
-    /// What it plays (a medium, a compound), and where in it.
-    of: Id,
-    source: (u64, u64),
+    track: usize,
     at: (u64, u64),
+    /// Its start and its end are the cut's own, not where the clip begins or ends inside it.
+    edges: (bool, bool),
 }
 
-/// The covers of `seq` that show, and when.
-pub fn covers(seq: &Sequence) -> Vec<(u64, u64)> {
-    let shown = seq.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden);
-    shown
-        .flat_map(|t| &t.clips)
-        .filter(|c| c.cover.is_some() && c.transform.opacity >= 1.0)
-        .map(|c| (c.start_ms, c.end_ms()))
-        .collect()
-}
-
-/// The stretches of `seq`'s clips viewers didn't see (a compound clip's from what it holds).
-fn pieces(seq: &Sequence, media: &[Media], compounds: &[Canvas], multicams: &[Multicam], deep: u32) -> Vec<Piece> {
+/// The stretches of `seq`'s clips that stay hidden, where they'd show: a transition holds a clip's
+/// picture past its ends.
+fn pieces(seq: &Sequence, of: In, deep: u32) -> Vec<Piece> {
     let mut out = Vec::new();
-    for c in seq.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden).flat_map(|t| &t.clips) {
-        if c.cover.is_some() || c.content.is_some() || c.adjustment {
-            continue;
-        }
-        let (of, windows) = match c.compound {
-            Some(id) => {
-                let Some(inner) = compounds.iter().find(|k| k.id == id).filter(|_| deep < 8) else { continue };
-                let over = covers(&inner.sequence);
-                let open = pieces(&inner.sequence, media, compounds, multicams, deep + 1);
-                (id, open.iter().flat_map(|p| without(p.at, &over)).collect())
+    for (track, t) in seq.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Video && !t.hidden) {
+        for (i, c) in t.clips.iter().enumerate() {
+            let mut cuts: Vec<(u64, u64)> =
+                cuts_in(c, of, deep).into_iter().flat_map(|w| without(w, &c.uncovered)).collect();
+            cuts.sort_unstable();
+            for (a, b) in cuts {
+                let edges = (a > c.in_ms, b < c.out_ms);
+                let (a, b) = (a.max(c.in_ms), b.min(c.out_ms));
+                if b <= a {
+                    continue;
+                }
+                let mut at = (at_of(c, a), at_of(c, b).min(c.end_ms()));
+                let into = c.transition.map(|x| x.window(c.start_ms));
+                let on = t.clips.get(i + 1).and_then(|n| n.transition.map(|x| x.window(n.start_ms)));
+                for (from, to) in into.into_iter().chain(on) {
+                    if from <= at.1 && at.0 <= to {
+                        at = (at.0.min(from), at.1.max(to));
+                    }
+                }
+                out.push(Piece { clip: c.id, track, at, edges });
             }
-            // (any angle can be switched to: all their cuts, on the multicam's time)
-            None if c.angle.is_some() => {
-                let cam = c.angle.as_ref().and_then(|r| multicams.iter().find(|m| m.id == r.multicam));
-                let Some(cam) = cam else { continue };
-                let of = |a: &crate::multicam::Angle| {
-                    let m = media.iter().find(|m| m.id == a.media);
-                    let start = a.offset_ms;
-                    m.map(covered).unwrap_or_default().into_iter().map(move |(x, y)| (x + start, y + start))
-                };
-                (cam.id, cam.angles.iter().flat_map(of).collect())
-            }
-            None => (c.media, media.iter().find(|m| m.id == c.media).map(covered).unwrap_or_default()),
-        };
-        for (a, b) in windows {
-            let (a, b) = (a.max(c.in_ms), b.min(c.out_ms));
-            if b <= a {
-                continue;
-            }
-            // (a clip whose speed changes: covered all through)
-            let at = if c.speed_ramped() { (c.start_ms, c.end_ms()) } else { (at_of(c, a), at_of(c, b)) };
-            out.push(Piece { clip: c.id, of, source: (a, b), at });
         }
     }
     out
 }
 
-/// The still pictures and made ones (text, colours) a take placed, each with its place in time.
-fn stills<'a>(seq: &'a Sequence, media: &'a [Media]) -> impl Iterator<Item = &'a Clip> {
-    let still = move |c: &&Clip| {
-        c.cover.is_none()
-            && (c.extra.get("raw_take").is_some()
-                || (c.content.is_none()
-                    && media.iter().any(|m| m.id == c.media && m.kind == MediaKind::Image && m.raw_take().is_some())))
-    };
-    seq.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden).flat_map(|t| &t.clips).filter(still)
+/// Whether cover clip `c` on `t` is over the whole frame, solid, all along.
+fn whole(t: &Track, c: &Clip) -> bool {
+    let tr = &c.transform;
+    c.cover.is_some()
+        && t.kind == TrackKind::Video
+        && !t.hidden
+        && t.opacity.is_none_or(|o| o >= 1.0)
+        && t.blend.is_normal()
+        && tr.opacity >= 1.0
+        && tr.scale >= 0.999
+        && (tr.x, tr.y, tr.rotation) == (0.0, 0.0, 0.0)
+        && c.keyframes.is_empty()
+        && c.anim.is_empty()
+        && c.motion.is_none()
+        && (c.fade_in_ms, c.fade_out_ms) == (0, 0)
+        && c.transition.is_none()
+        && t.clips.iter().all(|n| n.transition.is_none() || n.start_ms != c.end_ms())
+        && c.crop == (0.0, 0.0, 0.0, 0.0)
+        && c.radius == 0.0
+        && c.tilt == (0.0, 0.0)
+        && c.masks.is_empty()
+        && c.key.is_none()
+        && c.blend.is_normal()
+        && c.frame.is_none()
+}
+
+/// The covers of `seq` that hide the whole frame, on the tracks over `under`, and when.
+fn over(seq: &Sequence, under: usize) -> Vec<(u64, u64)> {
+    let tracks = seq.tracks.iter().take(under);
+    tracks.flat_map(|t| t.clips.iter().filter(|c| whole(t, c))).map(|c| (c.start_ms, c.end_ms())).collect()
+}
+
+/// The covers of `seq` that hide the whole frame of what's under them, and when.
+pub fn covers(seq: &Sequence) -> Vec<(u64, u64)> {
+    over(seq, usize::MAX)
+}
+
+/// The pieces of `seq` that stay hidden and aren't under a cover.
+fn bare_in(seq: &Sequence, of: In, deep: u32) -> Vec<Piece> {
+    let all = pieces(seq, of, deep);
+    all.into_iter()
+        .flat_map(|p| {
+            // (a moment left at the cut's own edge is within its cover's margin)
+            let margin = move |(x, y): &(u64, u64)| {
+                y - x <= LEAST_MS && ((*x == p.at.0 && p.edges.0) || (*y == p.at.1 && p.edges.1))
+            };
+            let bare = all_without(p.at, &over(seq, p.track));
+            bare.into_iter().filter(move |w| !margin(w)).map(move |at| Piece { at, ..p })
+        })
+        .collect()
+}
+
+/// Where a frame of `seq` would show some of a cut with no cover over it (there should be none).
+pub(crate) fn bare(seq: SeqRef<'_>) -> Vec<(u64, u64)> {
+    bare_in(seq.seq, In::of(&seq), 0).into_iter().map(|p| p.at).collect()
+}
+
+/// `seq` without its covers, to tell an edit of them alone.
+fn rest(seq: &Sequence) -> Sequence {
+    let mut s = seq.clone();
+    for t in &mut s.tracks {
+        t.clips.retain(|c| c.cover.is_none());
+    }
+    s.tracks.retain(|t| !t.clips.is_empty());
+    s
 }
 
 impl SeqMut<'_> {
@@ -413,11 +569,14 @@ pub struct Before<'a> {
 }
 
 impl Project {
-    /// After an edit: what of a raw take's cuts was covered `before` it (the project's canvases
-    /// and compounds then), and what it newly shows, is covered still. Whether anything was done.
+    /// After an edit (`before`: the project's canvases and compounds then): what of a raw take's
+    /// cuts it would show is covered. An edit of the covers alone is the person's: what it uncovers
+    /// is kept as uncovered on the clips it shows. Whether anything was done.
     pub fn keep_covered(&mut self, before: &Before) -> bool {
+        let takes = |m: &Media| !covered(m).is_empty();
+        let mut clips = self.canvases.iter().chain(&self.compounds).flat_map(|c| &c.sequence.tracks);
         // (most projects have no such take)
-        if !self.media.iter().any(|m| !covered(m).is_empty()) {
+        if !self.media.iter().any(takes) && !clips.any(|t| t.clips.iter().any(|c| placed(c).is_some())) {
             return false;
         }
         let mut did = false;
@@ -430,194 +589,154 @@ impl Project {
         let ids: Vec<Id> = ids.into_iter().filter(|id| !slates.contains(id)).collect();
         for id in ids {
             let was = before.canvases.iter().chain(before.compounds).find(|c| c.id == id).map(|c| &c.sequence);
-            if self.seq(id).is_none_or(|s| was == Some(s.seq)) {
+            let Some(now) = self.seq(id).map(|s| s.seq) else { continue };
+            if was == Some(now) {
                 continue;
             }
-            did |= self.follow_covers(id, before, was);
-            did |= self.cover_uncovered(id, before, was);
+            match was {
+                Some(was) if rest(was) == rest(now) => did |= self.choose_uncovered(id),
+                Some(was) => did |= self.follow_covers(id, was, before),
+                None => {}
+            }
+            did |= self.cover_bare(id, before);
+            if let Some(was) = was {
+                did |= self.drop_idle_covers(id, was, before);
+            }
         }
         did
     }
 
-    /// Covers the edit left where they were, though all they covered moved: they go along (and go
-    /// when all of it's gone).
-    fn follow_covers(&mut self, id: Id, before: &Before, was: Option<&Sequence>) -> bool {
-        let Some(was) = was else { return false };
-        let under: Vec<Piece> = pieces(was, &self.media, before.compounds, &self.multicams, 0);
-        let mut moves: Vec<(Id, Option<i64>)> = Vec::new();
-        let Some(now) = self.seq(id) else { return false };
-        let left = pieces(now.seq, now.media, now.compounds, now.multicams, 0);
-        for c in was.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.cover.is_some()) {
-            let same = |n: &Clip| (n.start_ms, n.in_ms, n.out_ms) == (c.start_ms, c.in_ms, c.out_ms);
-            if !now.clip(c.id).is_some_and(same) {
+    /// The covers of sequence `id` were changed and nothing else: what's under none now is
+    /// uncovered, what's under one (again) isn't. A cover moved under a clip still counts: it's
+    /// for the clip to be covered, not for the person to have uncovered it.
+    fn choose_uncovered(&mut self, id: Id) -> bool {
+        let Some(s) = self.seq(id) else { return false };
+        let on = covers(s.seq);
+        let mut chosen: Vec<(Id, Vec<(u64, u64)>)> = Vec::new();
+        for c in s.seq.tracks.iter().flat_map(|t| &t.clips) {
+            let cuts = cuts_in(c, In::of(&s), 0);
+            if cuts.is_empty() {
                 continue;
             }
-            let hidden: Vec<&Piece> = under.iter().filter(|p| p.at.0 < c.end_ms() && p.at.1 > c.start_ms).collect();
-            if hidden.is_empty() {
-                continue;
-            }
-            let mut by: Vec<i64> = Vec::new();
-            for p in &hidden {
-                if let (Some(a), Some(b)) = (was.clip(p.clip), now.clip(p.clip)) {
-                    by.push((b.start_ms as i64 - b.in_ms as i64) - (a.start_ms as i64 - a.in_ms as i64));
+            // (where it doesn't show, as it was)
+            let inside = |(a, b): (u64, u64)| (a.max(c.in_ms), b.min(c.out_ms));
+            let mut open: Vec<(u64, u64)> =
+                c.uncovered.iter().flat_map(|u| without(*u, &[(c.in_ms, c.out_ms)])).collect();
+            for (a, b) in cuts.into_iter().map(inside).filter(|(a, b)| b > a) {
+                for (x, y) in without((at_of(c, a), at_of(c, b).min(c.end_ms())), &on) {
+                    // (to the whole of what shows at its ends)
+                    let from = if x <= at_of(c, a) { a } else { c.source_held(x) };
+                    let to = if y >= at_of(c, b).min(c.end_ms()) { b } else { c.source_held(y) };
+                    open.push((from, to));
                 }
             }
-            let of: Vec<Id> = hidden.iter().map(|p| p.of).collect();
-            // (played still, on its own or in a compound that doesn't cover it itself)
-            let played = left.iter().any(|p| {
-                of.contains(&p.of) || now.clip(p.clip).is_some_and(|k| k.compound.is_some() || k.angle.is_some())
-            });
-            match by.first() {
-                None if !played => moves.push((c.id, None)),
-                Some(d) if *d != 0 && by.iter().all(|x| x == d) => moves.push((c.id, Some(*d))),
-                _ => {}
+            if open != c.uncovered {
+                chosen.push((c.id, open));
             }
         }
-        if moves.is_empty() {
-            return false;
-        }
+        let did = !chosen.is_empty();
         let Some(mut s) = self.seq_mut(id) else { return false };
-        for (clip, by) in moves {
-            let Some((t, i)) = s.find(clip) else { continue };
-            match by {
-                None => {
-                    s.tracks[t].clips.remove(i);
-                }
-                Some(d) => {
-                    s.tracks[t].clips[i].start_ms = s.tracks[t].clips[i].start_ms.saturating_add_signed(d);
-                    s.tracks[t].sort();
-                }
+        for (clip, open) in chosen {
+            if let Some(c) = s.clip_mut(clip) {
+                c.uncovered = open;
             }
         }
-        // (two brought onto each other: the later one on a track of its own)
-        let mut t = 0;
-        while t < s.tracks.len() {
-            let clash =
-                s.tracks[t].clips.windows(2).position(|c| c[0].cover.is_some() && c[0].end_ms() > c[1].start_ms);
-            match clash {
-                Some(i) => {
-                    let c = s.tracks[t].clips.remove(i + 1);
-                    let mut own = Track::empty(TrackKind::Video);
-                    own.name = Some(NAME.into());
-                    own.clips.push(c);
-                    s.tracks.insert(0, own);
-                    t = 0;
-                }
-                None => t += 1,
-            }
-        }
-        true
+        did
     }
 
-    /// Puts covers over what the edit shows uncovered that wasn't seen so before it.
-    fn cover_uncovered(&mut self, id: Id, before: &Before, was: Option<&Sequence>) -> bool {
-        // what was seen uncovered before, by what it plays
-        let mut seen: HashMap<Id, Vec<(u64, u64)>> = HashMap::new();
-        // and what lost its cover to the edit itself: a cover gone, hidden, trimmed or moved, and
-        // nothing else (one a ripple took along wasn't taken off)
-        let touched: Vec<(u64, u64)> = match (was, self.seq(id)) {
-            (Some(was), Some(now)) if !others_moved(was, now.seq) => {
-                let on = covers(now.seq);
-                covers(was).into_iter().flat_map(|c| without(c, &on)).collect()
-            }
-            _ => Vec::new(),
-        };
-        // (in a compound: only in its own, it's not seen apart from the clips that play it)
-        for c in before.canvases.iter().chain(before.compounds.iter().filter(|c| c.id == id)) {
-            let over = covers(&c.sequence);
-            for p in pieces(&c.sequence, &self.media, before.compounds, &self.multicams, 0) {
-                let mut open = without(p.at, &over);
-                if c.id == id {
-                    // (still where it was: the edit took its cover away)
-                    let there = self.seq(id).and_then(|s| Some((s.clip(p.clip)?.start_ms, s.clip(p.clip)?.in_ms)));
-                    if there == c.sequence.clip(p.clip).map(|k| (k.start_ms, k.in_ms)) {
-                        let (a, b) = p.at;
-                        open.extend(touched.iter().map(|t| (t.0.max(a), t.1.min(b))).filter(|(x, y)| y > x));
-                    }
-                }
-                let Some(k) = c.sequence.clip(p.clip) else { continue };
-                let source = |t: u64| k.source_held(t);
-                for (a, b) in open {
-                    let s = if k.speed_ramped() { p.source } else { (source(a), source(b.saturating_sub(1)) + 1) };
-                    seen.entry(p.of).or_default().push(s);
-                }
-            }
-        }
-        // the take's stills moved out from under one
-        let mut out: Vec<(u64, u64, Option<Id>)> = Vec::new();
-        if let (Some(was), Some(now)) = (was, self.seq(id)) {
-            let (then, on) = (covers(was), covers(now.seq));
-            for c in stills(was, &self.media) {
-                let Some(n) = now.clip(c.id).filter(|n| n.start_ms != c.start_ms) else { continue };
-                let by = n.start_ms as i64 - c.start_ms as i64;
-                for (a, b) in &then {
-                    let (a, b) = ((*a).max(c.start_ms), (*b).min(c.end_ms()));
-                    if b > a {
-                        let at =
-                            (a.saturating_add_signed(by).max(n.start_ms), b.saturating_add_signed(by).min(n.end_ms()));
-                        out.extend(without(at, &on).into_iter().map(|(a, b)| (a, b, None)));
-                    }
-                }
-            }
-        }
+    /// Covers the edit left where they were, though all they covered moved, go along.
+    fn follow_covers(&mut self, id: Id, was: &Sequence, before: &Before) -> bool {
+        let of = In { media: &self.media, compounds: before.compounds, multicams: &self.multicams };
+        let under = pieces(was, of, 0);
+        let mut moves: Vec<(Id, i64)> = Vec::new();
         let Some(now) = self.seq(id) else { return false };
-        let over = covers(now.seq);
-        for p in pieces(now.seq, now.media, now.compounds, now.multicams, 0) {
-            let Some(k) = now.clip(p.clip) else { continue };
-            let known = seen.get(&p.of).cloned().unwrap_or_default();
-            for (a, b) in without(p.at, &over) {
-                if k.speed_ramped() {
-                    if known.is_empty() {
-                        out.push((a, b, None));
-                    }
-                    continue;
-                }
-                for (x, y) in without((k.source_held(a), k.source_held(b.saturating_sub(1)) + 1), &known) {
-                    out.push((
-                        at_of(k, x),
-                        at_of(k, y),
-                        (k.compound.is_none() && k.angle.is_none()).then_some(k.media),
-                    ));
-                }
+        for (t, c) in was.tracks.iter().enumerate().flat_map(|(t, tr)| tr.clips.iter().map(move |c| (t, c))) {
+            let same = |n: &Clip| (n.start_ms, n.in_ms, n.out_ms) == (c.start_ms, c.in_ms, c.out_ms);
+            if c.cover.is_none() || !now.clip(c.id).is_some_and(same) {
+                continue;
+            }
+            let hides = under.iter().filter(|p| p.track > t && p.at.0 < c.end_ms() && p.at.1 > c.start_ms);
+            let mut by: Vec<i64> = hides
+                .filter_map(|p| was.clip(p.clip).zip(now.clip(p.clip)))
+                .map(|(a, b)| (b.start_ms as i64 - b.in_ms as i64) - (a.start_ms as i64 - a.in_ms as i64))
+                .collect();
+            by.dedup();
+            if let [d] = by[..]
+                && d != 0
+            {
+                moves.push((c.id, d));
             }
         }
-        let did = !out.is_empty();
+        let did = !moves.is_empty();
+        let Some(mut s) = self.seq_mut(id) else { return false };
+        for (clip, d) in moves {
+            let Some((t, i)) = s.find(clip) else { continue };
+            let start = s.tracks[t].clips[i].start_ms.saturating_add_signed(d);
+            let end = start + s.tracks[t].clips[i].len_ms();
+            // (one something's in the way of stays: what it hid is covered anew)
+            if s.tracks[t].free(start, end, Some(clip)) {
+                s.tracks[t].clips[i].start_ms = start;
+                s.tracks[t].sort();
+            }
+        }
+        did
+    }
+
+    /// Puts covers over what sequence `id` shows of a cut under none.
+    fn cover_bare(&mut self, id: Id, before: &Before) -> bool {
         let had = before.canvases.iter().chain(before.compounds).flat_map(|c| &c.sequence.tracks);
         let had: Vec<Clip> = had.flat_map(|t| &t.clips).filter(|c| c.cover.is_some()).cloned().collect();
-        for (a, b, of) in out {
-            let Some(mut s) = self.seq_mut(id) else { return did };
-            for (a, b) in without((a, b), &covers(s.seq)) {
-                s.cover_stretch(a, b, of, &had);
+        let Some(s) = self.seq(id) else { return false };
+        let bare = bare_in(s.seq, In::of(&s), 0);
+        for p in &bare {
+            let Some(mut s) = self.seq_mut(id) else { return false };
+            // (one put for another of them can be over it: it's on top)
+            let track = s.seq.find(p.clip).map_or(usize::MAX, |f| f.0);
+            for (a, b) in all_without(p.at, &over(s.seq, track)) {
+                // (a moment between two covers: with some of what's around it, to be a clip)
+                let more = SHORTEST_MS.saturating_sub(b - a) / 2;
+                let (a, b) = (a.saturating_sub(more).max(p.at.0), (b + more).min(p.at.1));
+                s.cover_stretch(a, b, p.clip, &had);
             }
         }
-        did
+        !bare.is_empty()
     }
-}
 
-/// Whether a clip that isn't a cover plays elsewhere, or another part of its medium, in `now`.
-fn others_moved(was: &Sequence, now: &Sequence) -> bool {
-    was.tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .filter(|c| c.cover.is_none())
-        .any(|c| now.clip(c.id).is_some_and(|n| (n.start_ms, n.in_ms, n.out_ms) != (c.start_ms, c.in_ms, c.out_ms)))
+    /// Takes away the covers of sequence `id` that hid some of a cut before the edit and hide
+    /// nothing now.
+    fn drop_idle_covers(&mut self, id: Id, was: &Sequence, before: &Before) -> bool {
+        let hides = |seq: &Sequence, all: &[Piece], c: Id| {
+            let Some((t, i)) = seq.find(c) else { return false };
+            let c = &seq.tracks[t].clips[i];
+            all.iter().any(|p| p.track > t && p.at.0 < c.end_ms() && p.at.1 > c.start_ms)
+        };
+        let of = In { media: &self.media, compounds: before.compounds, multicams: &self.multicams };
+        let then = pieces(was, of, 0);
+        let Some(s) = self.seq(id) else { return false };
+        let now = pieces(s.seq, In::of(&s), 0);
+        let covers = s.seq.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.cover.is_some());
+        let idle: Vec<Id> = covers.map(|c| c.id).filter(|c| hides(was, &then, *c) && !hides(s.seq, &now, *c)).collect();
+        let Some(mut s) = self.seq_mut(id) else { return false };
+        for c in &idle {
+            if let Some((t, i)) = s.find(*c) {
+                s.tracks[t].clips.remove(i);
+            }
+        }
+        !idle.is_empty()
+    }
 }
 
 impl SeqMut<'_> {
-    /// Covers `a` to `b` on the timeline: with the cut's own cover where medium `of` is a take's
-    /// there, else with black.
-    fn cover_stretch(&mut self, a: u64, b: u64, of: Option<Id>, had: &[Clip]) {
-        let own = of.and_then(|m| self.media(m).cloned()).filter(|m| m.guest().is_none()).and_then(|m| {
-            let folder = folder_of(&m)?;
+    /// Covers `a` to `b` on the timeline over `clip`: with the cut's own cover where the clip's a
+    /// take's file as it ran, else with black.
+    fn cover_stretch(&mut self, a: u64, b: u64, clip: Id, had: &[Clip]) {
+        let plain = |c: &&Clip| {
+            c.content.is_none() && c.compound.is_none() && c.angle.is_none() && c.speed == 1.0 && !c.speed_ramped()
+        };
+        let own = self.clip(clip).filter(plain).cloned().and_then(|k| {
+            let m = self.media(k.media).filter(|m| m.guest().is_none() && m.kind != MediaKind::Image)?;
+            let folder = folder_of(m)?;
             let t = take(&folder);
-            let k = self
-                .tracks
-                .iter()
-                .flat_map(|t| &t.clips)
-                .find(|c| c.media == m.id && c.content.is_none() && c.start_ms <= a && c.end_ms() > a)?;
-            if k.speed != 1.0 || k.speed_ramped() {
-                return None;
-            }
             let name = m.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let from = k.source_held(a) + t.starts.get(&name).copied().unwrap_or(0);
             let w = t.windows.iter().find(|w| w.from <= from + LEAST_MS && from < w.to).copied()?;

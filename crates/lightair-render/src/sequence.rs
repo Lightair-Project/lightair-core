@@ -252,6 +252,7 @@ impl Media {
     pub fn studio_take_layout(folder: &Path) -> Vec<Part> {
         let mut out = Media::studio_take_layout_of(folder);
         for p in &mut out {
+            p.take = Some(folder.to_path_buf());
             if let Some(m) = &mut p.media {
                 m.set_raw_take(folder);
             }
@@ -899,6 +900,10 @@ pub struct Clip {
     /// It covers a raw take's privacy cut ([`crate::covers`]): drawn over solid black.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<crate::covers::Cover>,
+    /// What of a raw take's privacy cuts the person took the cover off, in its own time
+    /// ([`crate::covers`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<(u64, u64)>,
     /// Its picture tilted in 3D, with perspective (degrees): around the horizontal axis
     /// (positive: the bottom recedes), then the vertical (positive: the left side recedes); with
     /// `rotation` the turn in the picture's plane. Keyable: `tilt.x`, `tilt.y`.
@@ -1362,6 +1367,8 @@ pub struct Part {
     pub look: Option<PartLook>,
     /// Its picture effects on air, when its picture hasn't them in it.
     pub effects: Vec<ClipEffect>,
+    /// The raw recording it's from.
+    pub take: Option<PathBuf>,
 }
 
 /// A stretch of a raw recording a part showed for: from `at_ms` (the recording's clock) for
@@ -1570,6 +1577,7 @@ impl Clip {
             masks: Vec::new(),
             compound: None,
             cover: None,
+            uncovered: Vec::new(),
             tilt: (0.0, 0.0),
             adjustment: false,
             grade: None,
@@ -2565,7 +2573,10 @@ impl Sequence {
         // the bottom-most free video track (the main one), the top-most free audio track
         let found = match kind {
             TrackKind::Video => {
-                self.tracks.iter().rposition(|t| t.kind == kind && !t.is_guests() && t.free(start, end, None))
+                // (nor a privacy cut's covers' own track)
+                let covers = |t: &Track| t.clips.iter().any(|c| c.cover.is_some());
+                let free = |t: &Track| t.kind == kind && !t.is_guests() && !covers(t) && t.free(start, end, None);
+                self.tracks.iter().rposition(free)
             }
             TrackKind::Audio => self.tracks.iter().position(|t| t.kind == kind && t.free(start, end, None)),
         };
@@ -2694,7 +2705,8 @@ impl Sequence {
                 if ti == main || t.locked {
                     continue;
                 }
-                for c in &t.clips {
+                // (a privacy cut's cover goes where the edit's end needs it: [`crate::covers`])
+                for c in t.clips.iter().filter(|c| c.cover.is_none()) {
                     let linked = self.clip(*id).and_then(|m| m.link).is_some_and(|l| c.link == Some(l));
                     let inside = c.start_ms >= *start && c.start_ms < *end;
                     if (linked || inside) && !mains.contains(&c.id) {
@@ -2936,6 +2948,7 @@ impl Sequence {
         if cl.content.is_some() {
             // made pictures have no medium to run out of
             let at = at.clamp(prev_end, end.saturating_sub(100));
+            crate::covers::restarted(cl, cl.in_ms as i64 + ((at as i64 - was as i64) as f64 * speed).round() as i64);
             cl.start_ms = at;
             cl.in_ms = 0;
             cl.out_ms = ((end - at) as f64 * speed).round() as u64;
@@ -3130,10 +3143,13 @@ impl Sequence {
 
     /// Track `tr`'s pictures are drawn: a video track not hidden and, while any video track is
     /// soloed, soloed itself.
+    /// A privacy cut's cover is drawn whatever is soloed: it hides, it isn't a picture.
     pub fn picture_shown(&self, tr: &Track) -> bool {
         tr.kind == TrackKind::Video
             && !tr.hidden
-            && (tr.solo || !self.tracks.iter().any(|t| t.kind == TrackKind::Video && t.solo))
+            && (tr.solo
+                || tr.clips.iter().any(|c| c.cover.is_some())
+                || !self.tracks.iter().any(|t| t.kind == TrackKind::Video && t.solo))
     }
 
     /// The video clips showing at `t`, back to front, with their track.
