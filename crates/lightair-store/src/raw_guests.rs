@@ -164,7 +164,7 @@ pub fn write_meta(
         "started_ms": started_ms,
         "duration_ms": duration_ms,
         "rec": rec,
-        "guests": guests.iter().map(|(k, n, c)| serde_json::json!({"key": k, "name": n, "colour": c})).collect::<Vec<_>>(),
+        "guests": guests.iter().map(|(k, n, c)| serde_json::json!({"key": k, "name": lightair_model::secrets::name(n), "colour": c})).collect::<Vec<_>>(),
     });
     std::fs::write(dir.join("guests.json"), serde_json::to_vec_pretty(&v).map_err(std::io::Error::other)?)
 }

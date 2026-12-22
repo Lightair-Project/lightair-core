@@ -90,7 +90,9 @@ impl StudioTakeScene {
                     let Some(src) = s["file"].as_str().map(PathBuf::from).filter(|p| p.is_file()) else { continue };
                     let name = format!(
                         "{n}-{}",
-                        src.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into())
+                        src.file_name()
+                            .map(|f| lightair_model::secrets::file_name(&f.to_string_lossy()))
+                            .unwrap_or_else(|| "image".into())
                     );
                     let rel = format!("layers/{name}");
                     let copied = std::fs::create_dir_all(folder.join("layers"))
@@ -120,7 +122,7 @@ impl StudioTakeScene {
                 k => What::Other { kind: k.to_string() },
             };
             objects.push(SceneObject {
-                name: lightair_model::secrets::text(&object.name),
+                name: lightair_model::secrets::name(&object.name),
                 x: layout.x / cw,
                 y: layout.y / ch,
                 w: layout.width / cw,

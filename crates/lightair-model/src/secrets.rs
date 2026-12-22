@@ -83,6 +83,65 @@ pub fn text(text: &str) -> String {
     if text.contains("://") { each_address(text, |u| Some(place(u))) } else { text.to_string() }
 }
 
+/// A name someone gave (a scene's, a strip's, a guest's, a file's) as it's kept: exactly as they wrote
+/// it, but for an address in it, kept as where it goes, one without its scheme when it holds a
+/// secret (`example.com/box?token=…`), and a value named as one (`token=…`).
+pub fn name(name: &str) -> String {
+    let name = text(name);
+    if !name.contains(['/', '?', '=']) {
+        return name;
+    }
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | '(' | ',' | ';');
+    let mut out = String::with_capacity(name.len());
+    for part in name.split_inclusive(ends) {
+        let word = part.trim_end_matches(ends);
+        out.push_str(&word_of_name(word));
+        out.push_str(&part[word.len()..]);
+    }
+    out
+}
+
+fn word_of_name(word: &str) -> String {
+    if word.contains("://") {
+        return word.to_string();
+    }
+    let host = word.split(['/', '?', '#']).next().unwrap_or("");
+    let place = host.rsplit('@').next().unwrap_or(host);
+    let site = place.split(':').next().unwrap_or("").rsplit_once('.').is_some_and(|(before, last)| {
+        last.len() > 1
+            && last.chars().all(|c| c.is_ascii_alphabetic())
+            && before.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+            && !before.is_empty()
+    });
+    if site && word.len() > host.len() {
+        // (a long run of letters and digits: a key, as alert boxes have in their path)
+        let key = |s: &str| {
+            s.len() >= 16
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '='))
+                && s.contains(|c: char| c.is_ascii_digit())
+                && s.contains(|c: char| c.is_ascii_alphabetic())
+        };
+        let held = tells(word) || word[host.len()..].split(['/', '?', '#', '&']).any(key);
+        return if held { place.to_string() } else { word.to_string() };
+    }
+    let mut out: Vec<String> = Vec::new();
+    for pair in word.split('&') {
+        match pair.split_once('=') {
+            Some((k, v)) if !v.is_empty() && named_surely(k) => out.push(format!("{k}=")),
+            _ => out.push(pair.to_string()),
+        }
+    }
+    out.join("&")
+}
+
+/// [`name`], for a file called `file` (its extension stays).
+pub fn file_name(file: &str) -> String {
+    match file.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{}.{ext}", name(stem)),
+        _ => name(file),
+    }
+}
+
 /// Whether the address `url` says it holds a secret: who signs in, or a value in its query named as
 /// one (its path can hold one unsaid).
 pub fn tells(url: &str) -> bool {

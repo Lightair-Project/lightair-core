@@ -272,7 +272,7 @@ fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
             out.push(Now {
                 id: object.id,
                 // (named by its address, as some are)
-                name: lightair_model::secrets::text(&object.name),
+                name: lightair_model::secrets::name(&object.name),
                 scene: scene.id,
                 source: source.id,
                 kind: source.kind.clone(),
@@ -367,7 +367,8 @@ impl TimelineRecorder {
     pub fn kept_as_picture(&mut self, source: Id, name: String, why: String) {
         self.data.remove(&source);
         self.timeline.pictures.retain(|(s, _, _)| *s != source);
-        self.timeline.pictures.push((source, name, why));
+        use lightair_model::secrets;
+        self.timeline.pictures.push((source, secrets::name(&name), secrets::text(&why)));
     }
 
     /// The sources showing now whose pictures are recorded, each once: with its object's name
@@ -414,7 +415,7 @@ impl TimelineRecorder {
                 at_ms,
                 from: self.program,
                 to,
-                name: ws.scene(to).map(|s| s.name.clone()).unwrap_or_default(),
+                name: ws.scene(to).map(|s| lightair_model::secrets::name(&s.name)).unwrap_or_default(),
                 transition,
             });
         }
@@ -521,7 +522,9 @@ impl TimelineRecorder {
                     let name = format!(
                         "{}-{}",
                         self.copied.len(),
-                        from.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into())
+                        from.file_name()
+                            .map(|f| lightair_model::secrets::file_name(&f.to_string_lossy()))
+                            .unwrap_or_else(|| "image".into())
                     );
                     let rel = format!("{}/{name}", self.layers);
                     std::fs::create_dir_all(self.folder.join(self.layers))

@@ -559,7 +559,7 @@ impl Recording {
                 feed: std::io::BufWriter::new(feed),
                 doc: Recorded {
                     format: FORMAT.into(),
-                    name: s.name.clone(),
+                    name: secrets::name(&s.name),
                     variables: variables(&fields::parse(i.schema()), &now),
                     widget: widget.clone(),
                     drawn: s.drawn,
