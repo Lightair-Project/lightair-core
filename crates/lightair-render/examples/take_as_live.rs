@@ -184,6 +184,10 @@ fn main() {
     let mut diffs = [(0u32, 0.0f64, 0.0f64); 2];
     let mut worst = (0.0f64, 0u64);
     let (mut ours, mut ours_at) = (Vec::new(), None);
+    let told: Option<std::collections::HashMap<u64, i64>> = std::env::var_os("PAIRS").map(|p| {
+        let of = |l: &str| l.split_once(' ').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+        std::fs::read_to_string(p).unwrap_or_default().lines().filter_map(of).collect()
+    });
     let mut unpaired = 0;
     let mut ran = 0i64;
     let mut off = std::collections::BTreeMap::new();
@@ -202,10 +206,14 @@ fn main() {
         let mine: Vec<Option<u32>> = (0..shown.len()).map(|k| read(&live, k, t)).collect();
         let rest = |n: &Vec<Option<u32>>| n.iter().zip(&mine).all(|(a, b)| a.is_none() || b.is_none() || a == b);
         // (nearest to where the pair before was: a number that comes twice says which only so)
-        let mut from: Vec<i64> = (-3..=3).collect();
+        let mut from: Vec<i64> = (-6..=6).collect();
         from.sort_by_key(|d| ((d - ran).abs(), d.abs()));
         let near = || from.iter().copied().filter(|d| of(at + d).is_some_and(|n| n[camera] == mine[camera]));
-        let Some(d) = near().find(|d| of(at + d).is_some_and(rest)).or_else(|| near().next()) else {
+        // (told which frame of the take it is, by a file of `frame frame` lines: the numbers alone can't say
+        // which of two frames that show the same pictures it is, while a zoom moves over them)
+        let paired = told.as_ref().map(|t| t.get(&i).map(|n| *n - at));
+        let by_number = || near().find(|d| of(at + d).is_some_and(rest)).or_else(|| near().next());
+        let Some(d) = paired.unwrap_or_else(by_number) else {
             unpaired += 1;
             continue;
         };
@@ -222,6 +230,12 @@ fn main() {
         let mut moving = 0;
         for (k, s) in shown.iter().enumerate() {
             if let (Some(a), Some(b)) = (read(&live, k, t), read(ours, k, t)) {
+                if a != b && std::env::var_os("LINES").is_some() {
+                    println!(
+                        "a number {a} against {b} at frame {i} ({t} ms, {d} on), source {k}; drawn first {:?}",
+                        of(at + d)
+                    );
+                }
                 same[k].0 += 1;
                 same[k].1 += (a == b) as u32;
                 same[k].2 = same[k].2.max((a as i64 - b as i64).abs());

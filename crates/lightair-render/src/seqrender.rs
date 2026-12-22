@@ -1083,7 +1083,10 @@ impl SequenceRenderer {
         };
         let file = proxy.unwrap_or_else(|| media.path.clone());
         if self.streams.get(&clip.id).is_none_or(|s| s.size() != size || s.path() != file || s.fps() != self.fps) {
-            self.streams.insert(clip.id, Stream::new(&file, size, self.fps));
+            let stream = Stream::new(&file, size, self.fps);
+            // (a part of a raw take that knows what was live: the same picture however it's come to)
+            let live = clip.object.is_some();
+            self.streams.insert(clip.id, if live { stream.on_grid() } else { stream });
         }
         // as the decoder gave it: on macOS and iOS perhaps its own buffer, drawn with no copy
         let picture = self.streams.get_mut(&clip.id)?.picture(s)?.clone();

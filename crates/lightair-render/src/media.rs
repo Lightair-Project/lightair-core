@@ -173,6 +173,8 @@ pub struct Stream {
     keep: usize,
     /// The time of the current frame.
     at: Option<u64>,
+    /// Reading starts at a multiple of this (ms).
+    step_ms: u64,
 }
 
 /// What a stream keeps of the frames it read lately.
@@ -184,7 +186,27 @@ const RECENT_BUFFERS: usize = 6;
 impl Stream {
     pub fn new(path: &Path, size: (u32, u32), fps: f64) -> Stream {
         let keep = (RECENT_BYTES / (size.0 as usize * size.1 as usize * 4).max(1)).clamp(4, 150);
-        Stream { path: path.to_path_buf(), size, fps, dec: None, recent: Default::default(), keep, at: None }
+        Stream {
+            path: path.to_path_buf(),
+            size,
+            fps,
+            dec: None,
+            recent: Default::default(),
+            keep,
+            at: None,
+            step_ms: 1,
+        }
+    }
+
+    /// Starts reading only where a frame of a file that begins at 0 falls on a whole millisecond, so a
+    /// jump shows the very frame reading from the start does, never the one before it.
+    pub fn on_grid(mut self) -> Stream {
+        let whole = |ms: &u64| {
+            let frames = *ms as f64 * self.fps / 1000.0;
+            frames > 0.5 && (frames - frames.round()).abs() < 1e-6
+        };
+        self.step_ms = (1..=1000).find(whole).unwrap_or(1);
+        self
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -217,6 +239,7 @@ impl Stream {
         if self.dec.is_none() || behind || far {
             // going back: from a second before, so the frames around land in `recent`
             let from = if behind { ms.saturating_sub(1_000) } else { ms };
+            let from = from - from % self.step_ms;
             let sought = self.dec.as_mut().is_some_and(|d| d.seek(from));
             if !sought {
                 self.dec = Decoder::open(&self.path, from, self.fps, self.size).ok();
@@ -230,6 +253,7 @@ impl Stream {
         let mut back = 1_000;
         while self.recent.is_empty() && self.at.is_none() && ms > 0 {
             let from = ms.saturating_sub(back);
+            let from = from - from % self.step_ms;
             let sought = self.dec.as_mut().is_some_and(|d| d.seek(from));
             if !sought {
                 self.dec = Decoder::open(&self.path, from, self.fps, self.size).ok();
