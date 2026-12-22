@@ -2945,9 +2945,11 @@ impl Sequence {
         let speed = cl.speed.max(0.05) as f64;
         let end = cl.end_ms();
         let was = cl.start_ms;
+        // (one shorter than the shortest already gets no shorter)
+        let last = end.saturating_sub(100).max(was);
         if cl.content.is_some() {
             // made pictures have no medium to run out of
-            let at = at.clamp(prev_end, end.saturating_sub(100));
+            let at = at.clamp(prev_end, last);
             crate::covers::restarted(cl, cl.in_ms as i64 + ((at as i64 - was as i64) as f64 * speed).round() as i64);
             cl.start_ms = at;
             cl.in_ms = 0;
@@ -2957,7 +2959,7 @@ impl Sequence {
             // start a ramped clip plays at its first speed)
             let first = cl.speed_at_rel(0.0);
             let earliest = cl.start_ms.saturating_sub((cl.in_ms as f64 / first) as u64).max(prev_end);
-            let at = at.clamp(earliest, end.saturating_sub(100));
+            let at = at.clamp(earliest, last);
             let in_ms = if at >= cl.start_ms {
                 cl.in_ms as i64 + cl.advance((at - cl.start_ms) as f64) as i64
             } else {
@@ -3587,7 +3589,9 @@ impl SeqMut<'_> {
             None => self.media(media).map_or((u64::MAX, false), |m| (m.duration_ms, m.kind == MediaKind::Image)),
         };
         let cl = &mut self.tracks[t].clips[c];
-        let at = at.clamp(cl.start_ms + 100, next_start);
+        // (one shorter than the shortest already gets no shorter)
+        let first = (cl.start_ms + 100).min(cl.end_ms());
+        let at = at.clamp(first, next_start.max(first));
         let out = cl.in_ms + cl.advance((at - cl.start_ms) as f64) as u64;
         cl.out_ms = if image { out } else { out.min(limit) };
     }

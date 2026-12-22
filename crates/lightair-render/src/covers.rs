@@ -321,8 +321,11 @@ fn placed(c: &Clip) -> Option<(PathBuf, i64)> {
     serde_json::from_value(c.extra.get(PLACED)?.clone()).ok()
 }
 
-/// Clip `c`'s own time now starts over (0) `by` ms of it further on: the take's clock kept.
+/// Clip `c`'s own time now starts over (0) `by` ms of it further on: the take's clock kept, and what
+/// the person uncovered is still the same part of it.
 pub(crate) fn restarted(c: &mut Clip, by: i64) {
+    let on = |t: u64| (t as i64).saturating_sub(by).max(0) as u64;
+    c.uncovered = c.uncovered.iter().map(|(a, b)| (on(*a), on(*b))).filter(|(a, b)| b > a).collect();
     if let Some((folder, at)) = placed(c) {
         c.extra.insert(PLACED.into(), serde_json::json!([folder, at + by]));
     }
