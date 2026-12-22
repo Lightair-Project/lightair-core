@@ -27,9 +27,9 @@ pub enum Rank {
 }
 
 /// Pictures in an encoder, past what it always holds, from which it counts as waiting.
-const WAITING: u64 = 3;
+const WAITING: u64 = 4;
 /// The same for what's live before a finished video gives way too.
-const FAR_BEHIND: u64 = 7;
+const FAR_BEHIND: u64 = 8;
 /// Parts keep at least one picture in this many.
 const MOST: u32 = 4;
 /// This many pictures held back within [`WINDOW_NS`] and the parts' rate goes down a step.

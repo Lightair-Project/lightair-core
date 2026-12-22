@@ -1,13 +1,13 @@
 //! What the media engine keeps up with: several encoders at once, each fed 60 pictures a second.
 //! `encode_load <seconds> <spec>...`, a spec being `codec:WxH:input:flags`, e.g. `hevc:3840x2160:nv12:off`
 //! with `share` in front, encoders share the engine as Lightair's do (flags: l live, v a video, else a part)
-//! (codec h264|hevc|alpha, input bgra|nv12, flags: rt|off (realtime), r (reordering), c (constant bitrate)).
+//! (codec h264|hevc|alpha, input bgra|nv12, flags: rt|off (realtime), r (reordering), c (constant bitrate), n (a new buffer for each picture)).
 //! Prints, for each, the pictures left out because `encode` was still busy, and how long it took.
 #[cfg(target_os = "macos")]
 fn main() {
     use lightair_encode::apple::*;
     use lightair_encode::*;
-    use objc2_core_foundation::CFRetained;
+    use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
     use objc2_core_video::*;
     use std::ptr::NonNull;
     use std::time::{Duration, Instant};
@@ -108,7 +108,33 @@ fn main() {
                     }
                     seat.fed();
                     let t = Instant::now();
-                    enc.encode(&bufs.0[slot as usize % 8], slot as i64 * 16_666_667, slot % 120 == 0).unwrap();
+                    let buffer = if p[3].contains('n') {
+                        // (a new one each time, as a source that keeps no pool hands them over)
+                        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+                        let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+                        let keys: [&CFString; 1] = unsafe { [kCVPixelBufferIOSurfacePropertiesKey] };
+                        let values: [&CFType; 1] = [empty.as_ref()];
+                        let attrs = CFDictionary::from_slices(&keys, &values);
+                        unsafe {
+                            CVPixelBufferCreate(
+                                None,
+                                w as usize,
+                                h as usize,
+                                kCVPixelFormatType_32BGRA,
+                                Some(attrs.as_opaque()),
+                                NonNull::from(&mut out),
+                            )
+                        };
+                        let b = unsafe { CFRetained::from_raw(NonNull::new(out).unwrap()) };
+                        unsafe { CVPixelBufferLockBaseAddress(&b, CVPixelBufferLockFlags(0)) };
+                        let (base, stride) = (CVPixelBufferGetBaseAddress(&b), CVPixelBufferGetBytesPerRow(&b));
+                        unsafe { std::ptr::write_bytes(base as *mut u8, slot as u8, stride * h as usize) };
+                        unsafe { CVPixelBufferUnlockBaseAddress(&b, CVPixelBufferLockFlags(0)) };
+                        b
+                    } else {
+                        bufs.0[slot as usize % 8].clone()
+                    };
+                    enc.encode(&buffer, slot as i64 * 16_666_667, slot % 120 == 0).unwrap();
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     total += ms;
                     worst = worst.max(ms);
