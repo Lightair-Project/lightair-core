@@ -4,10 +4,50 @@
 //! and contrast itself.
 
 use std::ffi::c_void;
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{Encode, Encoding, RefEncode, msg_send};
+
+/// Whether a person segmentation is running, anywhere in the process.
+static SEGMENTING: Mutex<bool> = Mutex::new(false);
+static SEGMENTED: Condvar = Condvar::new();
+
+/// Waits for the process's turn to run a person segmentation. Vision sets up shared state as such
+/// a request runs, and two at once (two cameras with a background, or one starting while another
+/// runs) crash inside it, so every one, here and in any other library of the app, runs between
+/// this and [`segmentation_unlock`]. A pair of functions, rather than a guard, so the app can hand
+/// them to code in another language.
+pub extern "C" fn segmentation_lock() {
+    let mut running = SEGMENTING.lock().unwrap_or_else(PoisonError::into_inner);
+    while *running {
+        running = SEGMENTED.wait(running).unwrap_or_else(PoisonError::into_inner);
+    }
+    *running = true;
+}
+
+/// Ends the turn [`segmentation_lock`] waited for.
+pub extern "C" fn segmentation_unlock() {
+    *SEGMENTING.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    SEGMENTED.notify_one();
+}
+
+/// [`segmentation_lock`] held until it's dropped.
+struct Segmenting;
+
+impl Segmenting {
+    fn start() -> Segmenting {
+        segmentation_lock();
+        Segmenting
+    }
+}
+
+impl Drop for Segmenting {
+    fn drop(&mut self) {
+        segmentation_unlock();
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -270,7 +310,10 @@ pub fn person_matte(rgba: &[u8], width: usize, height: usize, care: Care) -> Opt
             let _: () = msg_send![request, setQualityLevel: level];
             let requests: *mut AnyObject = msg_send![array_class, arrayWithObject: request];
             let mut error: *mut AnyObject = std::ptr::null_mut();
-            let ok: bool = msg_send![handler, performRequests: requests, error: &mut error];
+            let ok: bool = {
+                let _turn = Segmenting::start();
+                msg_send![handler, performRequests: requests, error: &mut error]
+            };
             if ok {
                 let results: *mut AnyObject = msg_send![request, results];
                 let n: usize = if results.is_null() { 0 } else { msg_send![results, count] };
@@ -513,7 +556,10 @@ impl PersonSequence {
         let out = autoreleasepool(|_| unsafe {
             let requests: *mut AnyObject = msg_send![array_class, arrayWithObject: request];
             let mut error: *mut AnyObject = std::ptr::null_mut();
-            let ok: bool = msg_send![sequence, performRequests: requests, onCVPixelBuffer: pb, error: &mut error];
+            let ok: bool = {
+                let _turn = Segmenting::start();
+                msg_send![sequence, performRequests: requests, onCVPixelBuffer: pb, error: &mut error]
+            };
             if !ok {
                 return None;
             }
