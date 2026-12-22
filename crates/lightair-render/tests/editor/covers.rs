@@ -14,7 +14,7 @@ use crate::{near, project, px, renderer};
 
 /// What a viewer of the canvas sees at `t`: the medium and its own time, when the front picture is
 /// a medium's (not a cover); looked for inside compound clips too.
-fn seen(p: &Project, s: &Sequence, t: u64) -> Option<(Id, u64)> {
+pub fn seen(p: &Project, s: &Sequence, t: u64) -> Option<(Id, u64)> {
     for tr in s.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden) {
         let Some(c) = tr.clips.iter().find(|c| (c.start_ms..c.end_ms()).contains(&t)) else { continue };
         if c.cover.is_some() {
@@ -37,7 +37,7 @@ fn shown(p: &Project) -> Vec<u64> {
 }
 
 /// Those of them viewers didn't see: within one of `cuts`.
-fn leaks(p: &Project, cuts: &[(u64, u64)]) -> Vec<u64> {
+pub fn leaks(p: &Project, cuts: &[(u64, u64)]) -> Vec<u64> {
     shown(p).into_iter().filter(|ms| cuts.iter().any(|(a, b)| (*a..*b).contains(ms))).collect()
 }
 
@@ -56,7 +56,7 @@ fn take(cuts: Value) -> Take {
     t
 }
 
-const NONE: [u64; 0] = [];
+pub const NONE: [u64; 0] = [];
 const CUTS: [(u64, u64); 2] = [(1_500, 2_000), (3_000, 3_400)];
 
 /// The take with two cuts, opened: the project and the video's clip.
@@ -87,7 +87,7 @@ fn cover_clips(p: &Project) -> Vec<Id> {
 
 /// Whether the front picture still shows what viewers did see (a cover over everything would hide
 /// the leaks, and the recording).
-fn assert_rest_shows(p: &Project, parts: &[(u64, u64)]) {
+pub fn assert_rest_shows(p: &Project, parts: &[(u64, u64)]) {
     let seen = shown(p);
     for (a, b) in parts {
         assert!(seen.iter().any(|ms| (*a..*b).contains(ms)), "nothing of {a}–{b} shows");
@@ -222,10 +222,10 @@ fn ripple_deleting_the_first_of_two_copies_doesnt_uncover_the_second() {
 }
 
 /// Numbers that look random and are the same every run.
-struct Dice(u64);
+pub struct Dice(pub u64);
 
 impl Dice {
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;

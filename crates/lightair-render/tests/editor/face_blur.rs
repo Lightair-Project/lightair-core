@@ -287,3 +287,34 @@ fn a_takes_file_added_again_on_its_own_has_its_faces_hidden() {
     assert_eq!(clips(&p, "ff0000.solid"), [(4_000, 8_000, None)], "and one never blurred hasn't it");
     assert!(face_blur::in_take(&take.folder));
 }
+
+#[test]
+fn a_still_of_a_shows_scene_never_shows_a_face() {
+    // (what freezing a scene's frame makes: a picture of its own, with no Face blur to come after it)
+    ready();
+    let scene = |file: &str| {
+        let mut take = Take::new(4_000);
+        take.video("Cam", file, &[(0, 4_000)], json!({"face_blur": [{"at_ms": 0, "on": true, "settings": {}}]}));
+        let on_air = Id::new();
+        take.timeline.program = Some(on_air);
+        take.timeline.objects[0].scene = on_air;
+        let p = take.open();
+        assert_eq!(p.compounds.len(), 1, "it opens as a scene");
+        (take, p)
+    };
+    let still = |p: &Project| {
+        let (f, size) = renderer(p.seq(p.compounds[0].id).unwrap())?.whole_still(500).expect("a picture");
+        assert_eq!(size, (320, 180));
+        Some(seen(&f))
+    };
+    let (_take, p) = scene("cam.faces");
+    let Some((face, rest)) = still(&p) else { return };
+    assert!(face <= HIDDEN && rest <= HIDDEN, "not looked for yet: {face}, {rest}");
+    assert!(face_blur::prepare_at(p.seq(p.compounds[0].id).unwrap(), 500));
+    let (face, rest) = still(&p).unwrap();
+    assert!(face <= HIDDEN && rest >= PLAIN, "{face}, {rest}");
+    let (_take, p) = scene("unfindable.faces");
+    assert!(!face_blur::prepare_at(p.seq(p.compounds[0].id).unwrap(), 500), "it says when they can't be found");
+    let (face, rest) = still(&p).unwrap();
+    assert!(face <= HIDDEN && rest <= HIDDEN, "{face}, {rest}");
+}

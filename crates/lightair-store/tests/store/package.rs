@@ -288,3 +288,47 @@ fn a_rotated_journal_already_saved_is_not_replayed() {
     assert_eq!(reopened.recovered, 0);
     assert_eq!(reopened.workspace, expected);
 }
+
+/// In format 3 a scene had one look for all its screens, which also said how often a raw take records them
+/// and whether it keeps its cameras' backgrounds; a change not yet compacted is in the journal.
+#[test]
+fn a_format_3_workspace_opens_with_its_scenes_look_on_each_of_its_screens() {
+    use lightair_model::kinds;
+    let dir = tempfile::tempdir().unwrap();
+    let mut workspace = Workspace::new("Old");
+    let canvas = workspace.primary_canvas().id;
+    let sources = [("Display", kinds::SCREEN), ("Window", kinds::SCREEN), ("Camera", kinds::CAMERA)]
+        .map(|(name, kind)| Source::new(name, kind, json!({})));
+    let mut scene = Scene::new("Main");
+    let id = scene.id;
+    for s in sources {
+        scene.objects.push(Object::new(s.name.clone(), s.id, [(canvas, Layout::boxed(0.0, 0.0, 640.0, 360.0))]));
+        Command::AddSource { source: s }.apply(&mut workspace).unwrap();
+    }
+    Command::AddScene { scene, index: None }.apply(&mut workspace).unwrap();
+    save(dir.path(), &workspace).unwrap();
+    // as a format-3 Lightair wrote it
+    let edit = |file: String, change: &dyn Fn(&mut serde_json::Value)| {
+        let path = dir.path().join(file);
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(&mut v);
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    let look = |scale: f32| json!({"zoom": 1, "zoom_scale": scale, "record_fps": 120, "camera_background": false});
+    edit("workspace.json".into(), &|m| m["formatVersion"] = 3.into());
+    edit(format!("scenes/{id}.json"), &|s| s["screen"] = look(3.0));
+    std::fs::create_dir_all(dir.path().join("journal")).unwrap();
+    let command = json!({"SetScreenZoomPointer": {"scene": id, "screen": look(2.5)}});
+    std::fs::write(dir.path().join("journal/current.log"), format!("{command}\n")).unwrap();
+
+    drop(Package::open(dir.path(), || unreachable!("package exists")).unwrap());
+    // (and it was saved so)
+    let ws = load_snapshot(dir.path()).unwrap();
+    let source = |name: &str| ws.sources.values().find(|s| s.name == name).unwrap();
+    for o in &ws.scene(id).unwrap().objects {
+        let scale = o.screen.as_ref().map(|s| (s.zoom, s.zoom_scale));
+        assert_eq!(scale, (o.name != "Camera").then_some((1, 2.5)), "{}", o.name);
+    }
+    assert_eq!(["Display", "Window"].map(|n| kinds::take_fps(&source(n).settings)), [Some(120); 2]);
+    assert!(!kinds::take_background(&source("Camera").settings));
+}

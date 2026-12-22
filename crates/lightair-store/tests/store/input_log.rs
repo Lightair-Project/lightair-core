@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lightair_store::input_log::{Entry, Log, Record, Writer};
+use lightair_store::input_log::{Entry, Log, Record, Rests, Writer};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -57,4 +57,18 @@ fn the_pointer_is_interpolated_between_moves() {
     };
     assert_eq!(log.pointer_at(ms(50)), Some((50.0, 25.0)));
     assert_eq!(log.pointer_at(ms(500)), Some((100.0, 50.0)));
+}
+
+#[test]
+fn a_pointer_that_rested_stays_where_it_was_until_it_moves_again() {
+    let moved = |at: u64, x: f32| Record { at: ms(at), entry: Entry::Move { x, y: 0.0 } };
+    let mut rests = Rests::default();
+    // a move, a rest of two seconds, then a move (told in two goes, as a take writes them)
+    let mut records = rests.told(vec![moved(0, 0.0), moved(8, 10.0), moved(16, 20.0)]);
+    let steady = records.len();
+    records.extend(rests.told(vec![moved(2_016, 500.0)]));
+    let log = Log { listening: true, records };
+    assert_eq!(log.pointer_at(ms(1_000)), Some((20.0, 0.0)), "not creeping to the next place");
+    assert_eq!(log.pointer_at(ms(2_016)), Some((500.0, 0.0)));
+    assert_eq!(steady, 3, "one on its way has nothing added");
 }

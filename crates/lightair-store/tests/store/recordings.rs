@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use lightair_store::recordings::{File, Index, Item, Kind, move_item, mp4_duration_ms};
+use lightair_store::recordings::{File, Index, Item, Kind, UNFINISHED, finish_cut_short, move_item, mp4_duration_ms};
 
 fn item(path: &Path) -> Item {
     Item::new(Kind::Recording, "Show", vec![File::new(path.to_path_buf())], 1_700_000_000_000)
@@ -164,4 +164,98 @@ fn a_raw_recording_goes_out_as_a_package_and_comes_back_in() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].kind, Kind::StudioTake);
     assert!(found[0].files.iter().any(|f| f.path.ends_with("edit.json")));
+}
+
+// -------------------------------------------------------------------- a finished video with its parts
+
+const TAKE: &str = "take.json";
+
+/// A recording made with Raw on in `media`: "Show.mp4" (5 bytes) and, in a folder beside it, its parts (a
+/// screen of 3 bytes, a widget's data in a folder of its own); `take`: its `take.json`'s name.
+fn with_parts(media: &Path, take: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (video, folder) = (media.join("Show.mp4"), media.join("Show.lightair-raw"));
+    fs::create_dir_all(folder.join("widgets")).unwrap();
+    fs::write(&video, b"video").unwrap();
+    fs::write(folder.join("screen.mp4"), b"raw").unwrap();
+    fs::write(folder.join("widgets").join("chat.bin"), b"data").unwrap();
+    let json = serde_json::json!({
+        "started_ms": 5, "duration_ms": 4000,
+        "video": [{"name": "Screen", "file": "screen.mp4"}],
+        "program": [{"file": "Show.mp4", "canvas": "Landscape"}],
+        "markers": [{"at_ms": 1500, "label": "Intro"}],
+    });
+    fs::write(folder.join(take), serde_json::to_vec(&json).unwrap()).unwrap();
+    (video, folder)
+}
+
+#[test]
+fn a_recording_with_its_parts_is_one_item_known_by_its_finished_video() {
+    let media = tempfile::tempdir().unwrap();
+    let (video, folder) = with_parts(media.path(), TAKE);
+    let found = Index::default().existing_in(media.path());
+    let [item] = &found[..] else { panic!("one recording, not {}: {found:?}", found.len()) };
+    assert_eq!(item.main_file(), Some(video.as_path()));
+    assert_eq!(item.videos().map(|f| f.path.as_path()).collect::<Vec<_>>(), [video.as_path()]);
+    assert_eq!(item.raw_folder(), Some(folder.clone()));
+    let take = fs::metadata(folder.join(TAKE)).unwrap().len();
+    assert_eq!(item.sizes(), (5, 3 + 4 + take), "the video's, and everything in the parts' folder");
+}
+
+#[test]
+fn a_recording_with_its_parts_goes_to_the_trash_whole() {
+    let media = tempfile::tempdir().unwrap();
+    let (video, folder) = with_parts(media.path(), TAKE);
+    let mut index = Index { items: Index::default().existing_in(media.path()) };
+    let id = index.items[0].id;
+    let bin = media.path().join("Trash");
+    fs::create_dir_all(&bin).unwrap();
+    index.trash(id, |p| fs::rename(p, bin.join(p.file_name().unwrap()))).unwrap();
+    assert!(!video.exists() && !folder.exists());
+    assert!(bin.join("Show.mp4").is_file() && bin.join("Show.lightair-raw/widgets/chat.bin").is_file());
+    assert!(index.items.is_empty());
+}
+
+#[test]
+fn a_copy_of_a_recording_with_its_parts_is_a_recording_of_its_own() {
+    let media = tempfile::tempdir().unwrap();
+    let (video, folder) = with_parts(media.path(), TAKE);
+    let before = fs::read(folder.join(TAKE)).unwrap();
+    let mut index = Index { items: Index::default().existing_in(media.path()) };
+    let id = index.items[0].id;
+    let copy = index.duplicate(id).unwrap();
+    let theirs = copy.raw_folder().unwrap();
+    assert!(theirs != folder && theirs.join("widgets/chat.bin").is_file(), "every part is copied");
+    // brought into another Library, each has its own video
+    let found = Index::default().existing_in(media.path());
+    let mut pairs: Vec<_> =
+        found.iter().map(|i| (i.raw_folder().unwrap(), i.main_file().unwrap().to_path_buf())).collect();
+    let mut want = vec![(folder.clone(), video), (theirs, copy.main_file().unwrap().to_path_buf())];
+    pairs.sort();
+    want.sort();
+    assert_eq!(pairs, want);
+    assert_eq!(fs::read(folder.join(TAKE)).unwrap(), before, "the original is as it was");
+}
+
+#[test]
+fn a_recording_cut_short_by_a_crash_is_made_whole_as_far_as_it_got() {
+    let (workspace, media) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (video, folder) = with_parts(media.path(), UNFINISHED);
+    // in the Library as it was added when it began: its video, no length
+    let files = vec![
+        File { program: true, ..File::new(video.clone()) },
+        File::new(folder.join("screen.mp4")),
+        File::new(folder.join("never written.wav")),
+    ];
+    let item = Item::new(Kind::StudioTake, "Show", files, 5);
+    Index::add_to(workspace.path(), item.clone()).unwrap();
+
+    assert_eq!(finish_cut_short(workspace.path()), 1);
+    assert!(folder.join(TAKE).is_file(), "it opens in the Editor now");
+    let index = Index::load(workspace.path());
+    let now = index.get(item.id).unwrap();
+    assert_eq!((now.duration_ms, now.markers.len()), (Some(4000), 1));
+    assert!(now.missing().is_empty(), "{:?}", now.files);
+    assert_eq!(now.videos().count(), 1, "its video, once: {:?}", now.files);
+    assert!(now.files.iter().any(|f| f.track.as_deref() == Some("Screen")));
+    assert_eq!(finish_cut_short(workspace.path()), 0, "and that's done once");
 }

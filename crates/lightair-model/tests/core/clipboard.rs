@@ -198,3 +198,27 @@ fn a_scene_saved_as_an_asset_comes_back_as_a_new_scene() {
     assert_eq!(added.objects.iter().find(|l| l.name == "Camera").unwrap().source, Some(s.camera));
     assert_ne!(added.objects.iter().find(|l| l.name == "Title").unwrap().source, Some(s.text));
 }
+
+#[test]
+fn a_pasted_screen_shrinks_the_camera_pasted_with_it_or_the_scenes_own_when_it_came_alone() {
+    let mut s = setup();
+    let f = s.canvas;
+    let display = Source::new("Display", lightair_model::kinds::SCREEN, serde_json::json!({}));
+    let at = [(f, Layout::boxed(0.0, 0.0, 640.0, 360.0))];
+    // (the camera is over the screen: it's pasted after it)
+    let camera = Object::new("Cam", s.camera, at);
+    let mut screen = Object::new("Screen", display.id, at);
+    screen.screen = Some(lightair_model::ScreenZoomPointer { shrink: vec![camera.id], ..Default::default() });
+    s.doc.apply(&Command::AddSource { source: display }).unwrap();
+    let (screen, camera) = (s.add(screen), s.add(camera));
+    let shrinks = |s: &Setup, object: Id| {
+        s.doc.workspace().scene(s.scene).unwrap().object(object).unwrap().screen.clone().unwrap().shrink
+    };
+
+    let both = Clip::copy(s.doc.workspace(), s.scene, &[screen, camera]).unwrap();
+    let pasted = s.paste(&both, None, None);
+    assert_eq!(shrinks(&s, pasted[0]), [pasted[1]], "its own camera");
+    let alone = Clip::copy(s.doc.workspace(), s.scene, &[screen]).unwrap();
+    let pasted = s.paste(&alone, None, None);
+    assert_eq!(shrinks(&s, pasted[0]), [camera], "the one that's there");
+}

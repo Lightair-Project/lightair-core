@@ -7,3 +7,4 @@ mod privacy_cuts;
 mod raw_guests;
 mod raw_timeline;
 mod recordings;
+mod views;

@@ -352,3 +352,55 @@ fn a_scenes_name_keeps_nothing_secret_and_an_ordinary_one_is_as_written() {
     assert_eq!(kept, ["https://example.com", "Alerts token=", ORDINARY]);
     assert!(!written(dir.path()).contains("SECRET-"));
 }
+
+#[test]
+fn a_take_that_stops_abruptly_keeps_its_show_as_last_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Show::new();
+    let (a, b) = (s.source("A", "ffmpeg_source", json!({})), s.source("B", "ffmpeg_source", json!({})));
+    let (one, two) = (s.scene("One", &[("A", a, FULL)]), s.scene("Two", &[("B", b, FULL)]));
+    s.ws.program = Some(one);
+    s.ws.transition = TransitionSettings { kind: TransitionKind::Cut, ..Default::default() };
+    let mut r = TimelineRecorder::start(&s.ws, dir.path());
+    r.save(1_000).unwrap();
+    s.ws.program = Some(two);
+    r.note(&s.ws, 2_000);
+    r.save(3_000).unwrap();
+    // (no finish: Lightair ended here)
+    drop(r);
+    let t = Timeline::read(dir.path()).expect("what was saved");
+    assert_eq!(t.duration_ms, 3_000);
+    assert_eq!((shown(object(&t, "A")), shown(object(&t, "B"))), (vec![(0, 2_000)], vec![(2_000, 3_000)]));
+}
+
+#[test]
+fn a_show_is_told_as_each_time_a_scene_was_on_air_with_its_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Show::new();
+    let c = s.source("Red", "color_source_v3", json!({}));
+    let [one, two, three] = ["One", "Two", "Three"].map(|n| s.scene(n, &[("Red", c, FULL)]));
+    s.ws.program = Some(one);
+    s.ws.transition = TransitionSettings { kind: TransitionKind::Fade, duration_ms: 600, ..Default::default() };
+    let mut r = TimelineRecorder::start(&s.ws, dir.path());
+    // Three for no time at all on the way to Two; back to One, and on again before that fade is over
+    for (scene, ms) in [(three, 4_000), (two, 4_000), (one, 6_000), (three, 6_200)] {
+        s.ws.program = Some(scene);
+        r.note(&s.ws, ms);
+    }
+    let t = r.finish(10_000);
+    let visits = t.visits(|_| None);
+    let told: Vec<_> = visits
+        .iter()
+        .map(|v| (v.name.as_str(), v.from_ms, v.to_ms, v.switch.as_ref().map(|(_, took)| *took)))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("One", 0, 4_600, None),
+            ("Two", 4_000, 6_200, Some(600)),
+            ("One", 6_000, 6_800, Some(200)),
+            ("Three", 6_200, 10_000, Some(600)),
+        ],
+        "each from when it came on until it was gone"
+    );
+}
