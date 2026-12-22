@@ -381,6 +381,13 @@ pub fn of(media: &Media) -> Option<Arc<Study>> {
     Some(s)
 }
 
+/// The size `media`'s pictures are looked at.
+fn looked_at(media: &Media) -> (u32, u32) {
+    let k = (LOOKED_AT / media.width.max(media.height).max(1) as f32).min(1.0);
+    let even = |v: u32| (((v as f32 * k) as u32).max(16)) & !1;
+    (even(media.width), even(media.height))
+}
+
 /// Finds every face in the whole of `media` and keeps them. `progress` is told how far it's got
 /// (0–1) and stops it by returning false (then an empty error). What can't be done is said in
 /// plain words.
@@ -416,9 +423,7 @@ pub fn study(media: &Media, mut progress: impl FnMut(f32) -> bool) -> Result<(),
     }
     let find = finder().ok_or("This computer has no face finder, so Face blur can't find the faces.")?;
     let unread = |e: crate::media::MediaError| format!("“{}” couldn't be read to find its faces: {e}", media.name);
-    let k = (LOOKED_AT / media.width.max(media.height).max(1) as f32).min(1.0);
-    let even = |v: u32| (((v as f32 * k) as u32).max(16)) & !1;
-    let (w, h) = (even(media.width), even(media.height));
+    let (w, h) = looked_at(media);
     let mut looks = MAGIC.to_vec();
     let mut look = |rgba: &mut [u8]| -> Result<(), String> {
         for p in rgba.as_chunks_mut::<4>().0 {
@@ -617,10 +622,84 @@ pub fn on(effects: &[ClipEffect]) -> Option<&ClipEffect> {
 
 /// What Face blur hides of `media` (what a clip plays; `None`: something else) at `ms` of it.
 pub(crate) fn hide(effect: &ClipEffect, media: Option<&Media>, ms: u64) -> Hide {
-    match media.filter(|m| studyable(m)).and_then(of) {
-        Some(s) => Hide::Faces(s.at(ms as f64), Look::of(&effect.settings)),
-        None => Hide::All,
+    let Some(m) = media.filter(|m| studyable(m)) else { return Hide::All };
+    let faces = match of(m) {
+        Some(s) => Some(s.at(ms as f64)),
+        // (a single picture's, found for a still: [`prepare_at`])
+        None => MOMENTS.lock().unwrap().get(&(m.path.clone(), ms)).cloned(),
+    };
+    faces.map_or(Hide::All, |f| Hide::Faces(f, Look::of(&effect.settings)))
+}
+
+/// The faces of single pictures, found for a still of a medium not studied: by file and time.
+static MOMENTS: LazyLock<Mutex<Moments>> = LazyLock::new(Default::default);
+type Moments = HashMap<(PathBuf, u64), Vec<Face>>;
+
+/// The faces in `media` at `ms`: from its study, else looked for now in the pictures around that
+/// moment, as a study follows them (a face one look misses is in the next).
+fn faces_at(media: &Media, ms: u64) -> Option<Vec<Face>> {
+    if let Some(s) = of(media) {
+        return Some(s.at(ms as f64));
     }
+    if !studyable(media) {
+        return None;
+    }
+    let find = finder()?;
+    let (w, h) = looked_at(media);
+    let look = |rgba: &mut [u8]| {
+        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        find(rgba, w as usize, h as usize, w as usize * 4)
+    };
+    if media.kind == MediaKind::Image {
+        return look(&mut crate::media::frame_at(&media.path, 0, (w, h)).ok()?);
+    }
+    const AROUND: u64 = HELD as u64 * STEP_MS as u64;
+    let from = ms.saturating_sub(AROUND);
+    let mut reader = crate::media::backend().video(&media.path, from, 1000.0 / STEP_MS, (w, h)).ok()?;
+    let (mut rgba, mut found) = (Vec::new(), Vec::new());
+    while from + found.len() as u64 * STEP_MS as u64 <= ms + AROUND && reader.next(&mut rgba) {
+        found.push(look(&mut rgba)?);
+    }
+    (!found.is_empty()).then(|| Study::followed(found).at((ms - from) as f64))
+}
+
+/// Before one picture of `seq` at `t` is drawn as a still: the faces in what it shows then with
+/// Face blur on, found for that moment alone. False when some couldn't be: their whole picture is
+/// hidden.
+pub fn prepare_at(seq: SeqRef<'_>, t: u64) -> bool {
+    fn at(seq: SeqRef<'_>, t: u64, deep: u32) -> bool {
+        let mut all = true;
+        for tr in &seq.seq.tracks {
+            for c in tr.clips.iter().filter(|c| c.content.is_none() && c.start_ms <= t && t < c.end_ms()) {
+                if let Some(id) = c.compound {
+                    all &= deep >= 8 || seq.nested(id).is_none_or(|s| at(s, c.source_held(t), deep + 1));
+                    continue;
+                }
+                if on(&c.effects).or_else(|| on(&tr.effects)).is_none() {
+                    continue;
+                }
+                let ms = match c.angle {
+                    Some(_) => crate::multicam::picture_source(seq, c, t),
+                    None => Some(c.source_held(t)),
+                };
+                let Some((m, ms)) = seq.media(c.media).zip(ms).filter(|(m, _)| of(m).is_none()) else { continue };
+                match faces_at(m, ms) {
+                    Some(f) => {
+                        MOMENTS.lock().unwrap().insert((m.path.clone(), ms), f);
+                    }
+                    None => all = false,
+                }
+            }
+        }
+        all
+    }
+    at(seq, t, 0)
+}
+
+/// `px` (four bytes a pixel, `size`) hidden whole: what a still shows when its faces can't be
+/// found.
+pub fn covered_still(px: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
+    hidden_bytes(px, size, &Hide::All, 1.0).ok()
 }
 
 /// The media `seq` plays with Face blur on (its compounds' too), each once.
@@ -662,13 +741,12 @@ pub fn cant(clip: &Clip, media: Option<&Media>) -> Option<&'static str> {
 }
 
 /// `media`'s picture at `ms` of it (`px`, four bytes a pixel, `size`) with its faces hidden as
-/// `effect` hides them: for a still made of its file. `None` until its faces are found. `within`:
-/// how far off `ms` the picture may be.
+/// `effect` hides them: for a still made of its file. `None` when its faces can't be found.
+/// `within`: how far off `ms` the picture may be.
 pub fn still(effect: &ClipEffect, media: &Media, ms: u64, within: u64, px: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
-    let study = of(media).filter(|_| studyable(media))?;
     let mut faces: Vec<Face> = Vec::new();
     for t in (0..=4).map(|i| (ms + i * within / 2).saturating_sub(within)) {
-        faces.extend(study.at(t as f64));
+        faces.extend(faces_at(media, t)?);
     }
     // (one that hardly moved is there once)
     let mut each: Vec<Face> = Vec::new();
