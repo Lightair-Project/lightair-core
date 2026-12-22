@@ -47,7 +47,15 @@ fn a_take_is_drawn_through_its_edit() {
     edit.split(3_000);
     edit.remove_clip_at(2_500); // 2–3 s cut
     edit.clips[1].speed = 2.0; // 3–6 s at twice the speed: 1.5 s
-    edit.zooms.push(Zoom { start_ms: 1_000, end_ms: 2_000, scale: 2.0, focus: Focus::Pointer, auto: false, loupe: None });
+    edit.zooms.push(Zoom {
+        start_ms: 1_000,
+        end_ms: 2_000,
+        scale: 2.0,
+        focus: Focus::Pointer,
+        auto: false,
+        loupe: None,
+        ..Zoom::new(0, 0, 1.0, Focus::Pointer)
+    });
     let mut r = match Renderer::new(source, &edit) {
         Ok(r) => r,
         Err(e) => {

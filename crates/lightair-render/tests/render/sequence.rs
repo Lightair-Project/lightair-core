@@ -720,6 +720,7 @@ fn a_takes_zooms_from_the_zoom_track_show() {
         focus: Focus::Point { x: 0.5, y: 0.5 },
         auto: false,
         loupe: None,
+        ..Zoom::new(0, 0, 1.0, Focus::Pointer)
     }]);
     r.set(seq.view()).unwrap();
     let zoomed = r.frame(2_500);
@@ -777,6 +778,7 @@ fn the_zoom_track_magnifies_the_whole_canvas() {
         focus: Focus::Point { x: 0.25, y: 0.5 },
         auto: false,
         loupe: None,
+        ..Zoom::new(0, 0, 1.0, Focus::Pointer)
     }];
     r.set(seq.view()).unwrap();
     let zoomed = r.frame(2_500);
@@ -807,8 +809,15 @@ fn a_takes_own_zooms_move_onto_the_zoom_track() {
     )
     .unwrap();
     let mut m = Media::studio_take_parts(&folder).into_iter().next().expect("the screen");
-    m.zooms =
-        Some(vec![Zoom { start_ms: 1_000, end_ms: 2_000, scale: 2.0, focus: Focus::Pointer, auto: true, loupe: None }]);
+    m.zooms = Some(vec![Zoom {
+        start_ms: 1_000,
+        end_ms: 2_000,
+        scale: 2.0,
+        focus: Focus::Pointer,
+        auto: true,
+        loupe: None,
+        ..Zoom::new(0, 0, 1.0, Focus::Pointer)
+    }]);
     let mut seq_project = Project::new("", (640, 360), 30);
     let mut seq = seq_project.first_mut();
     let id = seq.add_media(m);

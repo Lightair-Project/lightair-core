@@ -41,6 +41,7 @@ impl Take {
                 objects: Vec::new(),
                 switches: Vec::new(),
                 pictures: Vec::new(),
+                ..Timeline::default()
             },
         }
     }
@@ -73,6 +74,9 @@ impl Take {
             look: Look::default(),
             place,
             shown: shown.iter().map(|(a, b)| stretch(*a, *b, place)).collect(),
+            screen: None,
+            looks: Vec::new(),
+            shrinks: None,
         });
     }
 
