@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 pub enum Kind {
     /// The program, one file per canvas.
     Recording,
-    /// A raw recording, for the Editor: each screen and camera on its own (picture only), each
-    /// strip whose raw REC is lit and the master as sound files, and the pointer, clicks and
-    /// keys (docs/plans/screen-studio.md, 4.2). Called a Studio take before.
+    /// A recording made with Raw on: the finished video ([`File::program`]; none in one from before
+    /// Raw was a switch, or a sound-only one), and in a folder beside it everything in it on its own,
+    /// for the Editor: each object on air (picture only), each strip whose raw REC is lit and the
+    /// master as sound files, and the pointer, clicks and keys (docs/plans/raw-recording.md).
     #[serde(alias = "take")]
     StudioTake,
     /// A replay clip.
@@ -37,7 +38,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Recording => "Recording",
-            Kind::StudioTake => "Raw recording",
+            Kind::StudioTake => "Raw",
             Kind::Clip => "Clip",
             Kind::Multitrack => "Multitrack audio",
             Kind::Export => "Export",
@@ -56,11 +57,14 @@ pub struct File {
     /// What a studio_take recorded into it: "Screen", "Camera"…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>,
+    /// The finished video, beside a raw recording's parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program: bool,
 }
 
 impl File {
     pub fn new(path: PathBuf) -> File {
-        File { path, canvas: None, track: None }
+        File { path, canvas: None, track: None, program: false }
     }
 }
 
@@ -112,9 +116,42 @@ impl Item {
         self.files.iter().map(|f| f.path.as_path()).filter(|p| !p.exists()).collect()
     }
 
+    /// The folder a raw recording's parts are in.
+    pub fn raw_folder(&self) -> Option<PathBuf> {
+        let folder = |f: &File| f.path.parent().filter(|p| is_raw_folder(p)).map(Path::to_path_buf);
+        self.files.iter().filter(|_| self.kind == Kind::StudioTake).find_map(folder)
+    }
+
+    /// Its finished videos: one a canvas, and one a part of a recording split into several. (A raw
+    /// recording's parts aren't.)
+    pub fn videos(&self) -> impl Iterator<Item = &File> {
+        let raw = self.kind == Kind::StudioTake;
+        self.files.iter().filter(move |f| if raw { f.program } else { is_video(&f.path) })
+    }
+
+    /// The file it's known by, of those that are there: its finished video, else its first.
+    pub fn main_file(&self) -> Option<&Path> {
+        self.videos().chain(&self.files).map(|f| f.path.as_path()).find(|p| p.is_file())
+    }
+
+    /// Bytes on disk: of its finished videos, and of everything else (a raw recording's whole folder).
+    pub fn sizes(&self) -> (u64, u64) {
+        let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+        let videos: Vec<&Path> = self.videos().map(|f| f.path.as_path()).collect();
+        let folder = self.raw_folder();
+        let inside = |p: &Path| folder.as_ref().is_some_and(|f| p.starts_with(f));
+        let rest = self.files.iter().map(|f| f.path.as_path()).filter(|p| !videos.contains(p) && !inside(p));
+        // (a package's video is in its folder)
+        let theirs: u64 = videos.iter().map(|p| size(p)).sum();
+        let within: u64 = videos.iter().filter(|p| inside(p)).map(|p| size(p)).sum();
+        let parts = folder.as_deref().map_or(0, folder_bytes).saturating_sub(within);
+        (theirs, parts + rest.map(size).sum::<u64>())
+    }
+
     /// Bytes on disk (files that exist).
     pub fn bytes(&self) -> u64 {
-        self.files.iter().filter_map(|f| fs::metadata(&f.path).ok()).map(|m| m.len()).sum()
+        let (videos, rest) = self.sizes();
+        videos + rest
     }
 
     /// Whether `query` is in its title, a file name or a marker (any case).
@@ -149,6 +186,36 @@ pub fn thumbnails_dir(workspace: &Path) -> PathBuf {
 
 /// Video and audio files Lightair can list (Add existing recordings).
 pub const MEDIA_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "m4v", "flv", "ts", "wav", "m4a", "mp3", "aac", "flac"];
+
+fn is_video(path: &Path) -> bool {
+    path.extension().is_some_and(|e| ["mp4", "mov", "mkv", "m4v", "flv", "ts"].iter().any(|v| e.eq_ignore_ascii_case(v)))
+}
+
+/// Everything in a folder and the folders in it.
+fn folder_bytes(folder: &Path) -> u64 {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => folder_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Copies a folder and everything in it to `to` (made if it isn't there).
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let there = to.join(entry.file_name());
+        match entry.file_type()?.is_dir() {
+            true => copy_folder(&entry.path(), &there)?,
+            false => fs::copy(entry.path(), there).map(|_| ())?,
+        }
+    }
+    Ok(())
+}
 
 fn is_media(path: &Path) -> bool {
     path.extension().is_some_and(|e| MEDIA_EXTENSIONS.iter().any(|m| e.eq_ignore_ascii_case(m)))
@@ -270,15 +337,22 @@ impl Index {
             item.duration_ms = mp4_duration_ms(&path);
             out.push(item);
         }
+        // (a raw recording's finished video is that recording's)
+        let theirs: Vec<PathBuf> =
+            out.iter().filter(|i| i.kind == Kind::StudioTake).flat_map(|i| i.videos().map(|f| f.path.clone())).collect();
+        out.retain(|i| i.kind == Kind::StudioTake || !i.files.iter().any(|f| theirs.contains(&f.path)));
         out.sort_by_key(|i| i.started_ms);
         out
     }
 
-    /// Takes an item away: its files go to the Trash through `trash` (they can be put back),
-    /// then it leaves the index. If any file can't go to the Trash, the item stays (with the
+    /// Takes an item away: its files (a raw recording's folder whole) go to the Trash through `trash`
+    /// (they can be put back), then it leaves the index. If any file can't go to the Trash, the item stays (with the
     /// files that did go marked missing) and the error is returned: nothing is deleted outright.
     pub fn trash(&mut self, id: Id, trash: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
         let Some(item) = self.get(id) else { return Ok(()) };
+        if let Some(folder) = item.raw_folder().filter(|f| f.exists()) {
+            trash(&folder)?;
+        }
         for file in &item.files {
             if file.path.exists() {
                 trash(&file.path)?;
@@ -300,7 +374,18 @@ impl Index {
         copy.id = Id::new();
         copy.title = format!("{} copy", item.title);
         copy.thumbnail = None;
+        // (a raw recording's folder is copied whole)
+        let folder = item.raw_folder().map(|f| (free_name(&f, "copy"), f));
+        if let Some((to, from)) = &folder {
+            copy_folder(from, to)?;
+        }
         for file in &mut copy.files {
+            if let Some((to, from)) = &folder
+                && let Ok(inside) = file.path.strip_prefix(from)
+            {
+                file.path = to.join(inside);
+                continue;
+            }
             let to = free_name(&file.path, "copy");
             fs::copy(&file.path, &to)?;
             file.path = to;
@@ -310,6 +395,10 @@ impl Index {
             if fs::copy(t, &to).is_ok() {
                 copy.thumbnail = Some(to);
             }
+        }
+        // (the copy's folder names the copy's video)
+        if let Some((folder, _)) = &folder {
+            name_videos(folder, &copy)?;
         }
         self.items.push(copy.clone());
         Ok(copy)
@@ -330,7 +419,58 @@ pub fn is_raw_folder(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == RAW_EXT || e == "lightair-take")
 }
 
-/// A raw recording's folder as an item: its files, from its take.json.
+/// What a raw recording's folder says of it while it records, every few seconds: `take.json` as it
+/// would be if it stopped there. [`finish_cut_short`] makes it that.
+pub const UNFINISHED: &str = "take.recording.json";
+
+/// Writes in a raw recording's folder which finished videos are `item`'s.
+fn name_videos(folder: &Path, item: &Item) -> io::Result<()> {
+    let path = folder.join("take.json");
+    let Some(mut take) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+        return Ok(());
+    };
+    let names = item.videos().filter_map(|f| f.path.file_name());
+    for (video, name) in take["program"].as_array_mut().into_iter().flatten().zip(names) {
+        video["file"] = name.to_string_lossy().into();
+    }
+    fs::write(path, serde_json::to_vec_pretty(&take).map_err(io::Error::other)?)
+}
+
+/// The workspace's raw recordings that were cut short (Lightair ended while they recorded) made whole
+/// as far as they got: `take.json` from what was last written of it, and the item's files and
+/// length. Not while one records. How many there were.
+pub fn finish_cut_short(workspace: &Path) -> usize {
+    let mut index = Index::load(workspace);
+    let mut n = 0;
+    for item in index.items.iter_mut().filter(|i| i.kind == Kind::StudioTake) {
+        let Some(folder) = item.raw_folder() else { continue };
+        if folder.join("take.json").exists() || fs::rename(folder.join(UNFINISHED), folder.join("take.json")).is_err() {
+            continue;
+        }
+        let Some(found) = studio_take_item(&folder) else { continue };
+        let mut files = found.files;
+        files.extend(item.files.iter().filter(|f| f.path.exists()).cloned());
+        let mut seen: Vec<PathBuf> = Vec::new();
+        files.retain(|f| {
+            let new = f.path.exists() && !seen.contains(&f.path);
+            seen.push(f.path.clone());
+            new
+        });
+        item.files = files;
+        item.duration_ms = item.duration_ms.or(found.duration_ms);
+        if item.markers.is_empty() {
+            item.markers = found.markers;
+        }
+        n += 1;
+    }
+    if n > 0 {
+        let _ = index.save(workspace);
+    }
+    n
+}
+
+/// A raw recording's folder as an item: its files, from its take.json, and its finished videos (in
+/// the folder, as a package has them, or beside it).
 pub fn studio_take_item(folder: &Path) -> Option<Item> {
     let studio_take: serde_json::Value = serde_json::from_slice(&fs::read(folder.join("take.json")).ok()?).ok()?;
     let mut files: Vec<File> = studio_take["video"]
@@ -357,14 +497,23 @@ pub fn studio_take_item(folder: &Path) -> Option<Item> {
             files.push(File::new(folder.join(extra)));
         }
     }
+    for v in studio_take["program"].as_array().into_iter().flatten() {
+        // (a name, never a way out of the folder)
+        let Some(name) = v["file"].as_str().and_then(|f| Path::new(f).file_name()) else { continue };
+        let places = [Some(folder), folder.parent()];
+        if let Some(path) = places.into_iter().flatten().map(|d| d.join(name)).find(|p| p.is_file()) {
+            files.push(File { canvas: v["canvas"].as_str().map(String::from), program: true, ..File::new(path) });
+        }
+    }
     let title = folder.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut item = Item::new(Kind::StudioTake, title, files, studio_take["started_ms"].as_i64().unwrap_or(0));
     item.duration_ms = studio_take["duration_ms"].as_u64();
+    item.markers = serde_json::from_value(studio_take["markers"].clone()).unwrap_or_default();
     Some(item)
 }
 
-/// Copies a raw recording, with its edit, into `to` as a package (a `.lightair-raw` folder) to give to
-/// someone else or keep. Returns the package.
+/// Copies a raw recording, its finished video and its edit into `to` as a package (a `.lightair-raw`
+/// folder) to give to someone else or keep. Returns the package.
 pub fn export_package(item: &Item, edit: Option<&Path>, to: &Path) -> io::Result<PathBuf> {
     let name = format!("{}.{RAW_EXT}", item.title.replace(['/', ':', '\\'], "-"));
     let package = (1..)
@@ -378,7 +527,13 @@ pub fn export_package(item: &Item, edit: Option<&Path>, to: &Path) -> io::Result
         .find(|p| !p.exists())
         .unwrap_or_else(|| to.join(&name));
     fs::create_dir_all(&package)?;
-    for f in item.files.iter().filter(|f| f.path.exists()) {
+    // (its folder whole: its widgets' data, pictures and guests' files are in folders of their own)
+    let folder = item.raw_folder();
+    if let Some(folder) = &folder {
+        copy_folder(folder, &package)?;
+    }
+    let outside = |f: &&File| folder.as_ref().is_none_or(|d| !f.path.starts_with(d));
+    for f in item.files.iter().filter(outside).filter(|f| f.path.exists()) {
         fs::copy(&f.path, package.join(f.path.file_name().unwrap_or_default()))?;
     }
     if let Some(e) = edit.filter(|e| e.exists()) {
