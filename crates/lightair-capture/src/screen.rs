@@ -106,6 +106,28 @@ pub fn place(target: &Target) -> Option<Rect> {
     imp::place(target)
 }
 
+/// The display `target` is on: itself, an area's, or the one that shows most of a window. `None`
+/// when it's gone, and for an app.
+pub fn display_of(target: &Target) -> Option<Display> {
+    let displays = displays();
+    match target {
+        Target::Display(wanted) | Target::Area(Area { display: wanted, .. }) => {
+            displays.into_iter().find(|d| d.uuid.eq_ignore_ascii_case(wanted) || d.id.to_string() == *wanted)
+        }
+        Target::App { .. } => None,
+        Target::Window(_) => {
+            let w = place(target)?;
+            let shown = |d: &Display| {
+                // (the desktop's space is points on macOS, pixels on Windows)
+                let size = if cfg!(windows) { d.pixel_size } else { d.size };
+                let across = |a: f64, len: f64, b: f64, most: f64| ((a + len).min(b + most) - a.max(b)).max(0.0);
+                across(w.x, w.width, d.origin.0, size.0 as f64) * across(w.y, w.height, d.origin.1, size.1 as f64)
+            };
+            displays.into_iter().max_by(|a, b| shown(a).total_cmp(&shown(b)))
+        }
+    }
+}
+
 /// How many times a second a display (as in [`Target::Display`]) is drawn at most; `None` when it
 /// isn't connected or doesn't say.
 pub fn refresh_rate(display: &str) -> Option<f64> {
