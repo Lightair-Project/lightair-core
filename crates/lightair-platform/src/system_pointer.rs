@@ -26,6 +26,10 @@ pub struct Picture {
 
 /// The pointer now; `None` where it can't be read (not macOS, or none showing).
 pub fn now() -> Option<Picture> {
+    #[cfg(feature = "test-hooks")]
+    if crate::input::scripted::on() {
+        return None;
+    }
     imp::now()
 }
 

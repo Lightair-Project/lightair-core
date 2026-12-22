@@ -125,6 +125,10 @@ pub struct Sample {
 
 /// The pointer, in global display points (top-left origin).
 pub fn pointer() -> (f32, f32) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(at) = scripted::pointer() {
+        return at;
+    }
     imp::pointer()
 }
 
@@ -136,6 +140,10 @@ pub fn main_display() -> (f32, f32, f32, f32) {
 /// A display's frame in global points, by the id its screen capture uses (macOS: the display's
 /// UUID); `None` when it isn't connected or can't be told (Windows: the capture's own monitor id).
 pub fn display_frame(display: &str) -> Option<(f32, f32, f32, f32)> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(made_up) = scripted::display(display) {
+        return Some(made_up);
+    }
     imp::display_frame(display)
 }
 
@@ -147,12 +155,20 @@ pub fn window_frame(window: &str) -> Option<(f32, f32, f32, f32)> {
 
 /// The pointer's shape now (an app's own pointer counts as the arrow).
 pub fn shape() -> Shape {
+    #[cfg(feature = "test-hooks")]
+    if scripted::on() {
+        return Shape::Arrow;
+    }
     imp::shape()
 }
 
 /// Whether clicks, scrolls and keys can be read: always on Windows; on macOS when Input
 /// Monitoring is on for Lightair (checked without asking).
 pub fn can_listen() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if scripted::on() {
+        return true;
+    }
     imp::can_listen()
 }
 
@@ -160,6 +176,10 @@ pub fn can_listen() -> bool {
 /// are private), when the keys pressed are never shown or recorded. Windows has no such mode
 /// (a password box can't be told from outside), so it is always `false` there.
 pub fn secure_input() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if scripted::on() {
+        return false;
+    }
     imp::secure_input()
 }
 
@@ -225,6 +245,11 @@ impl Recorder {
         }
         let listening = can_listen();
         let waker = Arc::new(imp::Waker::default());
+        #[cfg(feature = "test-hooks")]
+        if scripted::on() {
+            scripted::join(started, &samples);
+            return Recorder { running, samples, threads, waker, listening };
+        }
         if listening && let Some(t) = imp::listen(started, running.clone(), samples.clone(), waker.clone()) {
             threads.push(t);
         }
@@ -258,6 +283,57 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.halt();
+    }
+}
+
+/// A made-up pointer, clicks and keys, and made-up displays, for checks: with
+/// `LIGHTAIR_TEST_INPUT` set, nothing of the person's own pointer or keys is read, and every
+/// [`Recorder`] is given what [`send`](scripted::send) sends instead.
+#[cfg(feature = "test-hooks")]
+pub mod scripted {
+    use super::{Event, Sample};
+    use std::sync::{LazyLock, Mutex, Weak};
+    use std::time::Instant;
+
+    type Samples = Mutex<Vec<Sample>>;
+
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LIGHTAIR_TEST_INPUT").is_some());
+    static POINTER: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+    static RECORDERS: Mutex<Vec<(Instant, Weak<Samples>)>> = Mutex::new(Vec::new());
+
+    pub fn on() -> bool {
+        *ON
+    }
+
+    pub(super) fn pointer() -> Option<(f32, f32)> {
+        on().then(|| *POINTER.lock().unwrap())
+    }
+
+    pub(super) fn join(started: Instant, samples: &std::sync::Arc<Samples>) {
+        RECORDERS.lock().unwrap().push((started, std::sync::Arc::downgrade(samples)));
+    }
+
+    /// The pointer moves there, or a click or key happens, now.
+    pub fn send(event: Event) {
+        if let Event::Move { x, y } | Event::Down { x, y, .. } | Event::Up { x, y, .. } = event {
+            *POINTER.lock().unwrap() = (x, y);
+        }
+        // (moves are sampled from the pointer, as the real ones are)
+        if matches!(event, Event::Move { .. }) {
+            return;
+        }
+        RECORDERS.lock().unwrap().retain(|(started, samples)| {
+            let Some(samples) = samples.upgrade() else { return false };
+            samples.lock().unwrap().push(Sample { at: started.elapsed(), event });
+            true
+        });
+    }
+
+    /// A made-up display's frame, from its id: `test:<x>,<y>,<width>x<height>`.
+    pub fn display(id: &str) -> Option<(f32, f32, f32, f32)> {
+        let mut parts = id.strip_prefix("test:")?.split([',', 'x']).map(|n| n.trim().parse::<f32>().ok());
+        let mut next = || parts.next().flatten();
+        Some((next()?, next()?, next()?, next()?))
     }
 }
 
