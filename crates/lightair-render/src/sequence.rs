@@ -1862,6 +1862,9 @@ pub struct Sequence {
     /// frame is the default there).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub non_drop: bool,
+    /// The privacy cuts' covers the person acted on in the edit under way ([`crate::covers`]).
+    #[serde(skip)]
+    pub(crate) acted: crate::covers::Acted,
     pub tracks: Vec<Track>,
     /// Markers on the timeline, in time order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2479,6 +2482,7 @@ impl Sequence {
             size,
             fps: fps as f64,
             non_drop: false,
+            acted: Default::default(),
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             markers: Vec::new(),
             range: None,
@@ -2732,8 +2736,9 @@ impl Sequence {
     /// unlocked one). Their ids.
     pub fn delete_left(&mut self, at: u64, only: &[Id]) -> Vec<Id> {
         let under = self.under(at, only);
+        only.iter().for_each(|c| self.act_on_cover(*c));
         for c in &under {
-            self.trim_start(*c, at);
+            self.cut_start(*c, at);
         }
         under
     }
@@ -2923,6 +2928,7 @@ impl Sequence {
     /// Moves a clip to `start` on `track` (same kind). False (and nothing moves) if it would
     /// overlap another clip there.
     pub fn move_clip(&mut self, clip: Id, track: usize, start: u64) -> bool {
+        self.act_on_cover(clip);
         let Some((t, c)) = self.find(clip) else { return false };
         let Some(dest) = self.tracks.get(track) else { return false };
         let len = self.tracks[t].clips[c].len_ms();
@@ -2939,6 +2945,12 @@ impl Sequence {
     /// Moves a clip's left edge to timeline time `at` (its in point follows), within its medium
     /// and its neighbours.
     pub fn trim_start(&mut self, clip: Id, at: u64) {
+        self.act_on_cover(clip);
+        self.cut_start(clip, at);
+    }
+
+    /// [`Sequence::trim_start`] by an edit that isn't of this clip in particular.
+    fn cut_start(&mut self, clip: Id, at: u64) {
         let Some((t, c)) = self.find(clip) else { return };
         let prev_end = if c > 0 { self.tracks[t].clips[c - 1].end_ms() } else { 0 };
         let cl = &mut self.tracks[t].clips[c];
@@ -3077,7 +3089,14 @@ impl Sequence {
         true
     }
 
+    /// Takes a clip away.
     pub fn remove(&mut self, clip: Id) {
+        self.act_on_cover(clip);
+        self.take_out(clip);
+    }
+
+    /// [`Sequence::remove`] by an edit that isn't of this clip in particular.
+    pub(crate) fn take_out(&mut self, clip: Id) {
         if let Some((t, c)) = self.find(clip) {
             self.tracks[t].clips.remove(c);
         }
@@ -3580,6 +3599,12 @@ impl SeqMut<'_> {
     /// Moves a clip's right edge to timeline time `at` (its out point follows), within its medium
     /// (images stretch freely) and the clip after.
     pub fn trim_end(&mut self, clip: Id, at: u64) {
+        self.act_on_cover(clip);
+        self.cut_end(clip, at);
+    }
+
+    /// [`SeqMut::trim_end`] by an edit that isn't of this clip in particular.
+    fn cut_end(&mut self, clip: Id, at: u64) {
         let Some((t, c)) = self.find(clip) else { return };
         let next_start = self.tracks[t].clips.get(c + 1).map_or(u64::MAX, |n| n.start_ms);
         let media = self.tracks[t].clips[c].media;
@@ -3599,8 +3624,9 @@ impl SeqMut<'_> {
     /// Cuts away what's after `at` of the clips under it.
     pub fn delete_right(&mut self, at: u64, only: &[Id]) -> Vec<Id> {
         let under = self.under(at, only);
+        only.iter().for_each(|c| self.act_on_cover(*c));
         for c in &under {
-            self.trim_end(*c, at);
+            self.cut_end(*c, at);
         }
         under
     }
@@ -4296,7 +4322,7 @@ impl Project {
             })
             .collect();
         for (_, c) in &picked {
-            s.remove(c.id);
+            s.take_out(c.id);
         }
         // with a picture among them it goes on the lowest video track they were on; sound alone, on
         // the highest audio track they were on (a free one, else a new one), where it sounds
@@ -4348,10 +4374,10 @@ impl Project {
                     .collect();
                 for id in ids {
                     if inner.clip(id).is_some_and(|k| k.start_ms < from) {
-                        inner.trim_start(id, from);
+                        inner.cut_start(id, from);
                     }
                     if inner.clip(id).is_some_and(|k| k.end_ms() > to) {
-                        inner.trim_end(id, to);
+                        inner.cut_end(id, to);
                     }
                 }
             }

@@ -136,7 +136,7 @@ impl Sequence {
             {
                 rights.push(right);
             }
-            self.remove(inner);
+            self.take_out(inner);
         }
         !under.is_empty()
     }
