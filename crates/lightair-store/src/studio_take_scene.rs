@@ -103,7 +103,9 @@ impl StudioTakeScene {
                     What::Image { file: rel }
                 }
                 "ffmpeg_source" => match s["local_file"].as_str() {
-                    Some(p) if !p.contains("://") => What::Video { path: PathBuf::from(p) },
+                    Some(p) if !p.contains("://") => {
+                        What::Video { path: PathBuf::from(lightair_model::secrets::path(p)) }
+                    }
                     _ => What::Other { kind: source.kind.clone() },
                 },
                 k if k.starts_with("text_") => {

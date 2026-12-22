@@ -151,6 +151,17 @@ pub fn tells(url: &str) -> bool {
     host.contains('@') || query.split('&').filter_map(|p| p.split_once('=')).any(|(k, v)| named(k) && !v.is_empty())
 }
 
+/// The path `path` with each folder's and the file's name kept as [`name`] keeps it.
+pub fn path(path: &str) -> String {
+    let parts: Vec<String> = path.split('/').map(file_name).collect();
+    parts.join("/")
+}
+
+/// Whether `s` is a file's or folder's whole path.
+fn is_path(s: &str) -> bool {
+    !s.contains(['\n', '{', ';']) && (s.starts_with('/') || s.get(1..3).is_some_and(|d| matches!(d, ":\\" | ":/")))
+}
+
 fn walk(v: &mut Value, secret: fn(&str) -> bool) {
     match v {
         Value::Object(map) => {
@@ -163,6 +174,7 @@ fn walk(v: &mut Value, secret: fn(&str) -> bool) {
         }
         Value::Array(all) => all.iter_mut().for_each(|v| walk(v, secret)),
         Value::String(s) if s.contains("://") => *s = text(s),
+        Value::String(s) if is_path(s) => *s = path(s),
         _ => {}
     }
 }
