@@ -23,6 +23,11 @@ pub struct Side {
     pub spin: f32,
     /// Blurred (0..1).
     pub blur: f32,
+    /// Wider and higher than it is, each way on its own.
+    pub stretch: (f32, f32),
+    /// Only what's on one side of a line across the frame: (nx, ny, d), where nx·x + ny·y ≥ d (the
+    /// frame's pixels).
+    pub keep: Option<(f32, f32, f32)>,
     /// Shown only from its left edge to this far across (0..1).
     pub reveal: f32,
     /// Tilted in 3D (degrees about the horizontal and vertical axes).
@@ -103,6 +108,8 @@ impl Default for Side {
             grow: 1.0,
             spin: 0.0,
             blur: 0.0,
+            stretch: (1.0, 1.0),
+            keep: None,
             reveal: 1.0,
             tilt: (0.0, 0.0),
             masks: Vec::new(),

@@ -62,6 +62,7 @@ pub mod publish;
 pub mod raw_layout;
 pub mod reframe;
 pub mod scene;
+pub mod scene_clips;
 pub mod scopes;
 pub mod screen_draw;
 pub mod screen_zoom;

@@ -63,6 +63,7 @@ impl Take {
 
     pub fn object(&mut self, name: &str, source: Id, what: What, place: Place, shown: &[(u64, u64)]) {
         self.timeline.objects.push(TimedObject {
+            link: None,
             id: Id::new(),
             name: name.into(),
             scene: Id::nil(),

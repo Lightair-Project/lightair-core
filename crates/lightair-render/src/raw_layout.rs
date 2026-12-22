@@ -284,6 +284,7 @@ fn objects(folder: &Path, timeline: &Timeline, slate: bool) -> Vec<Part> {
     for (o, videos) in timeline.objects.iter().flat_map(by_kept).flat_map(by_file) {
         let Some(mut part) = object_part(folder, timeline, &o, &videos, slate, &content_of) else { continue };
         part.object = Some(o.id);
+        part.known_by = Some((o.source, o.name.clone(), o.link));
         part.shrinks = o.shrinks.clone().map(Box::new);
         out.push(part);
     }
@@ -537,7 +538,7 @@ fn object_part(
             }
         }
         What::Video { path } => {
-            let mut m = Media::from_file(path).ok()?;
+            let mut m = Media::from_file(&folder.join(path)).ok()?;
             m.name = o.name.clone();
             Part {
                 name: o.name.clone(),
@@ -691,6 +692,11 @@ impl SeqMut<'_> {
             clip.effects.extend(span.face_blur.clone());
             clip.keyframes = keyframes(&places, len, span.fade_in_ms, span.fade_out_ms);
             clip.object = part.object;
+            clip.was =
+                part.known_by.clone().zip(span.places.first().and_then(|p| p.1)).map(|((source, name, link), p)| {
+                    let scale = clip.transform.scale;
+                    Box::new(crate::scene_clips::WasObject { source, name, link, size: (p.w, p.h), scale })
+                });
             clip.shrinks = part.shrinks.clone();
             ids.push(clip.id);
             track.clips.push(clip);

@@ -11,7 +11,7 @@
 //!   (every second picture, every third…) rather than losing some here and some there. Now and then
 //!   the higher rate is tried again: a screen that moved may stand still.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Who goes first: the smaller, the earlier.
@@ -37,6 +37,8 @@ const HELD: u32 = 4;
 const WINDOW_NS: i64 = 500_000_000;
 /// After a step nothing counts for this long: what's in the encoders comes out first.
 const DRAIN_NS: i64 = 400_000_000;
+/// An encoder's first pictures take long to come out: nothing counts for this long.
+const STARTS_NS: i64 = 1_000_000_000;
 /// How long a lower rate is kept before the higher one is tried; doubled each time it was too much.
 const TRY_AGAIN_NS: i64 = 10_000_000_000;
 const TRY_AT_MOST_NS: i64 = 160_000_000_000;
@@ -78,6 +80,8 @@ pub struct Seat {
     /// How large its pictures are.
     pixels: u64,
     left: AtomicBool,
+    /// When its first picture was asked about (0: none was).
+    began: AtomicI64,
     /// Pictures held back for others, in all.
     held: AtomicU64,
 }
@@ -148,6 +152,7 @@ impl Share {
             turn,
             pixels,
             left: AtomicBool::new(false),
+            began: AtomicI64::new(0),
             held: AtomicU64::new(0),
         });
         seats.push(Arc::downgrade(&seat));
@@ -185,6 +190,7 @@ impl Share {
             }
             return !held;
         }
+        let _ = seat.began.compare_exchange(0, now_ns, Ordering::AcqRel, Ordering::Acquire);
         let mut pace = lock(&self.pace);
         if pace.step > 1 && now_ns - pace.since > pace.patience {
             *pace = Pace { step: pace.step - 1, since: now_ns, window: now_ns, ..*pace };
@@ -198,6 +204,9 @@ impl Share {
             return true;
         }
         seat.held.fetch_add(1, Ordering::Relaxed);
+        if now_ns - seat.began.load(Ordering::Acquire) < STARTS_NS {
+            return false;
+        }
         let mut pace = lock(&self.pace);
         if pace.since > 0 && now_ns - pace.since < DRAIN_NS {
             return false;

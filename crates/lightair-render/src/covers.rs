@@ -294,7 +294,7 @@ fn at_of(c: &Clip, s: u64) -> u64 {
 
 /// `from` without what `cut` covers. What's left of a moment at its ends is the rounding of times
 /// (and within the covers' margin); anywhere else it's a picture.
-fn without(from: (u64, u64), cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+pub(crate) fn without(from: (u64, u64), cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut left = all_without(from, cut);
     left.retain(|(x, y)| y - x > LEAST_MS || (*x != from.0 && *y != from.1));
     left

@@ -615,6 +615,9 @@ pub struct Transition {
     /// scene's or a composition's.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cut_ms: u64,
+    /// Which way a wipe goes (`None`: to the right).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<lightair_model::Direction>,
     /// A luma matte's edge, a fraction of the brightness range (`None`: 0.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft: Option<f32>,
@@ -994,6 +997,12 @@ pub struct Clip {
     /// zoomed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shrinks: Option<Box<lightair_store::raw_timeline::Shrinks>>,
+    /// A raw recording's scene, or its sound under them ([`crate::scene_clips`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Box<crate::scene_clips::OfScene>>,
+    /// What it was in its scene, for a Move to the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<Box<crate::scene_clips::WasObject>>,
     /// Fields this version doesn't know (written by a newer one), kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1405,6 +1414,8 @@ pub struct Part {
     /// The object it was in that show, and how it shrinks when it's a camera.
     pub object: Option<Id>,
     pub shrinks: Option<Box<lightair_store::raw_timeline::Shrinks>>,
+    /// What a Move finds it by in another scene: its source, name and link.
+    pub known_by: Option<(Id, String, Option<Id>)>,
     /// A screen's zooms, when they aren't its medium's own ([`Media::live_zooms`]); and whether they
     /// go on the canvas's zoom track instead of its clips.
     pub zooms: Option<Vec<crate::edit::Zoom>>,
@@ -1636,6 +1647,8 @@ impl Clip {
             zooms_gone: Vec::new(),
             object: None,
             shrinks: None,
+            scene: None,
+            was: None,
             extra: Default::default(),
         }
     }
@@ -3314,6 +3327,7 @@ impl SeqMut<'_> {
         // (a raw recording's guests line up with it even when it brought nothing else, a show of
         // only remote guests)
         let with_host = parts.iter().any(|p| !is_guests(p)) || take_folder.is_some();
+        let kept_folder = take_folder.clone();
         let (guests, parts): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| with_host && is_guests(p));
         let len = parts.iter().filter_map(|p| p.media.as_ref()).map(|m| m.duration_ms).max().unwrap_or(5_000);
         // a raw recording's timeline: everything from where it's put (else the main track's end),
@@ -3336,7 +3350,17 @@ impl SeqMut<'_> {
         let mut placed_all: Vec<Id> = Vec::new();
         // the screens whose zooms go on the canvas, once the cameras they name are there too
         let mut to_canvas: Vec<Id> = Vec::new();
+        // (as scenes, a switch's transition is the timeline's own, not each object's fade)
+        let folds = timed
+            && self.compounds.can_push()
+            && kept_folder
+                .as_ref()
+                .and_then(|f| lightair_store::raw_timeline::Timeline::read(f))
+                .is_some_and(|t| !t.visits(|_| None).is_empty());
         for mut part in parts {
+            if folds {
+                part.spans.iter_mut().for_each(|s| (s.fade_in_ms, s.fade_out_ms) = (0, 0));
+            }
             if let Some(m) = &mut part.media
                 && m.studio_take.is_some()
                 && let (Some(dir), Some(item)) = (look_dir, m.item)
@@ -3463,6 +3487,13 @@ impl SeqMut<'_> {
                     self.add_media(m);
                 }
             }
+        }
+        // a raw recording opens as its scenes
+        if let Some(scenes) = kept_folder
+            .filter(|_| folds)
+            .and_then(|f| self.fold_take(&f, start.unwrap_or(at.unwrap_or(0)), &placed_all))
+        {
+            return scenes;
         }
         // the parts of one thing go together (linkage)
         if placed_all.len() > 1 {
@@ -3849,6 +3880,11 @@ pub enum Compounds<'a> {
 }
 
 impl Compounds<'_> {
+    /// Whether [`Compounds::push`] can.
+    pub fn can_push(&self) -> bool {
+        matches!(self, Compounds::All(_))
+    }
+
     /// Adds `compound`; false where it can't.
     pub fn push(&mut self, compound: Canvas) -> bool {
         match self {
@@ -4527,9 +4563,22 @@ impl Project {
                 clip.id = Id::new();
             }
         }
+        // (its scenes are the canvas's own too: each copied, and laid out for the new shape)
+        let mut scenes: Vec<Canvas> = Vec::new();
+        for clip in c.sequence.tracks.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.is_scene()) {
+            let Some(k) = clip.compound.and_then(|k| self.compounds.iter().find(|x| x.id == k)) else { continue };
+            let mut own = Canvas { sequence: crate::scene_clips::with_new_ids(k.sequence.clone()), ..k.clone() };
+            own.id = Id::new();
+            if size != own.sequence.size {
+                own.sequence.refit(&self.media, size, how);
+            }
+            clip.compound = Some(own.id);
+            scenes.push(own);
+        }
         if size != c.sequence.size {
             c.sequence.refit(&self.media, size, how);
         }
+        self.compounds.extend(scenes);
         let id = c.id;
         self.canvases.insert(at + 1, c);
         Some(id)
@@ -4548,10 +4597,27 @@ impl Project {
     ) -> Option<(Id, Vec<Id>)> {
         let id = self.copy_canvas(from, size, Refit::Fill, name)?;
         let media = self.media.clone();
-        let c = self.canvas_mut(id)?;
+        // (the canvas, and its scenes)
+        let mut of = vec![id];
+        of.extend(
+            self.canvas(id)?
+                .sequence
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .filter(|c| c.is_scene())
+                .filter_map(|c| c.compound),
+        );
+        let mut seqs: Vec<&mut Sequence> = (self.canvases.iter_mut().chain(&mut self.compounds))
+            .filter(|c| of.contains(&c.id))
+            .map(|c| &mut c.sequence)
+            .collect();
         // a raw take's objects are where they were live: its largest screen fills the new frame, and what
         // filled the old one; the cameras and the rest stay where they were beside it
-        let screens: Vec<(Id, PathBuf, f32)> = (c.sequence.tracks.iter().flat_map(|t| &t.clips))
+        let screens: Vec<(Id, PathBuf, f32)> = seqs
+            .iter()
+            .flat_map(|s| &s.tracks)
+            .flat_map(|t| &t.clips)
             .filter(|c| c.object.is_some())
             .filter_map(|c| Some((c, media_of(&media, c.media).filter(|m| m.screen.is_some())?)))
             .filter_map(|(c, m)| Some((m.id, m.studio_take.clone()?, c.transform.scale)))
@@ -4565,10 +4631,13 @@ impl Project {
             largest.is_some_and(|l| l.0 == m.id)
         };
         let mut followed = Vec::new();
-        for t in c.sequence.tracks.iter_mut().filter(|t| t.kind == TrackKind::Video) {
+        for t in seqs.iter_mut().flat_map(|s| &mut s.tracks).filter(|t| t.kind == TrackKind::Video) {
             for clip in &mut t.clips {
                 let medium = media_of(&media, clip.media);
                 let filled = clip.transform.scale >= 0.99 && clip.keyframes.is_empty();
+                if clip.is_scene() {
+                    continue;
+                }
                 let follows = clip.object.is_none() || filled || medium.is_some_and(&main);
                 if follows && crate::reframe::followable(clip, medium) {
                     if clip.object.is_some() {

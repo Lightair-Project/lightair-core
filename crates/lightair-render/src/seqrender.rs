@@ -54,6 +54,7 @@ fn composition_size(m: &Media) -> (u32, u32) {
 }
 
 mod screens;
+mod switches;
 
 /// At most this many moments a motion-blurred frame of the zoom track or a clip's move is drawn
 /// at, about [`BLUR_STEP_PX`] apart (a whole frame's sharp edges show steps further apart than
@@ -94,6 +95,8 @@ struct Pic {
     unpremultiply: Unpremultiply,
     /// Mixed with what's under it in linear light (a film dissolve).
     linear: bool,
+    /// Only what's on one side of a line across the frame (a wipe's edge; output pixels).
+    keep: Option<(f32, f32, f32)>,
     /// Its 3D tilt (degrees).
     tilt: (f32, f32),
     /// An adjustment layer: drawn from what's under it.
@@ -262,8 +265,11 @@ impl TakePointer {
 pub(crate) use screens::inner_box;
 
 pub struct SequenceRenderer {
-    /// The sequence, filled in from the project's variables.
+    /// The sequence, filled in from the project's variables, its scenes' objects on tracks of its own
+    /// ([`crate::scene_clips`]).
     seq: Sequence,
+    /// Which of its tracks are a scene's, and the transitions between scenes.
+    scenes: crate::scene_clips::Unfolded,
     /// The project's variables, and every one's value now.
     variables: Vec<Variable>,
     values: BTreeMap<String, serde_json::Value>,
@@ -440,8 +446,10 @@ impl SequenceRenderer {
         let out = out_size(seq.size, preview);
         let compositor = Compositor::new_with(out, Look::default(), preview.is_some()).map_err(MediaError::Failed)?;
         let r = crate::variables::Resolved::of(seq);
+        let (unfolded, scenes) = crate::scene_clips::unfold(r.seq, &r.compounds);
         Ok(SequenceRenderer {
-            seq: r.seq,
+            seq: unfolded,
+            scenes,
             variables: r.variables,
             values: r.values,
             frame_source: None,
@@ -766,7 +774,7 @@ impl SequenceRenderer {
             }
         }
         let r = crate::variables::Resolved::of(seq);
-        self.seq = r.seq;
+        (self.seq, self.scenes) = crate::scene_clips::unfold(r.seq, &r.compounds);
         self.media = r.media;
         self.compounds = r.compounds;
         self.multicams = r.multicams;
@@ -781,9 +789,10 @@ impl SequenceRenderer {
             self.canvas = None;
             self.loupe_pointers = None;
         }
-        let alive: Vec<Id> = seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+        let alive: Vec<Id> = self.seq.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
         self.streams.retain(|id, _| alive.contains(id));
-        self.nested.retain(|id, _| alive.contains(id));
+        let scenes: Vec<Id> = self.scenes.runs.iter().map(|r| r.clip.id).collect();
+        self.nested.retain(|id, _| alive.contains(id) || scenes.contains(id));
         self.screens.keep(&alive);
         Ok(())
     }
@@ -1143,6 +1152,7 @@ impl SequenceRenderer {
             matte: None,
             unpremultiply: Unpremultiply::No,
             linear: false,
+            keep: None,
             tilt: (0.0, 0.0),
             adjust: false,
             grade: None,
@@ -1372,6 +1382,7 @@ impl SequenceRenderer {
             matte: None,
             unpremultiply: Unpremultiply::No,
             linear: false,
+            keep: None,
             tilt: (0.0, 0.0),
             adjust: false,
             grade: None,
@@ -1439,6 +1450,7 @@ impl SequenceRenderer {
                     matte: None,
                     unpremultiply: Unpremultiply::No,
                     linear: false,
+                    keep: None,
                     tilt: (0.0, 0.0),
                     adjust: false,
                     grade: None,
@@ -1530,6 +1542,7 @@ impl SequenceRenderer {
             matte: None,
             unpremultiply: Unpremultiply::Encoded,
             linear: false,
+            keep: None,
             tilt: (0.0, 0.0),
             adjust: true,
             grade: None,
@@ -1618,6 +1631,7 @@ impl SequenceRenderer {
                 matte: None,
                 unpremultiply: Unpremultiply::No,
                 linear: false,
+                keep: None,
                 tilt: (0.0, 0.0),
                 adjust: false,
                 grade: None,
@@ -1690,6 +1704,7 @@ impl SequenceRenderer {
             matte: None,
             unpremultiply: Unpremultiply::Encoded,
             linear: false,
+            keep: None,
             tilt: (0.0, 0.0),
             adjust: true,
             grade: None,
@@ -1743,6 +1758,7 @@ impl SequenceRenderer {
             matte: None,
             unpremultiply: Unpremultiply::No,
             linear: false,
+            keep: None,
             tilt: (0.0, 0.0),
             adjust: false,
             grade: None,
@@ -1963,7 +1979,7 @@ impl SequenceRenderer {
         let (l, top) = (l.clamp(0.0, 0.95), top.clamp(0.0, 0.95));
         let (r, b) = (r.clamp(0.0, 0.95 - l), b.clamp(0.0, 0.95 - top));
         let center = (center.0 + (l - r) / 2.0 * draw.0, center.1 + (top - b) / 2.0 * draw.1);
-        let draw = (draw.0 * (1.0 - l - r), draw.1 * (1.0 - top - b));
+        let draw = (draw.0 * (1.0 - l - r) * sh.stretch.0, draw.1 * (1.0 - top - b) * sh.stretch.1);
         let mut uv = (l, top, 1.0 - l - r, 1.0 - top - b);
         // stabilised: the window into the picture moved, narrowed and turned against the shake
         let mut turn = 0.0;
@@ -2075,6 +2091,7 @@ impl SequenceRenderer {
                             matte: None,
                             unpremultiply: Unpremultiply::No,
                             linear: false,
+                            keep: None,
                             tilt,
                             adjust: false,
                             grade: None,
@@ -2124,6 +2141,7 @@ impl SequenceRenderer {
                             matte: None,
                             unpremultiply: Unpremultiply::No,
                             linear: false,
+                            keep: None,
                             tilt,
                             adjust: false,
                             grade: None,
@@ -2234,6 +2252,7 @@ impl SequenceRenderer {
                 Unpremultiply::No
             },
             // (what a raw take has see-through is laid over the rest as it was on air)
+            keep: sh.keep.map(|(x, y, d)| (x, y, d * k)),
             linear: sh.linear
                 || (sh.blend.is_none() && clip.blend.is_normal() && media.as_ref().is_some_and(|m| m.laid_as_light())),
             tilt,
@@ -2457,6 +2476,7 @@ impl SequenceRenderer {
             // what's under it comes premultiplied
             unpremultiply: Unpremultiply::Encoded,
             linear: false,
+            keep: None,
             tilt: (0.0, 0.0),
             adjust: true,
             curves: self.curves_of(grade.as_ref()),
@@ -2880,6 +2900,108 @@ impl SequenceRenderer {
         self.canvas.as_ref().map(|(_, c)| c.at_f(t))
     }
 
+    /// The transition `tn` from clip `a` to `b`, `k` (0..1) of the way through at `t`, onto `pics`
+    /// (`live`: moving as Live's do).
+    fn across(
+        &mut self,
+        a: &Clip,
+        b: &Clip,
+        (k, live): (f32, bool),
+        tn: &crate::sequence::Transition,
+        t: u64,
+        pics: &mut Vec<Pic>,
+    ) {
+        let kind = tn.kind;
+        let k = k.clamp(0.0, 1.0);
+        // its ease (the kind's own: straight for a dissolve, smooth for a move)
+        let (k, e) = match tn.ease.apply(k) {
+            Some(x) => (x, x),
+            None if live => (k, switches::eased(k)),
+            None => (k, k * k * (3.0 - 2.0 * k)),
+        };
+        let (w, h) = (self.seq.size.0.max(1) as f32, self.seq.size.1.max(1) as f32);
+        let mut look = crate::transitions::look(kind, k, e, w / h, tn.colour);
+        let window = tn.window(b.start_ms);
+        let source = tn.source.and_then(|id| media_of(&self.media, id)).cloned();
+        match kind {
+            // a luma matte: its own softness; with no picture picked, by the next's own
+            // brightness
+            TransitionKind::LumaMatte => {
+                if let Some(l) = look.b.luma.as_mut() {
+                    l.soft = tn.soft.unwrap_or(0.1);
+                    if source.is_none() {
+                        (l.of, l.bright_first) = (crate::transitions::LumaOf::Own, true);
+                    }
+                }
+            }
+            // the medium played over it hides the switch: at its cut point (else its
+            // middle), the next picture taking over behind it
+            TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::Composition if source.is_some() => {
+                let played = self.over_length(tn, source.as_ref());
+                let cut = if tn.cut_ms > 0 { tn.cut_ms.min(played) } else { played / 2 };
+                let at_b = t >= window.0 + cut;
+                let shown = Shift::default;
+                let hidden = || crate::transitions::Side { opacity: 0.0, ..Shift::default() };
+                look.a = if at_b { hidden() } else { shown() };
+                look.b = if at_b { shown() } else { hidden() };
+            }
+            // toward the pointer where it was at the cut (a take's), else the middle
+            TransitionKind::SmartZoom => {
+                if let Some((fx, fy)) = self
+                    .pointer_in_frame(a, b.start_ms.saturating_sub(1))
+                    .or_else(|| self.pointer_in_frame(b, b.start_ms))
+                {
+                    for side in [&mut look.a, &mut look.b] {
+                        side.dx += (0.5 - fx) * (side.grow - 1.0);
+                        side.dy += (0.5 - fy) * (side.grow - 1.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+        // a morph cut: the frame before flowing into the frame after
+        if kind == TransitionKind::MorphCut
+            && let Some(m) = self.morph(a, b, window)
+        {
+            let mut drawn = Vec::new();
+            self.layer_of(b, t, &Shift::default(), &mut drawn);
+            if let Some(mut p) = drawn.into_iter().next() {
+                p.picture = Picture::Rgba(m.frame(k));
+                p.size = m.size();
+                p.premultiplied = false;
+                p.unpremultiply = Unpremultiply::No;
+                p.uv = (0.0, 0.0, 1.0, 1.0);
+                p.turn = 0.0;
+                pics.push(p);
+            }
+        } else {
+            let order = if look.a_on_top { [(&look.b, b), (&look.a, a)] } else { [(&look.a, a), (&look.b, b)] };
+            for (side, clip) in order {
+                if side.shown() {
+                    let from = pics.len();
+                    self.layer_of(clip, t, side, pics);
+                    if let Some(l) = side.luma {
+                        self.luma_reveal(&l, tn, source.as_ref(), window, t, &mut pics[from..]);
+                    }
+                }
+            }
+        }
+        for o in &look.over {
+            pics.push(self.colour_over(o));
+        }
+        // a medium played over it (a stinger, a composition or scene): its picture
+        // over the switch, from its start, at its own pace
+        if matches!(kind, TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::Composition)
+            && let Some(m) = &source
+        {
+            let mut over = Clip::new(m.id, window.0, self.over_length(tn, Some(m)).max(1));
+            over.id = derived_id(b.id, 1);
+            if t < over.end_ms() {
+                self.layer_of(&over, t, &Shift::default(), pics);
+            }
+        }
+    }
+
     fn draw_frame(&mut self, t: u64) -> Vec<u8> {
         self.placed.clear();
         // some of a raw take's privacy cut that nothing covers and the person didn't uncover:
@@ -2902,6 +3024,8 @@ impl SequenceRenderer {
             .iter()
             .enumerate()
             .filter(|(_, tr)| self.seq.picture_shown(tr))
+            // (a take's scenes make many tracks, few of them with something now)
+            .filter(|(i, tr)| Some(*i) == main || tr.clips.iter().any(|c| c.start_ms <= t && t < c.end_ms()))
             .rev()
             .map(|(i, tr)| (i, tr.clips.clone()))
             .collect();
@@ -2932,9 +3056,25 @@ impl SequenceRenderer {
         let mut animated: Vec<(Clip, std::ops::Range<usize>)> = Vec::new();
         // the Move transitions under way: their cut, how far through (eased) and their track
         let moving = self.moves_at(t);
+        // the switch between two scenes under way
+        let mut switch = self.switch_at(t);
         for (track, clips) in tracks {
-            if Some(track) == main && main_pic.is_none() {
+            // (the scenes are the main track, whichever is on)
+            let scene = self.scenes.runs.iter().position(|r| r.tracks.contains(&track));
+            if (Some(track) == main || (scene.is_some() && pics.is_empty())) && main_pic.is_none() {
                 main_pic = Some(pics.len());
+            }
+            if let Some(s) = switch.as_mut() {
+                let in_it = scene.is_some_and(|r| r == s.a || r == s.b);
+                if !in_it && track < s.top {
+                    // over all of it, before what's over the scenes
+                    self.switch_over(s, t, &mut pics);
+                }
+                if in_it && !s.objects {
+                    // the two scenes, each as a picture
+                    self.switch_over(s, t, &mut pics);
+                    continue;
+                }
             }
             let Some(i) = clips.iter().position(|c| c.start_ms <= t && t < c.end_ms()) else { continue };
             // the layouts track arranges a take's camera and screen
@@ -2985,103 +3125,16 @@ impl SequenceRenderer {
             match across {
                 None => {
                     // a clip carried on across a Move's cut on another track: from where it was
-                    // to where it goes
-                    let sh = self.carried(&clips, i, track, &moving, t).unwrap_or_default();
-                    self.layer_of(c, t, &sh, &mut pics)
-                }
-                Some((a, b, k, tn)) => {
-                    let kind = tn.kind;
-                    let k = k.clamp(0.0, 1.0);
-                    // its ease (the kind's own: straight for a dissolve, smooth for a move)
-                    let (k, e) = match tn.ease.apply(k) {
-                        Some(x) => (x, x),
-                        None => (k, k * k * (3.0 - 2.0 * k)),
+                    // to where it goes; an object of a scene, as the switch has it
+                    let sh = match (&switch, scene) {
+                        (Some(s), Some(r)) if r == s.a || r == s.b => s.side(c, r),
+                        _ => self.carried(&clips, i, track, &moving, t).unwrap_or_default(),
                     };
-                    let (w, h) = (self.seq.size.0.max(1) as f32, self.seq.size.1.max(1) as f32);
-                    let mut look = crate::transitions::look(kind, k, e, w / h, tn.colour);
-                    let window = tn.window(b.start_ms);
-                    let source = tn.source.and_then(|id| media_of(&self.media, id)).cloned();
-                    match kind {
-                        // a luma matte: its own softness; with no picture picked, by the next's own
-                        // brightness
-                        TransitionKind::LumaMatte => {
-                            if let Some(l) = look.b.luma.as_mut() {
-                                l.soft = tn.soft.unwrap_or(0.1);
-                                if source.is_none() {
-                                    (l.of, l.bright_first) = (crate::transitions::LumaOf::Own, true);
-                                }
-                            }
-                        }
-                        // the medium played over it hides the switch: at its cut point (else its
-                        // middle), the next picture taking over behind it
-                        TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::Composition
-                            if source.is_some() =>
-                        {
-                            let played = self.over_length(&tn, source.as_ref());
-                            let cut = if tn.cut_ms > 0 { tn.cut_ms.min(played) } else { played / 2 };
-                            let at_b = t >= window.0 + cut;
-                            let shown = Shift::default;
-                            let hidden = || crate::transitions::Side { opacity: 0.0, ..Shift::default() };
-                            look.a = if at_b { hidden() } else { shown() };
-                            look.b = if at_b { shown() } else { hidden() };
-                        }
-                        // toward the pointer where it was at the cut (a take's), else the middle
-                        TransitionKind::SmartZoom => {
-                            if let Some((fx, fy)) = self
-                                .pointer_in_frame(&a, b.start_ms.saturating_sub(1))
-                                .or_else(|| self.pointer_in_frame(&b, b.start_ms))
-                            {
-                                for side in [&mut look.a, &mut look.b] {
-                                    side.dx += (0.5 - fx) * (side.grow - 1.0);
-                                    side.dy += (0.5 - fy) * (side.grow - 1.0);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    // a morph cut: the frame before flowing into the frame after
-                    if kind == TransitionKind::MorphCut
-                        && let Some(m) = self.morph(&a, &b, window)
-                    {
-                        let mut drawn = Vec::new();
-                        self.layer_of(&b, t, &Shift::default(), &mut drawn);
-                        if let Some(mut p) = drawn.into_iter().next() {
-                            p.picture = Picture::Rgba(m.frame(k));
-                            p.size = m.size();
-                            p.premultiplied = false;
-                            p.unpremultiply = Unpremultiply::No;
-                            p.uv = (0.0, 0.0, 1.0, 1.0);
-                            p.turn = 0.0;
-                            pics.push(p);
-                        }
-                    } else {
-                        let order =
-                            if look.a_on_top { [(&look.b, &b), (&look.a, &a)] } else { [(&look.a, &a), (&look.b, &b)] };
-                        for (side, clip) in order {
-                            if side.shown() {
-                                let from = pics.len();
-                                self.layer_of(clip, t, side, &mut pics);
-                                if let Some(l) = side.luma {
-                                    self.luma_reveal(&l, &tn, source.as_ref(), window, t, &mut pics[from..]);
-                                }
-                            }
-                        }
-                    }
-                    for o in &look.over {
-                        pics.push(self.colour_over(o));
-                    }
-                    // a medium played over it (a stinger, a composition or scene): its picture
-                    // over the switch, from its start, at its own pace
-                    if matches!(kind, TransitionKind::Stinger | TransitionKind::Scene | TransitionKind::Composition)
-                        && let Some(m) = &source
-                    {
-                        let mut over = Clip::new(m.id, window.0, self.over_length(&tn, Some(m)).max(1));
-                        over.id = derived_id(b.id, 1);
-                        if t < over.end_ms() {
-                            self.layer_of(&over, t, &Shift::default(), &mut pics);
-                        }
+                    if sh.shown() {
+                        self.layer_of(c, t, &sh, &mut pics)
                     }
                 }
+                Some((a, b, k, tn)) => self.across(&a, &b, (k, false), &tn, t, &mut pics),
             }
             if c.role == Some(TakeRole::Camera) {
                 // its slot's shadow under it (a layout of your own)
@@ -3093,6 +3146,9 @@ impl SequenceRenderer {
             if moves {
                 animated.push((c.clone(), first..pics.len()));
             }
+        }
+        if let Some(s) = switch.as_mut() {
+            self.switch_over(s, t, &mut pics);
         }
         // a layout of your own's pictures, over the rest
         let slot_pics = self.slot_pictures(t);
@@ -3168,6 +3224,14 @@ impl SequenceRenderer {
                 }
                 p.center = ((p.center.0 - rx * fw) * v.scale, (p.center.1 - ry * fh) * v.scale);
                 p.size = (p.size.0 * v.scale, p.size.1 * v.scale);
+            }
+        }
+        if let Some(v) = zoomed {
+            // (a wipe's edge goes with what it's across)
+            let (rx, ry, _, _) = v.rect();
+            let (ow, oh) = (self.out.0 as f32, self.out.1 as f32);
+            for (nx, ny, d) in pics.iter_mut().filter_map(|p| p.keep.as_mut()) {
+                *d = (*d - *nx * rx * ow - *ny * ry * oh) * v.scale;
             }
         }
         // the loupe: its shadow over the frame, then its lens (the frame drawn again through its
@@ -3430,7 +3494,7 @@ fn layer_of<'a>(
         uv_turn: p.turn,
         cut: p.cut,
         tilt: p.tilt,
-        keep: None,
+        keep: p.keep,
         bounds: None,
         blend: p.blend,
         key: p.key,

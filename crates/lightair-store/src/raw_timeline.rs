@@ -16,8 +16,8 @@
 //! - **Sound**: sound-only sources are the mixer's (its raw REC files), not objects here.
 //!
 //! Times are on the take's files' clock (its pauses left out). A scene switch is kept with the
-//! transition it played: the objects going stay until it's over, fading out, the ones coming
-//! fade in. An object shown, hidden or moved during the take starts a stretch, ends one or adds a
+//! transition it played, and the stinger's or the scene's own files it played (copied into the take):
+//! the objects going stay until it's over, the ones coming are there from its start. An object shown, hidden or moved during the take starts a stretch, ends one or adds a
 //! place to it; text edited live starts a stretch with its new look.
 //!
 //! How each screen zooms, shows its pointer, clicks and keys, and which cameras shrink with it is
@@ -142,6 +142,9 @@ pub struct TimedObject {
     pub name: String,
     /// The scene it's in.
     pub scene: Id,
+    /// The objects a Move takes for the same one in two scenes carry this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Id>,
     /// Its source and the source's kind.
     pub source: Id,
     pub kind: String,
@@ -192,6 +195,15 @@ pub enum Zooms {
     Canvas,
 }
 
+/// What a stinger covers is kept this much longer than it needs.
+const STINGER_MARGIN_MS: u64 = 100;
+
+/// The scene a switch from `from` to `to` plays over it: the incoming scene's own, else the show's.
+fn transition_scene(ws: &Workspace, from: Id, to: Id) -> Option<Id> {
+    let own = ws.scene(to).and_then(|s| s.transition_scene);
+    own.or(ws.show.transition_scene).filter(|o| *o != from && *o != to && ws.scene(*o).is_some())
+}
+
 /// A scene put on air during the take.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Switch {
@@ -201,6 +213,19 @@ pub struct Switch {
     /// The scene's name.
     pub name: String,
     pub transition: TransitionSettings,
+    /// The stinger it played, copied into the take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stinger: Option<Played>,
+    /// The scene it played over the switch: its objects are among the timeline's, shown meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<Id>,
+}
+
+/// A stinger as a take keeps it: its file (in the take's folder) and when it hides the switch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Played {
+    pub file: String,
+    pub cut_ms: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -214,8 +239,10 @@ pub struct Timeline {
     /// The canvas's size (pixels).
     pub canvas: (u32, u32),
     pub duration_ms: u64,
-    /// The scene on air when the take began.
+    /// The scene on air when the take began, and its name.
     pub program: Option<Id>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// Bottom first, as first seen.
     pub objects: Vec<TimedObject>,
     pub switches: Vec<Switch>,
@@ -263,7 +290,58 @@ pub fn showing(ws: &Workspace) -> Vec<(std::sync::Arc<Source>, String)> {
     out
 }
 
+/// A stretch of a take one scene was on air for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visit {
+    pub scene: Id,
+    pub name: String,
+    /// From the moment it came on (its transition in with it) until it's gone (its transition out).
+    pub from_ms: u64,
+    pub to_ms: u64,
+    /// The switch that brought it, and how long that took.
+    pub switch: Option<(Switch, u64)>,
+}
+
 impl Timeline {
+    /// Each time a scene was on air, in order. `lasts`: how long a switch's transition took, when that
+    /// isn't what it was set to (a stinger's own length).
+    pub fn visits(&self, lasts: impl Fn(&Switch) -> Option<u64>) -> Vec<Visit> {
+        let named = |id: Id| self.switches.iter().find(|s| s.to == id).map(|s| s.name.clone()).unwrap_or_default();
+        let mut starts: Vec<(Option<Id>, String, u64, Option<&Switch>)> = Vec::new();
+        let first = if self.name.is_empty() { self.program.map(named).unwrap_or_default() } else { self.name.clone() };
+        starts.push((self.program, first, 0, None));
+        for s in self.switches.iter().filter(|s| s.at_ms < self.duration_ms) {
+            // (one switched away from in the same moment never showed)
+            if starts.last().is_some_and(|l| l.2 == s.at_ms) {
+                starts.pop();
+            }
+            starts.push((Some(s.to), s.name.clone(), s.at_ms, Some(s).filter(|_| s.at_ms > 0)));
+        }
+        let next = |i: usize| starts.get(i + 1).map_or(self.duration_ms, |n| n.2);
+        // (a transition the next switch cut short, or the end, lasts until then)
+        let length = |i: usize| -> u64 {
+            let Some((_, _, at, Some(s))) = starts.get(i) else { return 0 };
+            let set = match s.transition.kind {
+                TransitionKind::Cut => 0,
+                _ => lasts(s).unwrap_or(u64::from(s.transition.duration_ms)),
+            };
+            set.min(next(i).saturating_sub(*at))
+        };
+        starts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (scene, name, at, switch))| {
+                Some(Visit {
+                    scene: (*scene)?,
+                    name: name.clone(),
+                    from_ms: *at,
+                    to_ms: next(i) + length(i + 1),
+                    switch: switch.map(|s| (s.clone(), length(i))),
+                })
+            })
+            .collect()
+    }
+
     pub fn read(folder: &Path) -> Option<Timeline> {
         serde_json::from_slice(&std::fs::read(folder.join(FILE)).ok()?).ok()
     }
@@ -283,6 +361,7 @@ impl Timeline {
 /// An object as it is now.
 struct Now {
     id: Id,
+    link: Option<Id>,
     name: String,
     scene: Id,
     source: Id,
@@ -307,19 +386,25 @@ fn place_of(l: &lightair_model::Layout, (cw, ch): (f32, f32)) -> Place {
     }
 }
 
+/// Scene `id`'s name, nothing secret in it.
+fn name_of(ws: &Workspace, id: Option<Id>) -> String {
+    id.and_then(|s| ws.scene(s)).map(|s| lightair_model::secrets::name(&s.name)).unwrap_or_default()
+}
+
 /// The objects of the scenes on air in `ws` (the program, then the overlays), bottom first, in
 /// the primary canvas; each scene's with its id. Sound-only sources left out.
 fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
+    let overlays = ws.show.overlays.iter().copied().filter(|o| Some(*o) != ws.program);
+    objects_of(ws, ws.program.into_iter().chain(overlays).collect())
+}
+
+/// [`on_air`] of the scenes `which`.
+fn objects_of(ws: &Workspace, which: Vec<Id>) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
     let expanded = ws.expand_nested();
     let (engine, ws) = (ws, expanded.as_ref().unwrap_or(ws));
     let canvas = ws.primary_canvas();
     let (cw, ch) = (canvas.width.max(1) as f32, canvas.height.max(1) as f32);
-    let scenes: Vec<&Scene> = ws
-        .program
-        .into_iter()
-        .chain(ws.show.overlays.iter().copied().filter(|o| Some(*o) != ws.program))
-        .filter_map(|id| ws.scene(id).map(|s| &**s))
-        .collect();
+    let scenes: Vec<&Scene> = which.into_iter().filter_map(|id| ws.scene(id).map(|s| &**s)).collect();
     let mut out = Vec::new();
     let mut sources = HashMap::new();
     for scene in scenes {
@@ -358,6 +443,7 @@ fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
             });
             out.push(Now {
                 id: object.id,
+                link: object.link,
                 // (named by its address, as some are)
                 name: lightair_model::secrets::name(&object.name),
                 scene: scene.id,
@@ -429,6 +515,7 @@ impl TimelineRecorder {
                 canvas: (canvas.width, canvas.height),
                 duration_ms: 0,
                 program: ws.program,
+                name: name_of(ws, ws.program),
                 objects: Vec::new(),
                 switches: Vec::new(),
                 pictures: Vec::new(),
@@ -493,14 +580,40 @@ impl TimelineRecorder {
             }
             _ => TransitionSettings { kind: TransitionKind::Cut, ..ws.transition },
         };
-        let blend = if transition.kind == TransitionKind::Cut { 0 } else { transition.duration_ms as u64 };
+        // (what a switch plays over it: a stinger's or a scene's own; without one it's a fade, as on air)
+        let mut transition = transition;
+        let (stinger, over) = match (self.program, ws.program) {
+            (Some(from), Some(to)) if switched => match transition.kind {
+                TransitionKind::Stinger => (self.stinger_to(ws, to), None),
+                TransitionKind::Scene => (None, transition_scene(ws, from, to)),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        if matches!(transition.kind, TransitionKind::Stinger | TransitionKind::Scene)
+            && stinger.is_none()
+            && over.is_none()
+        {
+            transition.kind = TransitionKind::Fade;
+        }
+        let blend = match (&stinger, transition.kind) {
+            // (what goes shows until the stinger hides it)
+            (Some(s), _) => u64::from(s.cut_ms) + STINGER_MARGIN_MS,
+            (_, TransitionKind::Cut) => 0,
+            _ => u64::from(transition.duration_ms),
+        };
+        if let Some(over) = over {
+            self.note_over(ws, over, at_ms, blend);
+        }
         if switched && let Some(to) = ws.program {
             self.timeline.switches.push(Switch {
                 at_ms,
                 from: self.program,
                 to,
-                name: ws.scene(to).map(|s| lightair_model::secrets::name(&s.name)).unwrap_or_default(),
+                name: name_of(ws, Some(to)),
                 transition,
+                stinger,
+                over,
             });
         }
         let (now, sources) = on_air(ws);
@@ -517,6 +630,7 @@ impl TimelineRecorder {
                         id: o.id,
                         name: o.name.clone(),
                         scene: o.scene,
+                        link: o.link,
                         source: o.source,
                         kind: o.kind.clone(),
                         what,
@@ -602,6 +716,88 @@ impl TimelineRecorder {
             }
         }
         self.program = ws.program;
+    }
+
+    /// The stinger a switch to `to` plays, its video copied into the take.
+    fn stinger_to(&mut self, ws: &Workspace, to: Id) -> Option<Played> {
+        let own = ws.scene(to).filter(|s| s.transition.is_some()).and_then(|s| s.stinger.clone());
+        let s = own.or_else(|| ws.stinger.clone()).filter(|s| !s.path.is_empty())?;
+        Some(Played { file: self.keep_file(Path::new(&s.path))?, cut_ms: s.cut_ms })
+    }
+
+    /// The scene `over` plays over a switch at `at_ms` for `ms`: what of it can be kept shows then. Its
+    /// videos are copied into the take and play from their start; what only a recording could keep (a
+    /// page, a feed) isn't there.
+    fn note_over(&mut self, ws: &Workspace, over: Id, at_ms: u64, ms: u64) {
+        let (now, sources) = objects_of(ws, vec![over]);
+        for o in now.into_iter().filter(|o| o.shown) {
+            let Some(source) = sources.get(&o.source) else { continue };
+            let mut video = || {
+                let s = &source.settings;
+                let local = source.kind == "ffmpeg_source" && s["is_local_file"].as_bool() != Some(false);
+                let file = s["local_file"].as_str().filter(|f| local && !f.is_empty())?;
+                Some(What::Video { path: PathBuf::from(self.keep_file(Path::new(file))?) })
+            };
+            let what = match handling(source) {
+                Handling::Carried => self.what_of(source),
+                Handling::Recorded => video(),
+                Handling::Sound => None,
+            };
+            let Some(what) = what else { continue };
+            let shown = Stretch {
+                from_ms: at_ms,
+                to_ms: at_ms + ms,
+                places: vec![(at_ms, o.place)],
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                what: None,
+            };
+            // (played again: another stretch of the same object)
+            if let Some(had) = self.timeline.objects.iter_mut().find(|t| t.id == o.id && t.scene == over) {
+                had.shown.push(shown);
+                continue;
+            }
+            self.timeline.objects.push(TimedObject {
+                id: o.id,
+                name: o.name.clone(),
+                scene: over,
+                link: o.link,
+                source: o.source,
+                kind: o.kind.clone(),
+                what,
+                settings: kept_settings(source),
+                effects: serde_json::Value::Null,
+                look: o.look,
+                place: o.place,
+                shown: vec![shown],
+                screen: None,
+                looks: Vec::new(),
+                shrinks: None,
+            });
+        }
+    }
+
+    /// `from` copied into the take's transitions folder, once; its name there (`None`: it isn't there to
+    /// copy). A large one is copied while the take goes on.
+    fn keep_file(&mut self, from: &Path) -> Option<String> {
+        if !from.is_file() {
+            return None;
+        }
+        if let Some(rel) = self.copied.get(from) {
+            return Some(rel.clone());
+        }
+        let name = from.file_name().map(|f| lightair_model::secrets::file_name(&f.to_string_lossy()));
+        let rel = format!("transitions/{}-{}", self.copied.len(), name.unwrap_or_else(|| "video".into()));
+        let to = self.folder.join(&rel);
+        std::fs::create_dir_all(to.parent()?).ok()?;
+        let source = from.to_path_buf();
+        std::thread::spawn(move || {
+            // (whole or not there: the take may end meanwhile)
+            let part = to.with_extension("part");
+            let _ = std::fs::copy(&source, &part).and_then(|_| std::fs::rename(&part, &to));
+        });
+        self.copied.insert(from.to_path_buf(), rel.clone());
+        Some(rel)
     }
 
     /// What `source` shows, for the timeline (`None`: nothing the Editor could rebuild, such
