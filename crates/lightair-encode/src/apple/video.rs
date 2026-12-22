@@ -645,10 +645,10 @@ fn make_session(
         }
     }
     apply_bitrate(s, settings, kbps);
-    // offline HEVC (exports, proxies): the media engine's faster mode, about 1.6 times the
-    // pictures a second on an M4 Pro; at the same file size VMAF stays within about half a
-    // point of its slower mode
-    if !settings.realtime && settings.alpha.is_none() && matches!(settings.codec, VideoCodec::Hevc { .. }) {
+    // HEVC nobody watches as it's made (exports, proxies, a raw recording's parts): the media engine's
+    // faster mode, about 1.7 times the pictures a second on an M4 Pro, with transparency too; at the
+    // same file size VMAF stays within about half a point of its slower mode
+    if !settings.realtime && matches!(settings.codec, VideoCodec::Hevc { .. }) {
         use objc2_video_toolbox::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality;
         // older systems don't know it: the encoder's own choice then
         let _ = unsafe { set(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, CFBoolean::new(true)) };

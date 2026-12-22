@@ -30,6 +30,7 @@ pub mod encoder;
 pub mod format;
 pub mod mux;
 pub mod nal;
+pub mod share;
 pub mod stills;
 pub mod subtitles;
 pub mod video_config;
