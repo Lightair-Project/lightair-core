@@ -196,6 +196,8 @@ struct Tap {
     device: AudioObjectID,
     proc_id: AudioDeviceIOProcID,
     destroy: DestroyTap,
+    /// The output whose clock drives the aggregate device (its UID).
+    output: Option<String>,
     /// Kept alive while the device runs.
     _reader: Box<Reader>,
 }
@@ -324,6 +326,20 @@ fn array(items: Vec<Retained<AnyObject>>) -> Retained<AnyObject> {
     Retained::into_super(NSArray::from_retained_slice(&items)).into()
 }
 
+/// The default output's UID now.
+fn default_output() -> Option<String> {
+    unsafe { get::<AudioObjectID>(SYSTEM, DEFAULT_OUTPUT, None) }.and_then(|d| get_string(d, DEVICE_UID))
+}
+
+impl Tap {
+    /// Whether it still reads what's played: the default output is the one it was made on (one
+    /// unplugged takes the tap's clock with it), at the rate it was then.
+    fn holds(&self) -> bool {
+        let rate = unsafe { get::<AudioStreamBasicDescription>(self.tap, TAP_FORMAT, None) }.map(|f| f.mSampleRate);
+        default_output() == self.output && rate.is_none_or(|r| r == self._reader.format.mSampleRate)
+    }
+}
+
 /// Makes a tap of everything but Lightair (`processes` none, unless `include_own`) or of these
 /// processes, and starts reading it.
 fn start_tap(shared: &Arc<Shared>, processes: Option<&[AudioObjectID]>, include_own: bool) -> Result<Tap, Error> {
@@ -369,7 +385,7 @@ fn start_tap(shared: &Arc<Shared>, processes: Option<&[AudioObjectID]>, include_
         let Some(format) = get::<AudioStreamBasicDescription>(tap, TAP_FORMAT, None) else {
             return fail("the tap's format", -1);
         };
-        let output = get::<AudioObjectID>(SYSTEM, DEFAULT_OUTPUT, None).and_then(|d| get_string(d, DEVICE_UID));
+        let output = default_output();
         let uid = format!("app.lightair.capture.tap.{}.{}", std::process::id(), tap);
         let mut pairs = vec![
             ("name", text("Lightair sound capture")),
@@ -409,7 +425,7 @@ fn start_tap(shared: &Arc<Shared>, processes: Option<&[AudioObjectID]>, include_
             AudioHardwareDestroyAggregateDevice(device);
             return fail("the I/O callback", rc);
         }
-        let running = Tap { tap, device, proc_id, destroy, _reader: reader };
+        let running = Tap { tap, device, proc_id, destroy, output, _reader: reader };
         let rc = AudioDeviceStart(device, proc_id);
         if rc != 0 {
             drop(running);
@@ -422,7 +438,7 @@ fn start_tap(shared: &Arc<Shared>, processes: Option<&[AudioObjectID]>, include_
 
 // ------------------------------------------------------------------ captures
 
-/// What the thread that follows an app shares with the handle.
+/// What the thread that follows an app (or the default output) shares with the handle.
 struct Follow {
     quit: AtomicBool,
     lock: Mutex<()>,
@@ -431,9 +447,8 @@ struct Follow {
 
 pub struct Capture {
     shared: Arc<Shared>,
-    /// The computer's sound: one tap for as long as the capture runs.
-    tap: Option<Tap>,
-    /// One app's sound: a thread making the tap again as the app's processes change.
+    /// Makes the tap again as what it's of changes: the app's processes, or (the computer's
+    /// sound) the default output.
     follow: Option<(Arc<Follow>, std::thread::JoinHandle<()>)>,
 }
 
@@ -443,30 +458,61 @@ impl Capture {
             return Err(Error::Unsupported("process taps need macOS 14.2".into()));
         }
         let shared = Arc::new(Shared { sink: Mutex::new(sink), format: AtomicU64::new(0) });
-        match target {
+        let follow = Arc::new(Follow { quit: AtomicBool::new(false), lock: Mutex::new(()), wake: Condvar::new() });
+        let named = std::thread::Builder::new();
+        let (s, f) = (shared.clone(), follow.clone());
+        let thread = match target {
             Target::System { include_own } => {
-                let tap = start_tap(&shared, None, *include_own)?;
-                Ok(Capture { shared, tap: Some(tap), follow: None })
+                let include_own = *include_own;
+                let tap = start_tap(&shared, None, include_own)?;
+                named
+                    .name("lightair-capture-system-sound".into())
+                    .spawn(move || follow_output(&s, &f, tap, include_own))
             }
             Target::App(bundle) => {
-                let follow =
-                    Arc::new(Follow { quit: AtomicBool::new(false), lock: Mutex::new(()), wake: Condvar::new() });
-                let thread = {
-                    let (shared, follow, bundle) = (shared.clone(), follow.clone(), bundle.clone());
-                    std::thread::Builder::new()
-                        .name("lightair-capture-app-sound".into())
-                        .spawn(move || follow_app(&shared, &follow, &bundle))
-                        .map_err(|e| Error::Failed(format!("the app sound thread: {e}")))?
-                };
-                Ok(Capture { shared, tap: None, follow: Some((follow, thread)) })
+                let bundle = bundle.clone();
+                named.name("lightair-capture-app-sound".into()).spawn(move || follow_app(&s, &f, &bundle))
             }
-        }
+        };
+        let thread = thread.map_err(|e| Error::Failed(format!("the sound capture's thread: {e}")))?;
+        Ok(Capture { shared, follow: Some((follow, thread)) })
     }
 
     pub fn format(&self) -> Option<(u32, u32)> {
         match self.shared.format.load(Ordering::Relaxed) {
             0 => None,
             packed => Some(((packed >> 32) as u32, packed as u32)),
+        }
+    }
+}
+
+impl Follow {
+    /// Waits `at_most`, or until the capture is let go (`false`).
+    fn wait(&self, at_most: Duration) -> bool {
+        let mut guard = self.lock.lock();
+        if !self.quit.load(Ordering::Acquire) {
+            self.wake.wait_for(&mut guard, at_most);
+        }
+        !self.quit.load(Ordering::Acquire)
+    }
+}
+
+/// Keeps `tap` of the computer's sound running: made again when the default output changes (its
+/// device unplugged, another chosen) or runs at another rate. Looks once a second.
+fn follow_output(shared: &Arc<Shared>, follow: &Follow, tap: Tap, include_own: bool) {
+    let mut tap = Some(tap);
+    while follow.wait(Duration::from_secs(1)) {
+        if tap.as_ref().is_some_and(Tap::holds) {
+            continue;
+        }
+        // (one tap at a time)
+        drop(tap.take());
+        match start_tap(shared, None, include_own) {
+            Ok(t) => {
+                tracing::info!(output = t.output, "system sound: the output changed; tapped again");
+                tap = Some(t);
+            }
+            Err(e) => tracing::warn!(error = %e, "system sound: no tap; tried again soon"),
         }
     }
 }
@@ -501,17 +547,13 @@ fn follow_app(shared: &Arc<Shared>, follow: &Follow, bundle: &str) {
                 }
             }
         }
-        let mut guard = follow.lock.lock();
-        if !follow.quit.load(Ordering::Acquire) {
-            follow.wake.wait_for(&mut guard, Duration::from_secs(2));
-        }
+        follow.wait(Duration::from_secs(2));
     }
     drop(tap);
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        drop(self.tap.take());
         if let Some((follow, thread)) = self.follow.take() {
             follow.quit.store(true, Ordering::Release);
             {

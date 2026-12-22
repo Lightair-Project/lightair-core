@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
     fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *mut c_void) -> usize;
+    fn CGDisplayModeGetRefreshRate(mode: *mut c_void) -> f64;
     fn CGDisplayModeRelease(mode: *mut c_void);
     fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
 }
@@ -567,6 +568,19 @@ fn window_frame(id: u32) -> Option<CGRect> {
     let mut r = CGRect::default();
     let dict = Retained::as_ptr(&bounds) as *const c_void;
     unsafe { CGRectMakeWithDictionaryRepresentation(dict, &mut r) }.then_some(r)
+}
+
+pub fn refresh_rate(display: &str) -> Option<f64> {
+    let id = active_display(display)?;
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(id);
+        if mode.is_null() {
+            return None;
+        }
+        let rate = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+        Some(rate)
+    }
 }
 
 pub fn place(target: &Target) -> Option<Rect> {

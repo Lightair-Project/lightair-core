@@ -106,6 +106,12 @@ pub fn place(target: &Target) -> Option<Rect> {
     imp::place(target)
 }
 
+/// How many times a second a display (as in [`Target::Display`]) is drawn at most; `None` when it
+/// isn't connected or doesn't say.
+pub fn refresh_rate(display: &str) -> Option<f64> {
+    imp::refresh_rate(display).filter(|r| *r > 0.0)
+}
+
 /// What to capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {

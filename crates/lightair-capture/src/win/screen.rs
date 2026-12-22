@@ -295,6 +295,16 @@ pub(crate) fn area_of(area: &Area, monitor: &Monitor) -> Option<RECT> {
     Some(RECT { left: l as i32, top: t as i32, right: r as i32, bottom: b as i32 })
 }
 
+pub fn refresh_rate(display: &str) -> Option<f64> {
+    let gdi = super::wide(&find_monitor(display)?.gdi);
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // (0 and 1 stand for the hardware's own rate)
+    unsafe { EnumDisplaySettingsW(PCWSTR(gdi.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }
+        .as_bool()
+        .then_some(mode.dmDisplayFrequency as f64)
+        .filter(|r| *r > 1.0)
+}
+
 pub fn place(target: &Target) -> Option<Rect> {
     let of = |r: RECT| Rect {
         x: r.left as f64,

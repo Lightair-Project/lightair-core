@@ -24,6 +24,10 @@ pub mod screen {
         None
     }
 
+    pub fn refresh_rate(_: &str) -> Option<f64> {
+        None
+    }
+
     pub fn shareable() -> Result<Shareable, Error> {
         Err(super::unsupported())
     }
