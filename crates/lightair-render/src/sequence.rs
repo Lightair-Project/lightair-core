@@ -4637,6 +4637,10 @@ impl Project {
                 });
                 largest.is_some_and(|l| l.0 == m.id)
             };
+            // (a frozen frame of that screen goes with it)
+            let clips = seq.tracks.iter().flat_map(|t| &t.clips);
+            let mains: Vec<Id> =
+                clips.filter(|c| media_of(&media, c.media).is_some_and(&main)).filter_map(|c| c.object).collect();
             for t in seq.tracks.iter_mut().filter(|t| t.kind == TrackKind::Video) {
                 for clip in &mut t.clips {
                     let medium = media_of(&media, clip.media);
@@ -4644,7 +4648,7 @@ impl Project {
                     if clip.is_scene() {
                         continue;
                     }
-                    let follows = clip.object.is_none() || filled || medium.is_some_and(&main);
+                    let follows = clip.object.is_none_or(|o| mains.contains(&o)) || filled;
                     if follows && crate::reframe::followable(clip, medium) {
                         if clip.object.is_some() {
                             let opacity = clip.transform.opacity;

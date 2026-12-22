@@ -2643,7 +2643,11 @@ impl SequenceRenderer {
             }
         }
         let place = arr.camera(me);
-        let tr = clip.transform_at(t);
+        let mut tr = clip.transform_at(t);
+        // (a raw take's camera is where the show had it: its place there isn't a move from the layout's)
+        if camera && clip.object.is_some() {
+            tr = crate::sequence::Transform { opacity: tr.opacity, ..Default::default() };
+        }
         let mut c = clip.clone();
         // its own moves and crop give way to the layout's
         c.keyframes.clear();
