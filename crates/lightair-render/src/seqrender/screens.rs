@@ -367,12 +367,20 @@ impl SequenceRenderer {
             .and_then(|m| m.screen.as_ref())
             .is_some_and(|s| s.framed() && s.backdrop.is_none());
         if see_through {
-            for p in rgba.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] > 0 && p[3] < 255) {
-                let a = p[3] as u32;
-                (0..3).for_each(|i| p[i] = (p[i] as u32 * 255 / a).min(255) as u8);
-            }
+            straight(&mut rgba);
         }
         Some((rgba, (texture.width(), texture.height()), self.hidden_areas(&clip, t)))
+    }
+
+    /// The frame at `t` as a picture of its own, at the sequence's size, see-through where nothing covers
+    /// it (RGBA, straight alpha). For a renderer made for it: it draws only such pictures from then on.
+    pub fn whole_still(&mut self, t: u64) -> Option<(Vec<u8>, (u32, u32))> {
+        let fps = self.fps;
+        self.export_begin(fps, true).ok()?;
+        let texture = self.export_frame(t);
+        let mut rgba = crate::compose::read_texture(&texture)?;
+        straight(&mut rgba);
+        Some((rgba, (texture.width(), texture.height())))
     }
 
     /// Where the pointer of the take `clip` shows is on the frame at `t` (shares of it).
@@ -554,5 +562,13 @@ pub(super) fn shrink_pics(pics: &mut [Pic], by: Shrunk, k: f32) {
         let at = by.point((p.center.0 / k, p.center.1 / k));
         p.center = (at.0 * k, at.1 * k);
         p.draw = (p.draw.0 * by.by, p.draw.1 * by.by);
+    }
+}
+
+/// Premultiplied pixels (RGBA) made straight.
+fn straight(rgba: &mut [u8]) {
+    for p in rgba.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] > 0 && p[3] < 255) {
+        let a = p[3] as u32;
+        (0..3).for_each(|i| p[i] = (p[i] as u32 * 255 / a).min(255) as u8);
     }
 }

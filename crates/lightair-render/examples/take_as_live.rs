@@ -172,6 +172,11 @@ fn main() {
     let (w, h) = (size.0 as usize, size.1 as usize);
     let mut p = Project::new("As live", size, 60);
     p.first_mut().add_parts(Media::studio_take_layout(folder), Some(0), None, None);
+    // (Face blur hides everything where no faces were looked for: it isn't what's compared)
+    let own = p.canvases.iter_mut().map(|c| &mut c.sequence).chain(p.compounds.iter_mut().map(|c| &mut c.sequence));
+    for c in own.flat_map(|s| &mut s.tracks).flat_map(|t| &mut t.clips) {
+        c.effects.retain(|e| e.kind != lightair_render::face_blur::KIND);
+    }
     if std::env::var_os("SWITCHES").is_some() {
         return switches(&p, &timeline, program, stills.map(Path::new));
     }

@@ -683,6 +683,9 @@ pub fn prepare_at(seq: SeqRef<'_>, t: u64) -> bool {
                     None => Some(c.source_held(t)),
                 };
                 let Some((m, ms)) = seq.media(c.media).zip(ms).filter(|(m, _)| of(m).is_none()) else { continue };
+                // (a raw take's, on air a little later than its file has it: the picture drawn)
+                let late = if c.object.is_some() && c.angle.is_none() { crate::take_screen::late(m, ms) } else { 0 };
+                let ms = ms.saturating_add_signed(-(late as i64));
                 match faces_at(m, ms) {
                     Some(f) => {
                         MOMENTS.lock().unwrap().insert((m.path.clone(), ms), f);
