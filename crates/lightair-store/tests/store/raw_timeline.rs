@@ -333,17 +333,22 @@ fn nothing_secret_of_a_shows_sources_is_in_what_the_take_keeps_of_it() {
 }
 
 #[test]
-#[ignore = "fails: timeline.json's switches keep a scene's name as it is (TimelineRecorder::note), where an object's has its addresses cut to where they go"]
-fn a_scenes_name_keeps_no_more_of_an_address_than_an_objects_does() {
+fn a_scenes_name_keeps_nothing_secret_and_an_ordinary_one_is_as_written() {
+    const ORDINARY: &str = "Q&A: Maya / Sam = 16:9";
     let dir = tempfile::tempdir().unwrap();
     let mut s = Show::new();
     let c = s.source("Red", "color_source_v3", json!({}));
-    let one = s.scene("One", &[("Red", c, FULL)]);
-    let two = s.scene("https://example.com/SECRET-scene", &[("Red", c, FULL)]);
-    s.ws.program = Some(one);
+    let names = ["Start", "https://example.com/SECRET-address", "Alerts token=SECRET-value", ORDINARY];
+    let scenes = names.map(|n| s.scene(n, &[("Red", c, FULL)]));
+    s.ws.program = Some(scenes[0]);
     let mut r = TimelineRecorder::start(&s.ws, dir.path());
-    s.ws.program = Some(two);
-    r.note(&s.ws, 500);
-    r.finish(1_000);
-    assert!(!written(dir.path()).contains("SECRET-scene"));
+    for (i, scene) in scenes.iter().enumerate().skip(1) {
+        s.ws.program = Some(*scene);
+        r.note(&s.ws, i as u64 * 500);
+    }
+    r.finish(3_000);
+    let t = Timeline::read(dir.path()).unwrap();
+    let kept: Vec<&str> = t.switches.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(kept, ["https://example.com", "Alerts token=", ORDINARY]);
+    assert!(!written(dir.path()).contains("SECRET-"));
 }

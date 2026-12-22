@@ -364,7 +364,6 @@ fn soloing_a_track_doesnt_take_the_cover_off_it() {
 }
 
 #[test]
-#[ignore = "fails: hiding the take's track drops its covers, and an edit of empty tracks alone then counts as the person taking them off (Project::keep_covered's rest() is the same): shown again, the cut shows"]
 fn a_takes_track_hidden_and_shown_again_is_still_covered_whatever_was_done_to_empty_tracks_between() {
     let (_t, mut p, clip) = two_cuts();
     let hide = |p: &mut Project, hidden: bool| {
@@ -376,6 +375,95 @@ fn a_takes_track_hidden_and_shown_again_is_still_covered_whatever_was_done_to_em
     edit(&mut p, |p| p.first_mut().tracks.insert(0, Track::empty(TrackKind::Video)));
     edit(&mut p, |p| hide(p, false));
     assert_eq!(leaks(&p, &CUTS), NONE);
+}
+
+#[test]
+fn hiding_the_covers_own_track_shows_the_cuts_and_showing_it_covers_them_again() {
+    let (_t, mut p, clip) = two_cuts();
+    let set = |p: &mut Project, hidden: bool| {
+        let track = p.canvases[0].sequence.tracks.iter().position(|t| t.clips.iter().any(|c| c.cover.is_some()));
+        p.first_mut().set_hidden(track.expect("the covers' track is still there"), hidden);
+    };
+    edit(&mut p, |p| set(p, true));
+    let bare = leaks(&p, &CUTS);
+    assert!(bare.len() >= 44, "both cuts show, all of them: {bare:?}");
+    // (while it's hidden, the take is moved: they still show)
+    edit(&mut p, |p| {
+        let mut s = p.first_mut();
+        let track = s.find(clip).unwrap().0;
+        assert!(s.move_clip(clip, track, 700));
+    });
+    assert!(leaks(&p, &CUTS).len() >= 44, "{:?}", leaks(&p, &CUTS));
+    edit(&mut p, |p| {
+        let mut s = p.first_mut();
+        let track = s.find(clip).unwrap().0;
+        assert!(s.move_clip(clip, track, 0));
+    });
+    edit(&mut p, |p| set(p, false));
+    assert_eq!(leaks(&p, &CUTS), NONE);
+}
+
+#[test]
+fn hiding_and_showing_the_covers_track_leaves_a_cut_the_person_uncovered_uncovered() {
+    let (_t, mut p, _) = two_cuts();
+    let first = cover_clips(&p)[0];
+    edit(&mut p, |p| p.first_mut().remove(first));
+    for hidden in [true, false] {
+        edit(&mut p, |p| {
+            let is_covers = |t: &Track| t.clips.iter().any(|c| c.cover.is_some());
+            let track = p.canvases[0].sequence.tracks.iter().position(is_covers).unwrap();
+            p.first_mut().set_hidden(track, hidden);
+        });
+    }
+    let bare = leaks(&p, &CUTS);
+    assert!(bare.len() >= 25 && bare.iter().all(|ms| (1_500..2_000).contains(ms)), "{bare:?}");
+}
+
+#[test]
+fn a_cover_faded_shrunk_or_moved_aside_in_the_frame_uncovers_nothing() {
+    type Change = fn(&mut lightair_render::sequence::Clip);
+    let ways: [(&str, Change); 4] = [
+        ("faded", |c| c.transform.opacity = 0.2),
+        ("fading in", |c| c.fade_in_ms = 400),
+        ("shrunk", |c| c.transform.scale = 0.3),
+        ("moved aside", |c| c.transform.x = 200.0),
+    ];
+    for (way, change) in ways {
+        let (_t, mut p, clip) = two_cuts();
+        let first = cover_clips(&p)[0];
+        edit(&mut p, |p| change(p.first_mut().clip_mut(first).unwrap()));
+        let s = p.first();
+        let still = covers::hidden(s, s.clip(clip).unwrap());
+        assert!(still.iter().any(|(a, b)| *a <= 1_500 && 2_000 <= *b), "{way}: {still:?}");
+        let Some(mut r) = renderer(s) else { return };
+        for at in [1_520, 1_750, 1_980] {
+            let f = r.frame(at);
+            for (x, y) in [(5, 5), (160, 90), (315, 175)] {
+                assert!(near(px(&f, 320, x, y), [0; 3], 2), "{way}, at {at} ({x}, {y}): {:?}", px(&f, 320, x, y));
+            }
+        }
+    }
+}
+
+#[test]
+fn trimming_everything_at_the_playhead_with_the_takes_track_locked_uncovers_nothing() {
+    for left in [true, false] {
+        let (_t, mut p, clip) = two_cuts();
+        edit(&mut p, |p| {
+            let s = p.first_mut();
+            let track = s.find(clip).unwrap().0;
+            s.seq.tracks[track].locked = true;
+        });
+        // (in the middle of the first cut: only its cover can be trimmed there)
+        edit(&mut p, |p| {
+            let mut s = p.first_mut();
+            let cut = if left { s.delete_left(1_750, &[]) } else { s.delete_right(1_750, &[]) };
+            assert_eq!(cut.len(), 1, "the cover");
+        });
+        let c = p.first().clip(clip).unwrap().clone();
+        assert_eq!((c.start_ms, c.end_ms()), (0, 4_000), "the take is as it was");
+        assert_eq!(leaks(&p, &CUTS), NONE, "trimmed {}", if left { "before it" } else { "after it" });
+    }
 }
 
 #[test]
