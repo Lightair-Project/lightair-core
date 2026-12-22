@@ -229,11 +229,17 @@ pub fn ship(args: &[String]) -> anyhow::Result<()> {
     }
 
     for app in chosen {
-        run(app.name, &mut xtask(&app.dir, &["core-unlink"]))?;
-        if pinned(app).as_deref() == Some(head.as_str()) {
+        // (the desktop is pinned while still linked: it may use what the commit it was pinned to doesn't have,
+        // and then nothing resolves there once the link is gone. The apps' pin runs their tests, so it comes after)
+        let behind = pinned(app).as_deref() != Some(head.as_str());
+        let steps: [&[&str]; 2] = [&["core-pin", &head], &["core-unlink"]];
+        let order = if app.name == "desktop" { [0, 1] } else { [1, 0] };
+        for args in order.map(|i| steps[i]).into_iter().filter(|a| behind || a[0] == "core-unlink") {
+            run(app.name, &mut xtask(&app.dir, args))?;
+        }
+        if !behind {
             eprintln!("[{}] already pinned to {short}", app.name);
         } else {
-            run(app.name, &mut xtask(&app.dir, &["core-pin", &head]))?;
             // the desktop's pin doesn't run its check; the apps' do
             if app.name == "desktop" {
                 run(app.name, &mut xtask(&app.dir, &["check"]))?;
