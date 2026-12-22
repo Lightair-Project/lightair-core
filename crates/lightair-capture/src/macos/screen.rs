@@ -22,7 +22,7 @@ use objc2_screen_capture_kit::{
 use parking_lot::Mutex;
 
 use super::{Clock, answer, error_text, frame_of};
-use crate::screen::{App, Config, Display, Shareable, Target, Window};
+use crate::screen::{App, Area, Config, Display, Shareable, Target, Window};
 use crate::{Error, Rect, VideoSink};
 
 // ------------------------------------------------------------------ Core Graphics
@@ -90,29 +90,38 @@ fn display_names() -> Vec<(u32, String)> {
     })
 }
 
-pub fn displays() -> Vec<Display> {
+/// The displays connected now.
+fn active_ids() -> Vec<u32> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
     if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
         return Vec::new();
     }
+    ids[..count as usize].to_vec()
+}
+
+/// A display's size in pixels at full resolution (`bounds`: its frame in points).
+fn pixel_size(id: u32, bounds: CGRect) -> (u32, u32) {
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(id);
+        if mode.is_null() {
+            return (bounds.size.width as u32, bounds.size.height as u32);
+        }
+        let size = (CGDisplayModeGetPixelWidth(mode) as u32, CGDisplayModeGetPixelHeight(mode) as u32);
+        CGDisplayModeRelease(mode);
+        size
+    }
+}
+
+pub fn displays() -> Vec<Display> {
     let main = unsafe { CGMainDisplayID() };
     let names = display_names();
-    ids[..count as usize]
-        .iter()
+    active_ids()
+        .into_iter()
         .enumerate()
-        .map(|(i, &id)| {
+        .map(|(i, id)| {
             let bounds = unsafe { CGDisplayBounds(id) };
-            let pixel_size = unsafe {
-                let mode = CGDisplayCopyDisplayMode(id);
-                if mode.is_null() {
-                    (bounds.size.width as u32, bounds.size.height as u32)
-                } else {
-                    let size = (CGDisplayModeGetPixelWidth(mode) as u32, CGDisplayModeGetPixelHeight(mode) as u32);
-                    CGDisplayModeRelease(mode);
-                    size
-                }
-            };
+            let pixel_size = pixel_size(id, bounds);
             let built_in = unsafe { CGDisplayIsBuiltin(id) } != 0;
             let name = names
                 .iter()
@@ -379,7 +388,7 @@ fn clutter(content: &SCShareableContent, bounds: CGRect, config: &Config) -> Vec
 fn filter(target: &Target, config: &Config) -> Result<Retained<SCContentFilter>, Error> {
     let exclude_own = config.exclude_own;
     match target {
-        Target::Display(wanted) => {
+        Target::Display(wanted) | Target::Area(Area { display: wanted, .. }) => {
             let hide = config.hide_icons || config.hide_menubar;
             let content = content(true, hide)?;
             let display = find_display(&content, wanted).ok_or_else(|| Error::NotFound(format!("display {wanted}")))?;
@@ -465,15 +474,17 @@ fn filter(target: &Target, config: &Config) -> Result<Retained<SCContentFilter>,
     }
 }
 
-/// The filter's content at full resolution, in pixels.
-/// (`crop`: the strip at the top left out, in points.)
-fn native_size(filter: &SCContentFilter, crop: f64) -> (u32, u32) {
-    let (rect, scale) = unsafe { (filter.contentRect(), filter.pointPixelScale() as f64) };
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    (
-        ((rect.size.width * scale).round() as u32).max(2),
-        (((rect.size.height - crop).max(0.0) * scale).round() as u32).max(2),
-    )
+/// Pixels to a point of what the filter captures.
+fn pixels_to_point(filter: &SCContentFilter) -> f64 {
+    let scale = unsafe { filter.pointPixelScale() } as f64;
+    if scale > 0.0 { scale } else { 1.0 }
+}
+
+/// The filter's content at full resolution, in pixels (`crop`: only that part of it, in points).
+fn native_size(filter: &SCContentFilter, crop: Option<CGRect>) -> (u32, u32) {
+    let size = crop.unwrap_or_else(|| unsafe { filter.contentRect() }).size;
+    let scale = pixels_to_point(filter);
+    (((size.width * scale).round() as u32).max(2), ((size.height * scale).round() as u32).max(2))
 }
 
 /// The display a `Display` target names, as its id (empty: the main display).
@@ -484,12 +495,12 @@ fn display_id(wanted: &str) -> Option<u32> {
     if let Ok(id) = wanted.parse::<u32>() {
         return Some(id);
     }
-    let mut ids = [0u32; 32];
-    let mut count = 0u32;
-    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
-        return None;
-    }
-    ids[..count as usize].iter().copied().find(|&id| display_uuid(id).eq_ignore_ascii_case(wanted))
+    active_ids().into_iter().find(|&id| display_uuid(id).eq_ignore_ascii_case(wanted))
+}
+
+/// [`display_id`] of a display that's connected.
+fn active_display(wanted: &str) -> Option<u32> {
+    display_id(wanted).filter(|id| active_ids().contains(id))
 }
 
 /// The height in points of the notch's strip on a display (its safe area's top inset): 0
@@ -517,22 +528,67 @@ pub fn notch(wanted: &str) -> f64 {
     })
 }
 
-/// A display capture's crop below its notch, when asked for and the display has one: the part
-/// of the display to take, in points.
-fn notch_crop(target: &Target, config: &Config, filter: &SCContentFilter) -> Option<CGRect> {
-    let Target::Display(wanted) = target else { return None };
-    if !config.hide_notch {
-        return None;
-    }
-    let strip = notch(wanted);
-    if strip <= 0.0 {
-        return None;
-    }
+fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
+    CGRect { origin: objc2_core_foundation::CGPoint { x, y }, size: objc2_core_foundation::CGSize { width, height } }
+}
+
+/// The part of a display to take, in points: an area, or what's below the notch when that's asked
+/// for and the display has one. `None`: all of the target.
+fn crop_of(target: &Target, config: &Config, filter: &SCContentFilter) -> Result<Option<CGRect>, Error> {
     let size = unsafe { filter.contentRect() }.size;
-    Some(CGRect {
-        origin: objc2_core_foundation::CGPoint { x: 0.0, y: strip },
-        size: objc2_core_foundation::CGSize { width: size.width, height: (size.height - strip).max(2.0) },
-    })
+    match target {
+        Target::Area(area) => {
+            let scale = pixels_to_point(filter);
+            let bounds = ((size.width * scale).round() as u32, (size.height * scale).round() as u32);
+            let (l, t, r, b) = area
+                .within(bounds, scale.round() as u32)
+                .ok_or_else(|| Error::NotFound(format!("that part of display {}", area.display)))?;
+            let points = |v: u32| v as f64 / scale;
+            Ok(Some(rect(points(l), points(t), points(r - l), points(b - t))))
+        }
+        Target::Display(wanted) if config.hide_notch => {
+            let strip = notch(wanted);
+            Ok((strip > 0.0).then(|| rect(0.0, strip, size.width, (size.height - strip).max(2.0))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// A window's frame on the desktop now, in points; `None` when it's gone.
+fn window_frame(id: u32) -> Option<CGRect> {
+    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds};
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id)?;
+    // (a CFArray of CFDictionaries is an NSArray of NSDictionaries, toll-free)
+    let list: &NSArray<NSDictionary<AnyObject, AnyObject>> =
+        unsafe { &*(CFRetained::as_ptr(&list).as_ptr() as *const _) };
+    let info = list.firstObject()?;
+    let key: &objc2_foundation::NSString = unsafe { &*(kCGWindowBounds as *const _ as *const _) };
+    let bounds = info.objectForKey(key)?;
+    let mut r = CGRect::default();
+    let dict = Retained::as_ptr(&bounds) as *const c_void;
+    unsafe { CGRectMakeWithDictionaryRepresentation(dict, &mut r) }.then_some(r)
+}
+
+pub fn place(target: &Target) -> Option<Rect> {
+    let of = |r: CGRect| Rect { x: r.origin.x, y: r.origin.y, width: r.size.width, height: r.size.height };
+    match target {
+        Target::Display(wanted) => active_display(wanted).map(|id| of(unsafe { CGDisplayBounds(id) })),
+        Target::Window(id) => objc2::rc::autoreleasepool(|_| window_frame(*id)).map(of),
+        Target::Area(area) => {
+            let id = active_display(&area.display)?;
+            let bounds = unsafe { CGDisplayBounds(id) };
+            let pixels = pixel_size(id, bounds);
+            let scale = pixels.0 as f64 / bounds.size.width.max(1.0);
+            let (l, t, r, b) = area.within(pixels, scale.round() as u32)?;
+            Some(Rect {
+                x: bounds.origin.x + l as f64 / scale,
+                y: bounds.origin.y + t as f64 / scale,
+                width: (r - l) as f64 / scale,
+                height: (b - t) as f64 / scale,
+            })
+        }
+        Target::App { .. } => None,
+    }
 }
 
 fn configuration(config: &Config, size: (u32, u32), crop: Option<CGRect>) -> Retained<SCStreamConfiguration> {
@@ -585,7 +641,7 @@ pub struct Stream {
     _queue: DispatchRetained<DispatchQueue>,
     /// The size asked for (when the config gives none, the target's own when started).
     size: (u32, u32),
-    /// The part of a display taken (below its notch), in points.
+    /// The part of a display taken (an area, or what's below its notch), in points.
     crop: Option<CGRect>,
 }
 
@@ -612,8 +668,8 @@ fn completion(what: &str, call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSErro
 impl Stream {
     pub fn start(target: &Target, config: &Config, sink: Box<dyn VideoSink>) -> Result<Stream, Error> {
         let filter = filter(target, config)?;
-        let crop = notch_crop(target, config, &filter);
-        let size = config.size.unwrap_or_else(|| native_size(&filter, crop.map_or(0.0, |c| c.origin.y)));
+        let crop = crop_of(target, config, &filter)?;
+        let size = config.size.unwrap_or_else(|| native_size(&filter, crop));
         let configuration = configuration(config, size, crop);
         let output = Output::new(sink);
         let stream = unsafe {

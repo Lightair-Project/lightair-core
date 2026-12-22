@@ -20,6 +20,10 @@ pub mod screen {
         0.0
     }
 
+    pub fn place(_: &Target) -> Option<crate::Rect> {
+        None
+    }
+
     pub fn shareable() -> Result<Shareable, Error> {
         Err(super::unsupported())
     }

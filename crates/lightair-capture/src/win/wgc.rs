@@ -36,6 +36,8 @@ struct State {
     device: IDirect3DDevice,
     publisher: Mutex<Publisher>,
     config: Mutex<Config>,
+    /// Only this part of the display (its own pixels): the rest is never copied out of the pool.
+    part: Option<RECT>,
     /// The frame pool's texture size now (it follows the window's).
     pool_size: Mutex<SizeInt32>,
     pixel: DirectXPixelFormat,
@@ -74,13 +76,19 @@ fn ask_borderless() {
 }
 
 impl Capture {
-    pub fn monitor(monitor: &Monitor, config: &Config, deliver: Arc<dyn Deliver>) -> Result<Capture, Error> {
+    /// `part`: only that much of the display, in its own pixels.
+    pub fn monitor(
+        monitor: &Monitor,
+        part: Option<RECT>,
+        config: &Config,
+        deliver: Arc<dyn Deliver>,
+    ) -> Result<Capture, Error> {
         com();
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| fail("opening Windows Graphics Capture", e))?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }
             .map_err(|e| fail(&format!("capturing {}", monitor.display.name), e))?;
-        Capture::start(item, false, config, deliver)
+        Capture::start(item, false, part, config, deliver)
     }
 
     pub fn window(window: HWND, config: &Config, deliver: Arc<dyn Deliver>) -> Result<Capture, Error> {
@@ -97,12 +105,13 @@ impl Capture {
                 Error::NotFound(format!("window {:?}", window.0))
             }
         })?;
-        Capture::start(item, true, config, deliver)
+        Capture::start(item, true, None, config, deliver)
     }
 
     fn start(
         item: GraphicsCaptureItem,
         window: bool,
+        part: Option<RECT>,
         config: &Config,
         deliver: Arc<dyn Deliver>,
     ) -> Result<Capture, Error> {
@@ -143,9 +152,13 @@ impl Capture {
             device,
             publisher: Mutex::new(Publisher::new(gpu, config.queue_depth)),
             config: Mutex::new(config.clone()),
+            part,
             pool_size: Mutex::new(size),
             pixel,
-            size: Mutex::new((size.Width as u32, size.Height as u32)),
+            size: Mutex::new(match part {
+                Some(p) => ((p.right - p.left) as u32, (p.bottom - p.top) as u32),
+                None => (size.Width as u32, size.Height as u32),
+            }),
             last_ns: AtomicI64::new(0),
         });
         let on_frame = state.clone();
@@ -220,12 +233,13 @@ impl State {
             let _ = frame.Close();
             return;
         };
-        let region = (content.Width > 0 && content.Height > 0).then_some(RECT {
+        let whole = (content.Width > 0 && content.Height > 0).then_some(RECT {
             left: 0,
             top: 0,
             right: content.Width,
             bottom: content.Height,
         });
+        let region = self.part.or(whole);
         let out = Out { size: config.size, format: config.format };
         let published = self.publisher.lock().publish(&texture, 0, region, &out);
         drop(texture);

@@ -20,13 +20,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PCWSTR};
 
 use super::{Deliver, Sink, duplication, exe_of, from_wide, same_exe, stem, wgc};
-use crate::screen::{App, Backend, Config, Display, Shareable, Target, Window};
-use crate::{Error, VideoSink};
+use crate::screen::{App, Area, Backend, Config, Display, Shareable, Target, Window};
+use crate::{Error, Rect, VideoSink};
 
 /// Windows lets every desktop app capture the screen: whether Windows Graphics Capture is there
 /// (Windows 10 1903 and later) says whether captures work as they should.
@@ -289,6 +289,39 @@ pub(crate) fn main_window_of(exe: &str) -> Option<Listed> {
         .max_by_key(|l| l.window.size.0 as u64 * l.window.size.1 as u64)
 }
 
+/// The part of the monitor an area takes, in the monitor's own pixels.
+pub(crate) fn area_of(area: &Area, monitor: &Monitor) -> Option<RECT> {
+    let (l, t, r, b) = area.within(monitor.display.pixel_size, 1)?;
+    Some(RECT { left: l as i32, top: t as i32, right: r as i32, bottom: b as i32 })
+}
+
+pub fn place(target: &Target) -> Option<Rect> {
+    let of = |r: RECT| Rect {
+        x: r.left as f64,
+        y: r.top as f64,
+        width: (r.right - r.left) as f64,
+        height: (r.bottom - r.top) as f64,
+    };
+    match target {
+        Target::Display(wanted) => find_monitor(wanted).map(|m| of(m.rect)),
+        Target::Window(id) => {
+            let window = hwnd(*id);
+            unsafe { IsWindow(Some(window)) }.as_bool().then(|| frame_of(window)).flatten().map(of)
+        }
+        Target::Area(area) => {
+            let monitor = find_monitor(&area.display)?;
+            let r = area_of(area, &monitor)?;
+            Some(of(RECT {
+                left: monitor.rect.left + r.left,
+                top: monitor.rect.top + r.top,
+                right: monitor.rect.left + r.right,
+                bottom: monitor.rect.top + r.bottom,
+            }))
+        }
+        Target::App { .. } => None,
+    }
+}
+
 /// (Windows has no notch.)
 pub fn notch(_: &str) -> f64 {
     0.0
@@ -322,18 +355,13 @@ impl Stream {
         match target {
             Target::Display(wanted) => {
                 let monitor = find_monitor(wanted).ok_or_else(|| Error::NotFound(format!("display {wanted}")))?;
-                let graphics = || wgc::Capture::monitor(&monitor, config, sink.clone()).map(Stream::Graphics);
-                let duplication =
-                    || duplication::Capture::start(&monitor, None, config, sink.clone()).map(Stream::Duplication);
-                match config.backend {
-                    Backend::Graphics => graphics(),
-                    Backend::Duplication => duplication(),
-                    Backend::Auto if access() => graphics().or_else(|e| {
-                        tracing::info!("capture: Windows Graphics Capture of {wanted}: {e}; duplicating instead");
-                        duplication()
-                    }),
-                    Backend::Auto => duplication(),
-                }
+                Stream::display(&monitor, None, config, sink)
+            }
+            Target::Area(area) => {
+                let missing = |what: &str| Error::NotFound(format!("{what} {}", area.display));
+                let monitor = find_monitor(&area.display).ok_or_else(|| missing("display"))?;
+                let part = area_of(area, &monitor).ok_or_else(|| missing("that part of display"))?;
+                Stream::display(&monitor, Some(part), config, sink)
             }
             Target::Window(id) => wgc::Capture::window(hwnd(*id), config, sink).map(Stream::Graphics),
             Target::App { bundle, .. } => {
@@ -341,6 +369,34 @@ impl Stream {
                 let main = main_window_of(bundle).ok_or_else(|| Error::NotFound(format!("a window of {bundle}")))?;
                 wgc::Capture::window(main.hwnd, config, sink).map(Stream::Graphics)
             }
+        }
+    }
+
+    /// A display, or only `part` of it (its own pixels), through what `config` asks for.
+    fn display(
+        monitor: &Monitor,
+        part: Option<RECT>,
+        config: &Config,
+        sink: Arc<dyn Deliver>,
+    ) -> Result<Stream, Error> {
+        let graphics = || wgc::Capture::monitor(monitor, part, config, sink.clone()).map(Stream::Graphics);
+        // (duplication crops in the desktop's pixels)
+        let crop = part.map(|p| RECT {
+            left: monitor.rect.left + p.left,
+            top: monitor.rect.top + p.top,
+            right: monitor.rect.left + p.right,
+            bottom: monitor.rect.top + p.bottom,
+        });
+        let duplication = || duplication::Capture::start(monitor, crop, config, sink.clone()).map(Stream::Duplication);
+        match config.backend {
+            Backend::Graphics => graphics(),
+            Backend::Duplication => duplication(),
+            Backend::Auto if access() => graphics().or_else(|e| {
+                let name = &monitor.display.name;
+                tracing::info!("capture: Windows Graphics Capture of {name}: {e}; duplicating instead");
+                duplication()
+            }),
+            Backend::Auto => duplication(),
         }
     }
 

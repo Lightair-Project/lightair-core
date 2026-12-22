@@ -8,7 +8,7 @@
 //! what it captures every frame, so a host keeps one running only while the capture is shown
 //! (on air, in a preview, in a thumbnail) and drops it shortly after nothing does.
 
-use crate::{Error, PixelFormat, VideoSink};
+use crate::{Error, PixelFormat, Rect, VideoSink};
 
 #[cfg(target_os = "macos")]
 use crate::macos::screen as imp;
@@ -98,6 +98,14 @@ pub fn shareable() -> Result<Shareable, Error> {
     imp::shareable()
 }
 
+/// Where `target` is on the desktop now, in the space the pointer's position is in (macOS: points,
+/// Windows: pixels; the main display's corner at 0,0): a window follows as it's moved and resized.
+/// `None` once it's gone (the window closed, the display unplugged), and for an app. Cheap, and
+/// asks for nothing: fine to call many times a second.
+pub fn place(target: &Target) -> Option<Rect> {
+    imp::place(target)
+}
+
 /// What to capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -109,6 +117,39 @@ pub enum Target {
     /// Every window of one app (by bundle id), on the display that holds most of them (or the
     /// one given), as they're arranged there.
     App { bundle: String, display: Option<String> },
+    /// A part of a display, cropped as it's captured: nothing outside it is ever in a picture.
+    Area(Area),
+}
+
+/// A part of a display, in the display's own pixels ([`Display::pixel_size`], its top-left
+/// corner at 0,0). What's captured is never more than this: its edges are moved in to whole
+/// points (macOS) and to even sides, and to the display's own edges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Area {
+    /// The display, as in [`Target::Display`].
+    pub display: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Area {
+    /// The area's edges (left, top, right, bottom) within a display of `bounds` pixels, each side
+    /// a whole number of `step`s from the display's corner and an even number of pixels long;
+    /// `None` when nothing's left.
+    pub(crate) fn within(&self, bounds: (u32, u32), step: u32) -> Option<(u32, u32, u32, u32)> {
+        let step = step.max(1);
+        let side = |from: u32, len: u32, most: u32| {
+            let a = from.div_ceil(step) * step;
+            let b = from.saturating_add(len).min(most) / step * step;
+            let long = b.checked_sub(a)? / 2 * 2;
+            (long >= 2).then_some((a, a + long))
+        };
+        let (l, r) = side(self.x, self.width, bounds.0)?;
+        let (t, b) = side(self.y, self.height, bounds.1)?;
+        Some((l, t, r, b))
+    }
 }
 
 /// How to capture.
