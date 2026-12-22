@@ -391,7 +391,9 @@ fn filter(target: &Target, config: &Config) -> Result<Retained<SCContentFilter>,
     match target {
         Target::Display(wanted) | Target::Area(Area { display: wanted, .. }) => {
             let hide = config.hide_icons || config.hide_menubar;
-            let content = content(true, hide)?;
+            // (apps with no window on screen too: Lightair's own is left out though it only opens one
+            // later, as over a recording begun from the menu bar)
+            let content = content(hide || !exclude_own, hide)?;
             let display = find_display(&content, wanted).ok_or_else(|| Error::NotFound(format!("display {wanted}")))?;
             if hide {
                 // (windows can't be left out beside an app: Lightair's own go in the same list)
@@ -406,6 +408,9 @@ fn filter(target: &Target, config: &Config) -> Result<Retained<SCContentFilter>,
             } else {
                 Vec::new()
             };
+            if exclude_own && own.is_empty() {
+                tracing::warn!("capture: Lightair has no window yet, so none it opens can be left out");
+            }
             let own = NSArray::from_retained_slice(&own);
             let none = NSArray::<SCWindow>::new();
             Ok(unsafe {
