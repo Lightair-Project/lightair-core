@@ -45,6 +45,11 @@ impl Images {
         self.inner.ready.lock().push(Box::new(f));
     }
 
+    /// The picture's file if it's here (nothing is fetched).
+    pub fn have(&self, url: &str) -> Option<PathBuf> {
+        self.on_disk(url)
+    }
+
     /// The picture's file if it's here; otherwise starts fetching it and says `None` for now.
     pub fn get(&self, url: &str) -> Option<PathBuf> {
         if url.is_empty() {

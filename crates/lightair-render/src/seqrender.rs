@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use lightair_model::Id;
 
-use crate::compose::{Compositor, Layer, Pixels, fit};
+use crate::compose::{Compositor, Layer, Pixels, Unpremultiply, fit};
 use crate::edit::{Edit, Look};
 use crate::export::{Renderer, Source};
 use crate::media::{self, MediaError, Picture, Stream};
@@ -89,7 +89,7 @@ struct Pic {
     /// A camera's person matte (by its id there) and its background effect.
     matte: Option<(u64, crate::cam_background::Look)>,
     /// A picture that comes premultiplied, drawn as pictures are (a compound's frame).
-    unpremultiply: bool,
+    unpremultiply: Unpremultiply,
     /// Mixed with what's under it in linear light (a film dissolve).
     linear: bool,
     /// Its 3D tilt (degrees).
@@ -996,7 +996,7 @@ impl SequenceRenderer {
             key: None,
             mask: None,
             matte: None,
-            unpremultiply: false,
+            unpremultiply: Unpremultiply::No,
             linear: false,
             tilt: (0.0, 0.0),
             adjust: false,
@@ -1222,7 +1222,7 @@ impl SequenceRenderer {
             key: None,
             mask: None,
             matte: None,
-            unpremultiply: false,
+            unpremultiply: Unpremultiply::No,
             linear: false,
             tilt: (0.0, 0.0),
             adjust: false,
@@ -1289,7 +1289,7 @@ impl SequenceRenderer {
                     key: None,
                     mask: None,
                     matte: None,
-                    unpremultiply: false,
+                    unpremultiply: Unpremultiply::No,
                     linear: false,
                     tilt: (0.0, 0.0),
                     adjust: false,
@@ -1379,7 +1379,7 @@ impl SequenceRenderer {
             key: None,
             mask: None,
             matte: None,
-            unpremultiply: true,
+            unpremultiply: Unpremultiply::Encoded,
             linear: false,
             tilt: (0.0, 0.0),
             adjust: true,
@@ -1467,7 +1467,7 @@ impl SequenceRenderer {
                 key: None,
                 mask: None,
                 matte: None,
-                unpremultiply: false,
+                unpremultiply: Unpremultiply::No,
                 linear: false,
                 tilt: (0.0, 0.0),
                 adjust: false,
@@ -1539,7 +1539,7 @@ impl SequenceRenderer {
             key: None,
             mask: None,
             matte: None,
-            unpremultiply: true,
+            unpremultiply: Unpremultiply::Encoded,
             linear: false,
             tilt: (0.0, 0.0),
             adjust: true,
@@ -1592,7 +1592,7 @@ impl SequenceRenderer {
             key: None,
             mask: None,
             matte: None,
-            unpremultiply: false,
+            unpremultiply: Unpremultiply::No,
             linear: false,
             tilt: (0.0, 0.0),
             adjust: false,
@@ -1869,7 +1869,7 @@ impl SequenceRenderer {
                             key: None,
                             mask: None,
                             matte: None,
-                            unpremultiply: false,
+                            unpremultiply: Unpremultiply::No,
                             linear: false,
                             tilt,
                             adjust: false,
@@ -1918,7 +1918,7 @@ impl SequenceRenderer {
                             key: None,
                             mask: None,
                             matte: None,
-                            unpremultiply: false,
+                            unpremultiply: Unpremultiply::No,
                             linear: false,
                             tilt,
                             adjust: false,
@@ -2017,8 +2017,16 @@ impl SequenceRenderer {
             key: self.viewed_key(clip.key_at(t)),
             mask,
             matte,
-            unpremultiply: clip.compound.is_some(),
-            linear: sh.linear,
+            unpremultiply: if clip.compound.is_some() {
+                Unpremultiply::Encoded
+            } else if media.as_ref().is_some_and(|m| m.premultiplied()) {
+                Unpremultiply::Light
+            } else {
+                Unpremultiply::No
+            },
+            // (what a raw take has see-through is laid over the rest as it was on air)
+            linear: sh.linear
+                || (sh.blend.is_none() && clip.blend.is_normal() && media.as_ref().is_some_and(|m| m.laid_as_light())),
             tilt,
             adjust: false,
             curves: self.curves_of(grade.as_ref()),
@@ -2238,7 +2246,7 @@ impl SequenceRenderer {
             mask,
             matte: None,
             // what's under it comes premultiplied
-            unpremultiply: true,
+            unpremultiply: Unpremultiply::Encoded,
             linear: false,
             tilt: (0.0, 0.0),
             adjust: true,
@@ -2785,7 +2793,7 @@ impl SequenceRenderer {
                             p.picture = Picture::Rgba(m.frame(k));
                             p.size = m.size();
                             p.premultiplied = false;
-                            p.unpremultiply = false;
+                            p.unpremultiply = Unpremultiply::No;
                             p.uv = (0.0, 0.0, 1.0, 1.0);
                             p.turn = 0.0;
                             pics.push(p);

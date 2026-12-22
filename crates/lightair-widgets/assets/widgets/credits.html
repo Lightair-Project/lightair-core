@@ -18,7 +18,7 @@
     var n = e.user ? e.user.display_name : '';
     if (n && people[k].indexOf(n) < 0) people[k].push(n);
   }
-  function roll() {
+  function roll(since) {
     var f = lightair.fields, r = document.documentElement.style, el = document.getElementById('roll');
     // the placeholder: sample names beside the real ones
     var names = {};
@@ -38,12 +38,13 @@
     el.innerHTML = html;
     el.getAnimations().forEach(function (a) { a.cancel(); });
     var height = el.offsetHeight + window.innerHeight;
-    el.animate([{ transform: 'translateY(0)' }, { transform: 'translateY(-' + height + 'px)' }], { duration: height / (+f.speed || 60) * 1000, iterations: f.loop ? Infinity : 1 });
+    var up = el.animate([{ transform: 'translateY(0)' }, { transform: 'translateY(-' + height + 'px)' }], { duration: height / (+f.speed || 60) * 1000, iterations: f.loop ? Infinity : 1 });
+    if (since) up.currentTime = since;
   }
-  lightair.on('load', function () { lightair.recents.forEach(add); roll(); });
+  lightair.on('load', function () { lightair.recents.forEach(add); roll(lightair.since); });
   lightair.on('event', add);
-  lightair.on('fields', roll);
-  lightair.on('placeholder', roll);
+  lightair.on('fields', function () { roll(); });
+  lightair.on('placeholder', function () { roll(); });
   lightair.on('button', function (b) { if (b === 'restart') roll(); });
 </script>
 </body></html>

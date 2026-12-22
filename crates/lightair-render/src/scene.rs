@@ -21,7 +21,7 @@ use lightair_model::{
 };
 use serde_json::{Map, Value};
 
-use crate::compose::{Compositor, Cut, Layer, Pixels};
+use crate::compose::{Compositor, Cut, Layer, Pixels, Unpremultiply};
 use crate::media::Picture;
 use crate::sequence::{ClipEffect, Filter};
 
@@ -341,7 +341,7 @@ impl SceneRenderer {
                 rotation: 0.0,
                 opacity: o.opacity.clamp(0.0, 1.0),
                 premultiplied: false,
-                unpremultiply: false,
+                unpremultiply: Default::default(),
                 linear: false,
                 filter: Filter::default(),
                 masks: &[],
@@ -431,7 +431,7 @@ impl SceneRenderer {
                 // drawn, so it goes through what every picture layer gets: its shape, filter, the
                 // box a covering picture is cut to, a tilt's edges and a wipe
                 premultiplied: false,
-                unpremultiply: d.shot.premultiplied,
+                unpremultiply: if d.shot.premultiplied { Unpremultiply::Encoded } else { Unpremultiply::No },
                 linear: false,
                 filter: d.filter,
                 masks: &[],
@@ -682,7 +682,7 @@ fn side_layer<'a>(
         opacity: side.opacity.clamp(0.0, 1.0),
         premultiplied: false,
         // (a frame drawn by the compositor: premultiplied)
-        unpremultiply: true,
+        unpremultiply: Unpremultiply::Encoded,
         linear: false,
         filter: Filter {
             blur: side.blur.clamp(0.0, 1.0),

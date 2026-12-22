@@ -322,6 +322,29 @@ pub fn queues_alerts(kind: &str) -> bool {
     kind == "alert-box"
 }
 
+/// The live data (`lightair.data`) a built-in widget's page reads.
+pub fn data_read(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "captions" => &["captions"],
+        "featured" => &["featured"],
+        "heart-rate" => &["heart_rate"],
+        "input-overlay" => &["input"],
+        "leaderboard" => &["leaderboard"],
+        "now-playing" => &["now_playing"],
+        "visualiser" => &["spectrum"],
+        "wheel" => &["giveaway"],
+        _ => &[],
+    })
+}
+
+/// Whether a built-in widget shows events themselves (the others show totals, storage or data).
+pub fn events_read(kind: &str) -> bool {
+    matches!(
+        kind,
+        "alert-box" | "chat-box" | "event-list" | "credits" | "emote-wall" | "emote-combo" | "poll" | "prediction"
+    )
+}
+
 fn now_ms() -> i64 {
     lightair_live::event::now_ms()
 }

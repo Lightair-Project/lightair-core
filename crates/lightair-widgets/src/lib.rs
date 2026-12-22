@@ -14,6 +14,7 @@ pub mod page;
 mod server;
 pub mod session;
 mod store;
+pub mod take;
 pub mod test_events;
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,10 @@ pub struct FolderManifest {
     pub size: Option<(u32, u32)>,
     #[serde(default)]
     pub skin: Option<String>,
+    /// `"network": "none"`: everything it shows reaches it through Lightair's bridge
+    /// ([`take::DECLARATION`]).
+    #[serde(default)]
+    pub network: Value,
 }
 
 impl FolderManifest {
@@ -128,7 +133,9 @@ pub fn customize(kind: &str) -> Option<Custom> {
         .and_then(|i| page[i..].find('>').map(|j| i + j + 1))
         .map(|start| page[start..page.rfind("</body>").unwrap_or(page.len())].to_string())
         .unwrap_or_default();
-    Some(Custom { html: dedent(&body), css: dedent(&css), js: dedent(&js), fields: b.fields.to_string(), folder: None })
+    let note = "<!-- Everything this widget shows comes from Lightair, so its page has no network and raw recordings keep it as\n     data. Take the next line out to load things from the internet; it's then recorded as a picture. -->";
+    let html = format!("{note}\n{}\n{}", take::DECLARATION, dedent(&body));
+    Some(Custom { html, css: dedent(&css), js: dedent(&js), fields: b.fields.to_string(), folder: None })
 }
 
 /// Takes every `<tag …>…</tag>` out of `page`, giving back what each held (a script that loads
@@ -229,6 +236,21 @@ pub fn resolve(url: &str, port: u16) -> String {
     }
 }
 
+/// [`resolve`], as Lightair's own page of the widget (the one on air, which raw takes keep the
+/// messages of; a browser or another program opening the same address isn't).
+pub fn resolve_own(url: &str, port: u16) -> String {
+    let out = resolve(url, port);
+    if url.starts_with(SCHEME) { format!("{out}&own=1") } else { out }
+}
+
+/// `c` with its manifest's `"network": "none"` written into its page, where it's kept.
+fn declared(mut c: Custom, manifest: &FolderManifest) -> Custom {
+    if manifest.network == "none" && !take::declares(&c.html) {
+        c.html = format!("{}\n{}", take::DECLARATION, c.html);
+    }
+    c
+}
+
 /// A widget from a folder, or a `.lwidget` (or `.zip`) package of the same files.
 pub fn import(path: &std::path::Path) -> Result<Custom, String> {
     if path.is_dir() {
@@ -237,6 +259,7 @@ pub fn import(path: &std::path::Path) -> Result<Custom, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|_| "that isn't a .lwidget (zip) package".to_string())?;
     let mut c = Custom::empty();
+    let mut manifest = FolderManifest::default();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
         let name = f.name().map_err(|e| e.to_string())?.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
@@ -252,12 +275,14 @@ pub fn import(path: &std::path::Path) -> Result<Custom, String> {
             c.js = text;
         } else if name.contains("field") && name.ends_with(".json") {
             c.fields = text;
+        } else if name == "manifest.json" {
+            manifest = serde_json::from_str(&text).unwrap_or_default();
         }
     }
     if c.html.is_empty() && c.js.is_empty() {
         return Err("no HTML or JS in that package".into());
     }
-    Ok(c)
+    Ok(declared(c, &manifest))
 }
 
 /// Writes `c` as a `.lwidget` package (its manifest names it `name`, `size`).
@@ -265,8 +290,11 @@ pub fn export(c: &Custom, name: &str, size: (u32, u32), path: &std::path::Path) 
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    let manifest =
+    let mut manifest =
         serde_json::json!({"name": name, "version": "1.0.0", "size": [size.0, size.1], "format": "lightair-widget/1"});
+    if take::declares(&c.html) {
+        manifest["network"] = "none".into();
+    }
     for (file, text) in [
         ("manifest.json", serde_json::to_string_pretty(&manifest).unwrap_or_default()),
         ("index.html", c.html.clone()),
@@ -303,7 +331,7 @@ pub fn import_folder(dir: &std::path::Path) -> Result<Custom, String> {
     if c.html.is_empty() && c.js.is_empty() {
         return Err("no HTML or JS file there".into());
     }
-    Ok(c)
+    Ok(declared(c, &FolderManifest::read(dir)))
 }
 
 #[cfg(test)]

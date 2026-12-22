@@ -43,7 +43,7 @@ fn layer(rgba: &[u8], size: (u32, u32), at: (f32, f32), draw: (f32, f32)) -> Lay
         key: None,
         mask: None,
         cam_bg: None,
-        unpremultiply: false,
+        unpremultiply: Default::default(),
         linear: false,
         grade: None,
         curves: None,

@@ -45,7 +45,7 @@ struct U {
     // spill; luma: low, high, softness
     key_a: vec4<f32>,
     key_b: vec4<f32>,
-    // x: the picture comes premultiplied; yz: its size in pixels (what a cut-out is measured
+    // x: the picture comes premultiplied (1 as encoded, 2 as light); yz: its size in pixels (what a cut-out is measured
     // in, whatever the texture's own size)
     spare: vec4<f32>,
     // the grade's wheels (each channel's amount) and x: graded, y: through curves
@@ -472,8 +472,11 @@ fn fs(v: V) -> @location(0) vec4<f32> {
             }
             c = sum / 13.0;
         }
-        // a premultiplied picture (another compositor's frame) made straight
-        if (u.spare.x > 0.5 && c.a > 0.0) {
+        // a premultiplied picture (another compositor's frame) made straight: 1 multiplied as
+        // encoded, 2 as light, then encoded (Live's own frames)
+        if (u.spare.x > 1.5 && c.a > 0.0) {
+            c = vec4(to_srgb(clamp(to_linear(c.rgb) / c.a, vec3(0.0), vec3(1.0))), c.a);
+        } else if (u.spare.x > 0.5 && c.a > 0.0) {
             c = vec4(c.rgb / c.a, c.a);
         }
         if (u.view.x < 2.5) {
@@ -655,6 +658,19 @@ pub enum Pixels<'a> {
 /// A layer's centre, drawn size and turn (degrees), as a motion-blur sample puts them.
 pub type Place = ((f32, f32), (f32, f32), f32);
 
+/// How a layer's picture is made straight before it's drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Unpremultiply {
+    /// It is already.
+    #[default]
+    No,
+    /// Its colours come times their opacity, as encoded.
+    Encoded,
+    /// Its colours were multiplied as light, then encoded (Live's compositor's own pictures, as
+    /// a raw take records what's see-through).
+    Light,
+}
+
 pub struct Layer<'a> {
     pub pixels: Pixels<'a>,
     pub size: (u32, u32),
@@ -700,7 +716,7 @@ pub struct Layer<'a> {
     pub cam_bg: Option<(&'a crate::mask::MaskImage, &'a crate::cam_background::Look)>,
     /// The picture comes premultiplied (a frame drawn by another compositor) and is drawn as a
     /// picture (filter, key, masks).
-    pub unpremultiply: bool,
+    pub unpremultiply: Unpremultiply,
     /// Mixed with what's under it in linear light, as light adds (a film dissolve), in a
     /// compositor that otherwise mixes sRGB-encoded colours.
     pub linear: bool,
@@ -1881,7 +1897,11 @@ impl Compositor {
                         if l.linear { LINEAR_MIX } else { l.blend.index() as f32 },
                         if l.mask.is_some() { 1.0 } else { 0.0 },
                     ]);
-                    u[76] = if l.unpremultiply { 1.0 } else { 0.0 };
+                    u[76] = match l.unpremultiply {
+                        Unpremultiply::No => 0.0,
+                        Unpremultiply::Encoded => 1.0,
+                        Unpremultiply::Light => 2.0,
+                    };
                     u[77..79].copy_from_slice(&[l.size.0 as f32, l.size.1 as f32]);
                     if let Some(g) = l.grade.filter(|_| !l.premultiplied) {
                         u[80..83].copy_from_slice(&g.lift.channels());

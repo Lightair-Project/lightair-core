@@ -59,6 +59,9 @@ pub enum What {
     /// Text with its whole look: the text source's settings as Live has them (its words, font,
     /// size, colours, alignment, outline, box, width), for the Editor to draw it alike.
     StyledText { settings: serde_json::Value },
+    /// A widget kept as data (lightair-widgets' `take`): its folder in the take, whose page the
+    /// Editor runs again.
+    Widget { source: Id, folder: String },
     /// Something the Editor can't rebuild (a browser, a timer…): named, left out.
     Other { kind: String },
 }

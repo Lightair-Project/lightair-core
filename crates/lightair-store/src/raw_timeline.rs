@@ -8,6 +8,8 @@
 //!   phone cameras, browser sources and widgets, media and playlists, avatars, timers, NDI and
 //!   other video feeds, guests, and any kind this version doesn't know) gets a picture-only file
 //!   of its own (`take.json`'s `video`, from when it first showed).
+//!   A widget whose page is held to Lightair's bridge is kept as **data** instead
+//!   ([`TimelineRecorder::kept_as_data`]): no picture of it is recorded.
 //! - **Carried**: pictures, text and colours are kept as their definitions (an image copied into
 //!   the take's `layers` folder, text with its whole look), so the Editor draws them alike and
 //!   they stay editable.
@@ -135,6 +137,10 @@ pub struct TimedObject {
     /// and CSS; a widget's kind and style), kept whatever the Editor does with them.
     #[serde(default)]
     pub settings: serde_json::Value,
+    /// Its picture effects as they were (`[{kind, on, settings}]`), when they aren't in its
+    /// picture: a widget kept as data.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub effects: serde_json::Value,
     pub look: Look,
     /// Where it was when the take first saw it (shown or not).
     pub place: Place,
@@ -163,6 +169,37 @@ pub struct Timeline {
     /// Bottom first, as first seen.
     pub objects: Vec<TimedObject>,
     pub switches: Vec<Switch>,
+    /// The widgets whose picture was recorded instead of their data: their source, their
+    /// object's name and why, in plain words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<(Id, String, String)>,
+}
+
+/// A source's settings as a take keeps them: a widget's page address and its key (which opens it
+/// on this computer) left out.
+fn kept_settings(source: &Source) -> serde_json::Value {
+    let mut s = source.settings.clone();
+    if s.get("widget").is_some_and(|w| w.is_object()) {
+        s["url"] = serde_json::Value::Null;
+        if let Some(w) = s["widget"].as_object_mut() {
+            w.remove("key");
+        }
+    }
+    s
+}
+
+/// The sources showing on air in `ws` now, each once, with its object's name.
+pub fn showing(ws: &Workspace) -> Vec<(std::sync::Arc<Source>, String)> {
+    let (now, sources) = on_air(ws);
+    let mut out: Vec<(std::sync::Arc<Source>, String)> = Vec::new();
+    for o in now.iter().filter(|o| o.shown) {
+        if let Some(s) = sources.get(&o.source)
+            && !out.iter().any(|(x, _)| x.id == s.id)
+        {
+            out.push((s.clone(), o.name.clone()));
+        }
+    }
+    out
 }
 
 impl Timeline {
@@ -259,13 +296,23 @@ pub struct TimelineRecorder {
     program: Option<Id>,
     /// Pictures copied into the take, by where they were.
     copied: HashMap<PathBuf, String>,
+    /// The widgets kept as data: their folder in the take and their picture effects.
+    data: HashMap<Id, (String, serde_json::Value)>,
 }
 
 impl TimelineRecorder {
     /// Begins with what's on air in `ws`, at the take's start; pictures are copied into `folder`.
     pub fn start(ws: &Workspace, folder: &Path) -> TimelineRecorder {
+        let mut r = TimelineRecorder::new(ws, folder);
+        r.note(ws, 0);
+        r
+    }
+
+    /// [`TimelineRecorder::start`] before anything is noted: say which widgets are kept as data,
+    /// then note the document at 0.
+    pub fn new(ws: &Workspace, folder: &Path) -> TimelineRecorder {
         let canvas = ws.primary_canvas();
-        let mut r = TimelineRecorder {
+        TimelineRecorder {
             folder: folder.to_path_buf(),
             timeline: Timeline {
                 canvas: (canvas.width, canvas.height),
@@ -273,14 +320,27 @@ impl TimelineRecorder {
                 program: ws.program,
                 objects: Vec::new(),
                 switches: Vec::new(),
+                pictures: Vec::new(),
             },
             index: HashMap::new(),
             open: HashMap::new(),
             program: ws.program,
             copied: HashMap::new(),
-        };
-        r.note(ws, 0);
-        r
+            data: HashMap::new(),
+        }
+    }
+
+    /// Widget `source` is kept as data in `folder` (relative to the take's) from now, with these
+    /// picture effects on it.
+    pub fn kept_as_data(&mut self, source: Id, folder: String, effects: serde_json::Value) {
+        self.data.insert(source, (folder, effects));
+    }
+
+    /// Widget `source` (its object's `name`) is recorded as a picture from now, and why.
+    pub fn kept_as_picture(&mut self, source: Id, name: String, why: String) {
+        self.data.remove(&source);
+        self.timeline.pictures.retain(|(s, _, _)| *s != source);
+        self.timeline.pictures.push((source, name, why));
     }
 
     /// The sources showing now whose pictures are recorded, each once: with its object's name
@@ -292,7 +352,8 @@ impl TimelineRecorder {
         open.sort_unstable();
         for i in open {
             let o = &self.timeline.objects[i];
-            if matches!(o.what, What::Recorded { .. }) && !out.iter().any(|(s, _, _)| *s == o.source) {
+            let what = o.shown.last().and_then(|s| s.what.as_ref()).unwrap_or(&o.what);
+            if matches!(what, What::Recorded { .. }) && !out.iter().any(|(s, _, _)| *s == o.source) {
                 let p = o.shown.last().and_then(|s| s.places.last()).map_or(o.place, |(_, p)| *p);
                 out.push((o.source, o.name.clone(), ((p.w * cw).round() as u32, (p.h * ch).round() as u32)));
             }
@@ -347,7 +408,8 @@ impl TimelineRecorder {
                         source: o.source,
                         kind: o.kind.clone(),
                         what,
-                        settings: source.settings.clone(),
+                        settings: kept_settings(source),
+                        effects: self.data.get(&o.source).map(|d| d.1.clone()).unwrap_or_default(),
                         look: o.look,
                         place: o.place,
                         shown: Vec::new(),
@@ -357,6 +419,11 @@ impl TimelineRecorder {
                 }
             };
             let object = &mut self.timeline.objects[i];
+            if object.effects.is_null()
+                && let Some((_, effects)) = self.data.get(&o.source)
+            {
+                object.effects = effects.clone();
+            }
             object.name.clone_from(&o.name);
             // a definition changed (text edited live): a stretch of its own
             let changed = what.as_ref().filter(|w| {
@@ -414,7 +481,10 @@ impl TimelineRecorder {
         let s = &source.settings;
         match handling(source) {
             Handling::Sound => None,
-            Handling::Recorded => Some(What::Recorded { source: source.id }),
+            Handling::Recorded => Some(match self.data.get(&source.id) {
+                Some((folder, _)) => What::Widget { source: source.id, folder: folder.clone() },
+                None => What::Recorded { source: source.id },
+            }),
             Handling::Carried => match source.kind.as_str() {
                 "image_source" => {
                     let from = s["file"].as_str().map(PathBuf::from).filter(|p| p.is_file())?;

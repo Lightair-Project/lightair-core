@@ -21,7 +21,7 @@ use tungstenite::{Error, Message};
 
 use crate::http::{self, Request};
 use crate::session::Session;
-use crate::{Instance, catalog, fields, page, store};
+use crate::{Instance, catalog, fields, page, store, take};
 
 /// The port asked for first (OBS's remote API is 4455, Lightair's 4455 too); the next free
 /// one after it otherwise.
@@ -43,6 +43,8 @@ struct Conn {
 
 #[derive(Default)]
 struct Queue {
+    /// The alert handed to its page last, and when.
+    shown: Option<(Instant, ChatEvent)>,
     waiting: VecDeque<(Instant, ChatEvent)>,
     /// The alert showing, until when at the latest (it says when it's done).
     busy_until: Option<Instant>,
@@ -64,6 +66,8 @@ pub(crate) struct Shared {
     tested: Mutex<HashMap<String, VecDeque<ChatEvent>>>,
     /// Changes whenever a placeholder or a widget's own tests do.
     extras: AtomicU64,
+    /// Changes whenever something is stored for any widget.
+    stored: AtomicU64,
     /// What each widget's page listens to (`lightair.on` names it registered), as it last said.
     listens: Mutex<HashMap<String, Vec<String>>>,
     icons: Mutex<Option<Icons>>,
@@ -82,7 +86,29 @@ pub(crate) struct Shared {
     /// A page's `lightair.send(message)`: (instance id, message), for the script plugin whose
     /// overlay the page is.
     message: Mutex<Option<MessageHook>>,
+    /// What each open page was handed, by connection (a raw take starting later needs it).
+    logs: Mutex<HashMap<u64, PageLog>>,
+    /// The widgets a raw take is recording.
+    recordings: Mutex<HashMap<String, Arc<take::Recording>>>,
+    /// Those of them the compositor draws itself: every message to the widget goes in, whether
+    /// or not a page of it is open.
+    tapped: Mutex<HashMap<String, Arc<take::Recording>>>,
+    /// Addresses each page held to the bridge was handed, which it may load through here.
+    passed: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// Pictures and sounds read lately, newest last, and where the app keeps some already.
+    media: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
+    media_hook: Mutex<Option<MediaHook>>,
 }
+
+/// A page's widget and what it was handed.
+type PageLog = (String, Arc<Mutex<take::Log>>);
+
+/// A file the app already has for an address (the chat's emote pictures).
+pub type MediaHook = Box<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
+/// Pictures and sounds kept in memory at most, and the largest one read.
+const MEDIA_ROOM: usize = 48 << 20;
+const MEDIA_LARGEST: u64 = 32 << 20;
 
 /// What a widget shows besides the chat hub's events ([`Widgets::extras`]).
 #[derive(Debug, Clone, Default)]
@@ -132,6 +158,7 @@ impl Widgets {
             placeholders: Mutex::new(HashMap::new()),
             tested: Mutex::new(HashMap::new()),
             extras: AtomicU64::new(0),
+            stored: AtomicU64::new(0),
             listens: Mutex::new(HashMap::new()),
             icons: Mutex::new(None),
             next_conn: AtomicU64::new(1),
@@ -141,6 +168,12 @@ impl Widgets {
             points: Mutex::new(None),
             speak: Mutex::new(None),
             message: Mutex::new(None),
+            logs: Mutex::new(HashMap::new()),
+            recordings: Mutex::new(HashMap::new()),
+            tapped: Mutex::new(HashMap::new()),
+            passed: Mutex::new(HashMap::new()),
+            media: Mutex::new(VecDeque::new()),
+            media_hook: Mutex::new(None),
         });
         tracing::info!(port, "widgets served");
         {
@@ -214,6 +247,7 @@ impl Widgets {
             self.shared.placeholders.lock().retain(|id, _| instances.contains_key(id));
             self.shared.tested.lock().retain(|id, _| instances.contains_key(id));
             self.shared.listens.lock().retain(|id, _| instances.contains_key(id));
+            self.shared.passed.lock().retain(|id, _| instances.contains_key(id));
         }
         for id in changed {
             let Some(values) = self.shared.values(&id) else { continue };
@@ -375,6 +409,9 @@ impl Widgets {
         for c in self.shared.conns.lock().iter() {
             let _ = c.tx.send(m.clone());
         }
+        for r in self.shared.tapped.lock().values() {
+            r.tap(&m);
+        }
     }
 
     pub fn data(&self, key: &str) -> Value {
@@ -438,6 +475,82 @@ impl Widgets {
         self.shared.session.lock().to_json()
     }
 
+    /// Where the app keeps pictures it already read (emotes), so they aren't read again.
+    pub fn set_media_hook(&self, hook: MediaHook) {
+        *self.shared.media_hook.lock() = Some(hook);
+    }
+
+    /// Records the widget `id` into a raw take as data ([`take`]), from now: what it holds, then
+    /// everything it's handed. Why it can't be, in plain words (its picture is recorded then).
+    pub fn record(&self, id: &str, setup: &take::Setup) -> Result<(), String> {
+        let shared = &self.shared;
+        let instance = shared.instances.lock().get(id).cloned().ok_or("it isn't in the show")?;
+        let values = shared.values(id).unwrap_or_default();
+        let (for_media, for_icons) = (Arc::downgrade(shared), Arc::downgrade(shared));
+        let r = take::Recording::start(
+            &instance,
+            values,
+            setup,
+            Arc::new(move |url| for_media.upgrade()?.media_bytes(url).map(|b| b.to_vec())),
+            Box::new(move |platform| for_icons.upgrade()?.icons.lock().as_ref().and_then(|f| f(platform))),
+        )?;
+        match setup.drawn {
+            take::Drawn::Native => {
+                // (nothing handed out between what it holds now and the tap)
+                let mut tapped = shared.tapped.lock();
+                let load = serde_json::from_str(&shared.load_message(id)).unwrap_or_default();
+                let alert = shared.queues.lock().get(id).and_then(|q| q.shown.clone());
+                r.begin(load, alert);
+                tapped.insert(id.to_string(), r.clone());
+            }
+            take::Drawn::Page => {
+                // its page open now (the newest), then each that opens
+                let mut recordings = shared.recordings.lock();
+                let logs = shared.logs.lock();
+                let newest = logs.iter().filter(|(_, (i, l))| i == id && l.lock().ours).max_by_key(|(n, _)| **n);
+                if let Some((_, (_, log))) = newest {
+                    log.lock().record(&r);
+                }
+                recordings.insert(id.to_string(), r.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the recording of widget `id` can't go on, once it can't: its data can't be written, or
+    /// its code was changed to one that isn't held to the bridge.
+    pub fn recording_failed(&self, id: &str) -> Option<String> {
+        let r = {
+            let shared = &self.shared;
+            shared.recordings.lock().get(id).or(shared.tapped.lock().get(id)).cloned()
+        }?;
+        let now = self.shared.instances.lock().get(id).cloned();
+        r.failed().or_else(|| {
+            let now = now?;
+            now.kept_as_data().err().or_else(|| {
+                (!code_matches(&now.custom, r.code())).then(|| "its code was changed during the take".to_string())
+            })
+        })
+    }
+
+    /// Ends the recording of widget `id` (`stopped`: before the take's end, and why), with the
+    /// take's length and pauses.
+    pub fn finish_recording(
+        &self,
+        id: &str,
+        duration_ms: u64,
+        pauses: Vec<take::Pause>,
+        stopped: Option<String>,
+    ) -> Result<take::Recorded, String> {
+        let shared = &self.shared;
+        let page = shared.recordings.lock().remove(id);
+        let r = page.or(shared.tapped.lock().remove(id)).ok_or("it wasn't being recorded")?;
+        for (_, log) in shared.logs.lock().values().filter(|(i, _)| i == id) {
+            log.lock().take = None;
+        }
+        r.finish(duration_ms, pauses, stopped)
+    }
+
     /// Where platform icons come from.
     pub fn set_icons(&self, icons: Icons) {
         *self.shared.icons.lock() = Some(icons);
@@ -448,9 +561,15 @@ impl Widgets {
         store::load(&self.shared.store_dir, id)
     }
 
+    /// A number that changes whenever something is stored for any widget.
+    pub fn storage_serial(&self) -> u64 {
+        self.shared.stored.load(Ordering::Acquire)
+    }
+
     /// Changes what a widget stored, and tells it.
     pub fn store(&self, id: &str, key: &str, value: Value) {
         let all = store::set(&self.shared.store_dir, id, key, value);
+        self.shared.stored.fetch_add(1, Ordering::Release);
         self.shared.send_to(id, &json!({"type": "storage", "storage": all}).to_string());
     }
 }
@@ -467,10 +586,51 @@ impl Shared {
         for (k, v) in changes {
             all = store::set(&self.store_dir, id, &k, v);
         }
+        self.stored.fetch_add(1, Ordering::Release);
         self.send_to(id, &json!({"type": "storage", "storage": all}).to_string());
     }
 
+    /// The bytes of a picture or sound: a file on this machine, the app's copy of an address, or
+    /// the address read.
+    fn media_bytes(&self, address: &str) -> Option<Arc<Vec<u8>>> {
+        if Path::new(address).is_absolute() {
+            let small = std::fs::metadata(address).ok()?.len() <= 4 * MEDIA_LARGEST;
+            return small.then(|| std::fs::read(address).ok().map(Arc::new)).flatten();
+        }
+        if let Some((_, b)) = self.media.lock().iter().find(|(u, _)| u == address) {
+            return Some(b.clone());
+        }
+        let ours = self.media_hook.lock().as_ref().and_then(|f| f(address));
+        let bytes = match ours.and_then(|p| std::fs::read(p).ok()) {
+            Some(b) => b,
+            None => fetch_bytes(address).map_err(|e| tracing::warn!(%e, "a widget's picture wasn't read")).ok()?,
+        };
+        let bytes = Arc::new(bytes);
+        let mut kept = self.media.lock();
+        kept.push_back((address.to_string(), bytes.clone()));
+        while kept.iter().map(|(_, b)| b.len()).sum::<usize>() > MEDIA_ROOM && kept.len() > 1 {
+            kept.pop_front();
+        }
+        Some(bytes)
+    }
+
+    /// A message as a page held to the bridge gets it: pictures and sounds on the internet come
+    /// through this server, which reads only those.
+    fn passed_through(&self, instance: &str, text: &str) -> String {
+        let Ok(mut m) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+        take::media_strings(&mut m, &mut |s| {
+            if s.starts_with("http") {
+                self.passed.lock().entry(instance.to_string()).or_default().insert(s.clone());
+                *s = format!("/w/{instance}/media?u={}", percent_encode(s));
+            }
+        });
+        m.to_string()
+    }
+
     fn send_to(&self, instance: &str, text: &str) {
+        if let Some(r) = self.tapped.lock().get(instance) {
+            r.tap(text);
+        }
         for c in self.conns.lock().iter().filter(|c| c.instance == instance) {
             let _ = c.tx.send(text.to_string());
         }
@@ -500,6 +660,12 @@ impl Shared {
     fn feed(&self, e: &ChatEvent, to: &dyn Fn(&str) -> bool, counted: bool) {
         let event = json!({"type": "event", "event": e}).to_string();
         let mut totals: HashMap<String, String> = HashMap::new();
+        for (id, r) in self.tapped.lock().iter().filter(|(id, _)| to(id)) {
+            r.tap(&event);
+            if counted && e.kind != lightair_live::Kind::Message {
+                r.tap(&json!({"type": "session", "session": self.session_for(id)}).to_string());
+            }
+        }
         for c in self.conns.lock().iter() {
             if !to(&c.instance) {
                 continue;
@@ -562,6 +728,7 @@ impl Shared {
                 if let Some((_, e)) = q.waiting.pop_front() {
                     let secs = self.values(id).and_then(|v| v.get("duration").and_then(Value::as_f64)).unwrap_or(8.0);
                     q.busy_until = Some(now + Duration::from_secs_f64(secs.clamp(1.0, 120.0) + 3.0));
+                    q.shown = Some((now, e.clone()));
                     sends.push((id.clone(), json!({"type": "alert", "event": e}).to_string()));
                 }
             }
@@ -656,7 +823,7 @@ fn package_file(i: &Instance, sub: &str) -> Option<PathBuf> {
     (path.starts_with(&root) && path.is_file() && content_type(&path) != "application/octet-stream").then_some(path)
 }
 
-fn content_type(path: &Path) -> &'static str {
+pub(crate) fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -733,6 +900,19 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                 // a package widget's own files (fonts, pictures, sounds), asked for by relative
                 // path from its page, which doesn't carry the key: only from its folder, read-only,
                 // and only those kinds of file (they're the package's, the same for everyone)
+                if sub == "media" {
+                    let address = query(&req.path, "u").unwrap_or_default();
+                    let known = shared.passed.lock().get(id).is_some_and(|p| p.contains(&address));
+                    match known.then(|| shared.media_bytes(&address)).flatten() {
+                        Some(b) => {
+                            let kind = take::kind_of(&b).map(|e| format!("a.{e}")).unwrap_or(address);
+                            let kind = content_type(Path::new(kind.split(['?', '#']).next().unwrap_or("")));
+                            http::respond(&mut stream, 200, kind, &b, &[("Cache-Control", "max-age=3600")])?
+                        }
+                        None => http::respond(&mut stream, 404, "text/plain", b"not found", &[])?,
+                    }
+                    continue;
+                }
                 if !matches!(sub, "" | "index.html" | "ws" | "file") {
                     match instance.as_ref().and_then(|i| package_file(i, sub)) {
                         Some(path) => match std::fs::read(&path) {
@@ -755,12 +935,21 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                 };
                 match sub {
                     "" | "index.html" => {
-                        let html = page::build(&instance);
-                        http::respond(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes(), &no_cache)?;
+                        let mut html = page::build(&instance);
+                        // kept as data in raw takes: its random numbers can be drawn again
+                        if instance.kept_as_data().is_ok() {
+                            html = html.replacen("src=\"/lightair.js\"", "src=\"/lightair.js?seeded\"", 1);
+                        }
+                        // nothing but this server for a page held to the bridge
+                        let held = instance.held_to_bridge().then(|| take::policy(shared.port));
+                        let mut headers = no_cache.to_vec();
+                        headers.extend(held.as_deref().map(|p| ("Content-Security-Policy", p)));
+                        http::respond(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes(), &headers)?;
                     }
                     "ws" => {
+                        let own = query(&req.path, "own").is_some();
                         let ws = accept(stream, &req)?;
-                        return feed(ws, shared, &instance.id);
+                        return feed(ws, shared, &instance, own);
                     }
                     "file" => {
                         // only a file one of its settings names
@@ -801,10 +990,16 @@ fn accept(mut stream: TcpStream, req: &Request) -> io::Result<WebSocket<TcpStrea
     Ok(WebSocket::from_raw_socket(stream, Role::Server, None))
 }
 
-fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, instance: &str) -> io::Result<()> {
+fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, widget: &Instance, own: bool) -> io::Result<()> {
+    let (instance, held) = (widget.id.as_str(), widget.held_to_bridge());
     let (tx, rx): (Sender<String>, Receiver<String>) = unbounded();
     let conn = shared.next_conn.fetch_add(1, Ordering::Relaxed);
-    let _ = ws.send(Message::text(shared.load_message(instance)));
+    let load = shared.load_message(instance);
+    // kept while it's open, for a raw take that starts later
+    let log = Arc::new(Mutex::new(take::Log::new(own && widget.kept_as_data().is_ok(), &load)));
+    shared.logs.lock().insert(conn, (instance.to_string(), log.clone()));
+    let out = |text: String| if held { shared.passed_through(instance, &text) } else { text };
+    let _ = ws.send(Message::text(out(load)));
     let me = tx.clone();
     shared.conns.lock().push(Conn { id: conn, instance: instance.to_string(), tx });
     let result = (|| -> io::Result<()> {
@@ -813,6 +1008,21 @@ fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, instance: &str) -> i
                 Ok(Message::Text(t)) => {
                     let Ok(m) = serde_json::from_str::<Value>(t.as_str()) else { continue };
                     match m["type"].as_str() {
+                        // its scripts began: how long ago, and what its random numbers come from
+                        Some("hello") => {
+                            // (before the page's log: a take starting takes them in this order)
+                            let taking = shared.recordings.lock().get(instance).cloned();
+                            let mut log = log.lock();
+                            log.hello(m["seed"].as_u64().unwrap_or(0) as u32, m["up"].as_f64().unwrap_or(0.0));
+                            // (a raw take running: this page is what's on air from here)
+                            if log.ours
+                                && log.take.is_none()
+                                && let Some(r) = taking
+                            {
+                                log.record(&r);
+                            }
+                        }
+                        Some("draws") => log.lock().drawing(),
                         Some("done") => shared.done(instance),
                         Some("listens") => {
                             let on = m["on"]
@@ -845,7 +1055,9 @@ fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, instance: &str) -> i
                         }
                         Some("storage.set") => {
                             if let Some(key) = m["key"].as_str() {
+                                log.lock().push(&json!({"type": "kept", "key": key, "value": m["value"]}).to_string());
                                 store::set(&shared.store_dir, instance, key, m["value"].clone());
+                                shared.stored.fetch_add(1, Ordering::Release);
                             }
                         }
                         // a web address one of its settings names, read for the page (a page can't
@@ -863,9 +1075,11 @@ fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, instance: &str) -> i
                                     let answer = fetch_text(&url);
                                     let reply = match answer {
                                         Ok((status, body)) => {
-                                            json!({"type": "fetched", "ref": reference, "ok": (200..300).contains(&status), "status": status, "body": body})
+                                            json!({"type": "fetched", "ref": reference, "url": url, "ok": (200..300).contains(&status), "status": status, "body": body})
                                         }
-                                        Err(e) => json!({"type": "fetched", "ref": reference, "ok": false, "error": e}),
+                                        Err(e) => {
+                                            json!({"type": "fetched", "ref": reference, "url": url, "ok": false, "error": e})
+                                        }
                                     };
                                     let _ = me.send(reply.to_string());
                                 });
@@ -881,7 +1095,8 @@ fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, instance: &str) -> i
                 Err(e) => return Err(io::Error::other(e.to_string())),
             }
             while let Ok(m) = rx.try_recv() {
-                ws.send(Message::text(m)).map_err(|e| io::Error::other(e.to_string()))?;
+                log.lock().push(&m);
+                ws.send(Message::text(out(m))).map_err(|e| io::Error::other(e.to_string()))?;
             }
             match ws.flush() {
                 Ok(()) => {}
@@ -892,7 +1107,20 @@ fn feed(mut ws: WebSocket<TcpStream>, shared: &Arc<Shared>, instance: &str) -> i
         }
     })();
     shared.conns.lock().retain(|c| c.id != conn);
+    shared.logs.lock().remove(&conn);
+    log.lock().closed();
     result
+}
+
+/// GETs a picture or sound, within twenty seconds.
+fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(lightair_live::net::tls_config())
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut res = agent.get(url).header("User-Agent", "Lightair widget").call().map_err(|e| e.to_string())?;
+    res.body_mut().with_config().limit(MEDIA_LARGEST).read_to_vec().map_err(|e| e.to_string())
 }
 
 /// GETs `url` for a page: (status, the body as text, at most a megabyte), within ten seconds.

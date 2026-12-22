@@ -2210,6 +2210,7 @@ dependencies = [
 name = "lightair-overlay"
 version = "1.0.0"
 dependencies = [
+ "image",
  "lightair-fonts",
  "lightair-live",
  "lightair-model",

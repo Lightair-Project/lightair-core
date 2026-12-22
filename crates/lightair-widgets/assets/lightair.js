@@ -16,6 +16,29 @@
   var m = location.pathname.match(/^\/w\/([^/]+)/);
   var id = m ? m[1] : '';
   var key = new URLSearchParams(location.search).get('key') || '';
+  var born = performance.now();
+  // Lightair kept what this page was handed and runs it again (a raw take in the Editor): its
+  // messages come from there, and nothing it says goes out
+  var replay = window.__lightairReplay || null;
+  // random numbers a raw take can draw again: the same generator, from a seed it keeps
+  var seed = 0;
+  if (replay) replay.begin();
+  if (!replay && document.currentScript && /[?&]seeded/.test(document.currentScript.src)) {
+    seed = (Math.random() * 4294967296) >>> 0;
+    var rng = seed | 0;
+    Math.random = function () {
+      var t = (rng = (rng + 0x6d2b79f5) | 0);
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    // whether it draws on every frame, for the replay to do as much: said once
+    var raf = window.requestAnimationFrame, frames = 0;
+    window.requestAnimationFrame = function (fn) {
+      if (++frames === 240) { send({ type: 'draws' }); window.requestAnimationFrame = raf; }
+      return raf.call(window, fn);
+    };
+  }
   var handlers = {}, pointsRef = 0, pointsWaiting = {}, fetchRef = 0, fetchWaiting = {};
   // what the page itself listens to: its own handlers (not a compatibility shim's), and what a
   // shim heard it ask for in that platform's terms
@@ -31,6 +54,9 @@
     storage: {},
     recents: [],
     data: {},
+    // how long before `load` the page had been open (ms): more than nothing only when a raw take
+    // is replayed from its middle
+    since: 0,
     placeholder: false,
     samples: [],
     loaded: false,
@@ -69,6 +95,7 @@
     // read most sites themselves); cb({ok, status, body, error})
     fetch: function (url, cb) {
       var ref = ++fetchRef; fetchWaiting[ref] = cb || function () {};
+      if (replay) return replay.fetch(url, ref);
       send({ type: 'fetch', url: url, ref: ref });
     },
     escape: function (s) {
@@ -92,6 +119,8 @@
     file: function (v) {
       if (!v) return '';
       if (/^(https?:|data:|blob:)/.test(v)) return v;
+      if (replay) return replay.file(v);
+      if (v.lastIndexOf('/w/' + id + '/', 0) === 0) return v;
       return '/w/' + id + '/file?key=' + encodeURIComponent(key) + '&path=' + encodeURIComponent(v);
     },
     // "{name} gave {amount}" with an event's values
@@ -185,12 +214,8 @@
     given.alert = true;
     sampling(function () { emit('alert', e); });
   }
-  function connect() {
-    ws = new WebSocket('ws://' + location.host + '/w/' + id + '/ws?key=' + encodeURIComponent(key));
-    ws.onmessage = function (ev) {
-      var msg;
-      try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      switch (msg.type) {
+  function receive(msg) {
+    switch (msg.type) {
         case 'load':
           api.fields = msg.fields || {};
           api.session = msg.session || {};
@@ -200,6 +225,7 @@
           api.placeholder = !!msg.placeholder;
           api.samples = msg.placeholder || [];
           api.kind = msg.kind || '';
+          api.since = msg.since || 0;
           var first = !api.loaded;
           api.loaded = true;
           emit(first ? 'load' : 'reload', api);
@@ -223,6 +249,16 @@
         case 'points': var cb = pointsWaiting[msg.ref]; delete pointsWaiting[msg.ref]; if (cb) cb(msg.ok, msg.balance); break;
         case 'fetched': var fc = fetchWaiting[msg.ref]; delete fetchWaiting[msg.ref]; if (fc) fc(msg); break;
       }
+  }
+  function connect() {
+    if (replay) { replay.connect(receive); return; }
+    var own = new URLSearchParams(location.search).get('own') ? '&own=1' : '';
+    ws = new WebSocket('ws://' + location.host + '/w/' + id + '/ws?key=' + encodeURIComponent(key) + own);
+    ws.onopen = function () { send({ type: 'hello', seed: seed, up: performance.now() - born }); };
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      receive(msg);
     };
     ws.onclose = function () { setTimeout(connect, 1000); };
   }

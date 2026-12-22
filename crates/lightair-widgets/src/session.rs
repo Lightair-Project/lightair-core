@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 
 use lightair_live::ChatEvent;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Session {
     /// The latest of each alert kind ("follow", "sub", "paid", "cheer", "raid").
     pub latest: BTreeMap<String, Value>,

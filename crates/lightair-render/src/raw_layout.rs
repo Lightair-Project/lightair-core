@@ -5,6 +5,9 @@
 //! - A recorded object plays its own picture-only file (`take.json`'s `video`, from when that
 //!   file started); the screen with its look (zooms, pointer) across the frame, as takes always
 //!   had it.
+//! - A widget kept as data is a web composition ([`Media::recorded_widget`]): its page run again
+//!   with what it was handed on air. One whose data stopped being kept during the take is that,
+//!   then its recorded picture.
 //! - Pictures, colours and text are made again from their definitions: text with Live's look
 //!   (font, size, colour, alignment, outline, box), so it stays editable.
 //! - An object that never showed is kept, all along, on a hidden track.
@@ -20,8 +23,8 @@ use lightair_store::raw_timeline::{Look, Place, Stretch, TimedObject, Timeline};
 use lightair_store::studio_take_scene::What;
 
 use crate::sequence::{
-    Clip, Content, Keyframe, Media, MediaKind, Part, PartLook, Placement, SeqMut, ShapeKind, ShapeStyle, Span,
-    TextStyle, Track, TrackKind, Transform,
+    Clip, ClipEffect, CompositionInfo, Content, Keyframe, Media, MediaKind, Part, PartLook, Placement, SeqMut,
+    ShapeKind, ShapeStyle, Span, TextStyle, Track, TrackKind, Transform,
 };
 
 impl Media {
@@ -37,10 +40,82 @@ impl Media {
         }
     }
 
+    /// Its see-through picture is kept as Live's compositor drew it, its colours times their
+    /// opacity as light (a raw take's recordings with transparency), and drawn as such.
+    pub fn premultiplied(&self) -> bool {
+        self.extra.get("premultiplied").is_some_and(|v| *v == true)
+    }
+
+    /// It's see-through, from a raw take: laid over what's under it as light, as Live's
+    /// compositor does, so its soft edges and panels look as they did on air.
+    pub fn laid_as_light(&self) -> bool {
+        self.raw_take().is_some() && (self.kind == MediaKind::Composition || self.premultiplied())
+    }
+
+    fn set_premultiplied(&mut self) {
+        self.extra.insert("premultiplied".into(), true.into());
+    }
+
     /// The raw recording it's from: its main picture's, or a part's.
     pub fn take_folder(&self) -> Option<PathBuf> {
         self.studio_take.clone().or_else(|| self.raw_take())
     }
+}
+
+impl Media {
+    /// A widget a raw take kept as data (its folder, `widget.json` in it), as a composition: its
+    /// settings the variables, the take's length. `None`: not one, or not readable.
+    pub fn recorded_widget(folder: &Path) -> Option<Media> {
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("widget.json")).ok()?).ok()?;
+        if !doc["format"].as_str()?.starts_with("lightair-recorded-widget/") {
+            return None;
+        }
+        let pair = |v: &serde_json::Value| Some((v[0].as_u64()? as u32, v[1].as_u64()? as u32));
+        let size = pair(&doc["size"])?;
+        let info = CompositionInfo {
+            fps: pair(&doc["fps"]).unwrap_or((60, 1)),
+            variables: serde_json::from_value(doc["variables"].clone()).unwrap_or_default(),
+            hash: doc["hash"].as_str().unwrap_or("").to_string(),
+            ..Default::default()
+        };
+        // (built through its JSON form: the rest are its defaults)
+        let mut m: Media = serde_json::from_value(serde_json::json!({
+            "id": Id::new(),
+            "name": doc["name"].as_str().unwrap_or("Widget"),
+            "kind": "composition",
+            "path": folder,
+            "duration_ms": doc["duration_ms"].as_u64().unwrap_or(0).max(1),
+            "width": size.0,
+            "height": size.1,
+        }))
+        .ok()?;
+        m.composition = Some(info);
+        Some(m)
+    }
+
+    /// Whether it's a widget a raw take kept as data.
+    pub fn is_recorded_widget(&self) -> bool {
+        self.kind == MediaKind::Composition && self.path.join("widget.json").is_file()
+    }
+}
+
+/// Why the widgets a raw recording has as pictures aren't kept as data, a line for each widget
+/// (and each kept as data that can't be read), in plain words.
+pub fn widget_notes(folder: &Path) -> Vec<String> {
+    let Some(t) = Timeline::read(folder) else { return Vec::new() };
+    let mut out: Vec<String> =
+        t.pictures.iter().map(|(_, name, why)| format!("“{name}” is its recorded picture: {why}.")).collect();
+    for o in &t.objects {
+        let whats = std::iter::once(&o.what).chain(o.shown.iter().filter_map(|s| s.what.as_ref()));
+        for w in whats {
+            if let What::Widget { folder: f, .. } = w
+                && Media::recorded_widget(&folder.join(f)).is_none()
+            {
+                out.push(format!("“{}” is missing: its recorded data can't be read.", o.name));
+            }
+        }
+    }
+    out
 }
 
 impl TextStyle {
@@ -118,18 +193,23 @@ fn spans(
 ) -> Vec<Span> {
     shown
         .iter()
-        .map(|s| Span {
-            at_ms: s.from_ms,
-            len_ms: s.to_ms - s.from_ms,
-            from_ms: s.from_ms.saturating_sub(file_start),
-            places: s
-                .places
-                .iter()
-                .map(|(t, p)| (t.saturating_sub(s.from_ms), (!across).then(|| placement(p, canvas))))
-                .collect(),
-            fade_in_ms: s.fade_in_ms,
-            fade_out_ms: s.fade_out_ms,
-            content: s.what.as_ref().and_then(&content),
+        // (a file whose encoder came up a moment later begins then, in step with the rest)
+        .filter(|s| s.to_ms > file_start)
+        .map(|s| {
+            let from = s.from_ms.max(file_start);
+            Span {
+                at_ms: from,
+                len_ms: s.to_ms - from,
+                from_ms: from - file_start,
+                places: s
+                    .places
+                    .iter()
+                    .map(|(t, p)| (t.saturating_sub(from), (!across).then(|| placement(p, canvas))))
+                    .collect(),
+                fade_in_ms: s.fade_in_ms,
+                fade_out_ms: s.fade_out_ms,
+                content: s.what.as_ref().and_then(&content),
+            }
         })
         .collect()
 }
@@ -181,8 +261,8 @@ pub fn layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
         })
     };
     let mut out = Vec::new();
-    for o in &timeline.objects {
-        let Some(part) = object_part(folder, o, &videos, screen, main, canvas, timeline.duration_ms, &content_of)
+    for o in timeline.objects.iter().flat_map(by_kept) {
+        let Some(part) = object_part(folder, &o, &videos, screen, main, canvas, timeline.duration_ms, &content_of)
         else {
             continue;
         };
@@ -190,6 +270,40 @@ pub fn layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
     }
     out.extend(parts.into_iter().filter(|m| m.kind == MediaKind::Audio).map(Part::of));
     out
+}
+
+/// An object as the parts it's kept as: a widget's data, and its picture where that was recorded
+/// instead, each with its own stretches; any other as it is.
+fn by_kept(o: &TimedObject) -> Vec<TimedObject> {
+    let kept = |w: &What| matches!(w, What::Widget { .. } | What::Recorded { .. });
+    if !kept(&o.what) || o.shown.iter().all(|s| s.what.is_none()) {
+        return vec![o.clone()];
+    }
+    let mut out: Vec<TimedObject> = Vec::new();
+    for s in &o.shown {
+        let what = s.what.as_ref().filter(|w| kept(w)).unwrap_or(&o.what);
+        let at = match out.iter().position(|p| p.what == *what) {
+            Some(i) => i,
+            None => {
+                out.push(TimedObject { what: what.clone(), shown: Vec::new(), ..o.clone() });
+                out.len() - 1
+            }
+        };
+        out[at].shown.push(Stretch { what: None, ..s.clone() });
+    }
+    out
+}
+
+/// A widget's effects as they were live, as the clip's own: the catalog's shaders, drawn alike.
+fn effects_of(o: &TimedObject) -> Vec<ClipEffect> {
+    let list = o.effects.as_array().into_iter().flatten();
+    list.filter_map(|e| {
+        let kind = e["kind"].as_str().filter(|k| k.starts_with("fx."))?;
+        let mut fx = ClipEffect::new(kind, e["settings"].as_object().cloned().unwrap_or_default());
+        fx.on = e["on"].as_bool().unwrap_or(true);
+        Some(fx)
+    })
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +335,9 @@ fn object_part(
                 None => {
                     let mut m = Media::from_file(&folder.join(entry["file"].as_str()?)).ok()?;
                     m.name = o.name.clone();
+                    if entry["alpha"] == true {
+                        m.set_premultiplied();
+                    }
                     (m, false)
                 }
             };
@@ -231,6 +348,21 @@ fn object_part(
                 look: (!across).then(|| look_of(&o.look, size)),
                 media: Some(media),
                 place: if across { None } else { place },
+                ..Part::default()
+            }
+        }
+        What::Widget { folder: kept, .. } => {
+            let mut m = Media::recorded_widget(&folder.join(kept))?;
+            m.name = o.name.clone();
+            let size = (m.width, m.height);
+            Part {
+                name: o.name.clone(),
+                // (its time is the take's)
+                spans: spans(&o.shown, 0, canvas, false, content),
+                look: Some(look_of(&o.look, size)),
+                media: Some(m),
+                place,
+                effects: effects_of(o),
                 ..Part::default()
             }
         }
@@ -393,6 +525,7 @@ impl SeqMut<'_> {
             clip.flip_h = look.flip_h;
             clip.flip_v = look.flip_v;
             clip.radius = look.radius;
+            clip.effects = part.effects.clone();
             clip.keyframes = keyframes(&places, len, span.fade_in_ms, span.fade_out_ms);
             ids.push(clip.id);
             track.clips.push(clip);

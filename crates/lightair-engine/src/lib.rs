@@ -4,7 +4,7 @@
 //! wraps it for Swift and Kotlin and exports the hot paths (`ffi`).
 
 /// Moved to `lightair-overlay` (shared with the broadcast extension); the paths stay.
-pub use lightair_overlay::{alerts, widgets};
+pub use lightair_overlay::{alerts, shown, widgets};
 pub mod audio;
 pub mod background;
 pub mod chat;

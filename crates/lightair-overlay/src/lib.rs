@@ -3,5 +3,6 @@
 //! extension draws them over the screen while the app is away.
 
 pub mod alerts;
+pub mod shown;
 pub mod text;
 pub mod widgets;

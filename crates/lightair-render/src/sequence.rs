@@ -370,7 +370,7 @@ impl Media {
                     place,
                     ..Part::default()
                 },
-                What::Other { .. } => continue,
+                What::Other { .. } | What::Widget { .. } => continue,
             };
             out.push(part);
         }
@@ -1357,6 +1357,8 @@ pub struct Part {
     pub hidden: bool,
     /// How its picture was cut and turned on air.
     pub look: Option<PartLook>,
+    /// Its picture effects on air, when its picture hasn't them in it.
+    pub effects: Vec<ClipEffect>,
 }
 
 /// A stretch of a raw recording a part showed for: from `at_ms` (the recording's clock) for
