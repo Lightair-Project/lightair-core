@@ -4616,47 +4616,46 @@ impl Project {
                 .filter(|c| c.is_scene())
                 .filter_map(|c| c.compound),
         );
-        let mut seqs: Vec<&mut Sequence> = (self.canvases.iter_mut().chain(&mut self.compounds))
-            .filter(|c| of.contains(&c.id))
-            .map(|c| &mut c.sequence)
-            .collect();
-        // a raw take's objects are where they were live: its largest screen fills the new frame, and what
-        // filled the old one; the cameras and the rest stay where they were beside it
-        let screens: Vec<(Id, PathBuf, f32)> = seqs
-            .iter()
-            .flat_map(|s| &s.tracks)
-            .flat_map(|t| &t.clips)
-            .filter(|c| c.object.is_some())
-            .filter_map(|c| Some((c, media_of(&media, c.media).filter(|m| m.screen.is_some())?)))
-            .filter_map(|(c, m)| Some((m.id, m.studio_take.clone()?, c.transform.scale)))
-            .collect();
-        let main = |m: &Media| {
-            let of = screens.iter().filter(|(_, take, _)| m.studio_take.as_ref() == Some(take));
-            let largest = of.fold(None, |a: Option<&(Id, PathBuf, f32)>, b| match a {
-                Some(a) if a.2 >= b.2 => Some(a),
-                _ => Some(b),
-            });
-            largest.is_some_and(|l| l.0 == m.id)
-        };
+        let all = self.canvases.iter_mut().chain(&mut self.compounds).filter(|c| of.contains(&c.id));
         let mut followed = Vec::new();
-        for t in seqs.iter_mut().flat_map(|s| &mut s.tracks).filter(|t| t.kind == TrackKind::Video) {
-            for clip in &mut t.clips {
-                let medium = media_of(&media, clip.media);
-                let filled = clip.transform.scale >= 0.99 && clip.keyframes.is_empty();
-                if clip.is_scene() {
-                    continue;
-                }
-                let follows = clip.object.is_none() || filled || medium.is_some_and(&main);
-                if follows && crate::reframe::followable(clip, medium) {
-                    if clip.object.is_some() {
-                        let opacity = clip.transform.opacity;
-                        clip.transform = Transform { opacity, ..Default::default() };
-                        clip.keyframes.clear();
-                        ["x", "y", "scale", "rotation"].iter().for_each(|k| drop(clip.anim.remove(*k)));
-                        (clip.radius, clip.border) = (0.0, None);
+        for seq in all.map(|c| &mut c.sequence) {
+            // a raw take's objects are where they were live: the largest screen (of each scene) fills the new frame, and what
+            // filled the old one; the cameras and the rest stay where they were beside it
+            let screens: Vec<(Id, PathBuf, f32)> = seq
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .filter(|c| c.object.is_some())
+                .filter_map(|c| Some((c, media_of(&media, c.media).filter(|m| m.screen.is_some())?)))
+                .filter_map(|(c, m)| Some((m.id, m.studio_take.clone()?, c.transform.scale)))
+                .collect();
+            let main = |m: &Media| {
+                let of = screens.iter().filter(|(_, take, _)| m.studio_take.as_ref() == Some(take));
+                let largest = of.fold(None, |a: Option<&(Id, PathBuf, f32)>, b| match a {
+                    Some(a) if a.2 >= b.2 => Some(a),
+                    _ => Some(b),
+                });
+                largest.is_some_and(|l| l.0 == m.id)
+            };
+            for t in seq.tracks.iter_mut().filter(|t| t.kind == TrackKind::Video) {
+                for clip in &mut t.clips {
+                    let medium = media_of(&media, clip.media);
+                    let filled = clip.transform.scale >= 0.99 && clip.keyframes.is_empty();
+                    if clip.is_scene() {
+                        continue;
                     }
-                    clip.reframe = Some(reframe);
-                    followed.push(clip.id);
+                    let follows = clip.object.is_none() || filled || medium.is_some_and(&main);
+                    if follows && crate::reframe::followable(clip, medium) {
+                        if clip.object.is_some() {
+                            let opacity = clip.transform.opacity;
+                            clip.transform = Transform { opacity, ..Default::default() };
+                            clip.keyframes.clear();
+                            ["x", "y", "scale", "rotation"].iter().for_each(|k| drop(clip.anim.remove(*k)));
+                            (clip.radius, clip.border) = (0.0, None);
+                        }
+                        clip.reframe = Some(reframe);
+                        followed.push(clip.id);
+                    }
                 }
             }
         }

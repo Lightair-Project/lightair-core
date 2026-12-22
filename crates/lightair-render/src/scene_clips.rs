@@ -452,11 +452,7 @@ impl SeqMut<'_> {
                 (!clips.is_empty()).then(|| Track { id: Id::new(), clips, ..from.clone() })
             })
             .collect();
-        (s.tracks.iter().any(|t| !t.clips.is_empty())).then(|| {
-            // (an audio track, as every sequence has)
-            s.tracks.push(Track::empty(TrackKind::Audio));
-            s
-        })
+        (!s.tracks.is_empty()).then_some(s)
     }
 
     fn push_compound(&mut self, name: &str, sequence: Sequence) -> Option<Id> {
