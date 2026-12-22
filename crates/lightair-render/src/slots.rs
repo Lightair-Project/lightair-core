@@ -281,25 +281,32 @@ impl SlotReader {
         Ok(())
     }
 
-    fn picture(&mut self) -> Option<Vec<u8>> {
+    /// The sheet's picture with the object's next in it.
+    fn whole(&mut self) -> Option<Arc<Picture>> {
         let at = self.at_ms();
         if self.slot.to_ms.is_some_and(|to| at >= to) {
             return None;
         }
-        let mut whole = None;
         for _ in 0..2 {
             let took = self.shared.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).at(at);
             match took {
-                Ok(p) => {
-                    whole = Some(p?);
-                    break;
-                }
+                Ok(p) => return p,
                 // the others went on without it: a decode of its own (or theirs, where they are)
                 Err(()) => self.join().ok()?,
             }
         }
+        None
+    }
+
+    fn picture(&mut self) -> Option<Vec<u8>> {
+        let whole = self.whole()?;
+        self.cut_from(&whole)
+    }
+
+    /// The object's picture in `whole`, as bytes.
+    fn cut_from(&mut self, whole: &Picture) -> Option<Vec<u8>> {
         let [_, _, w, h] = self.slot.at;
-        let px = match &*whole? {
+        let px = match whole {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Picture::Buffer(b) if b.is_direct() => b.rgba_of(self.slot.at)?,
             p => cut(&p.rgba(), self.slot.sheet_size, self.slot.at, (w, h))?,
@@ -322,6 +329,20 @@ impl VideoReader for SlotReader {
             }
             None => false,
         }
+    }
+
+    /// On macOS and iOS its box copied on the GPU, with nothing read back.
+    fn next_picture(&mut self) -> Option<Picture> {
+        let whole = self.whole()?;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if (self.slot.at[2], self.slot.at[3]) == self.size
+            && let Picture::Buffer(b) = &*whole
+            && let Some(t) = b.texture_of(self.slot.at)
+        {
+            self.read += 1;
+            return Some(Picture::Texture(t));
+        }
+        self.cut_from(&whole).map(Picture::Rgba)
     }
 
     fn seek(&mut self, start_ms: u64) -> bool {

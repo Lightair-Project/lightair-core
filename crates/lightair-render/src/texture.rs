@@ -338,6 +338,51 @@ impl PixelBuffer {
         self.rgba_of([0, 0, w, h])
     }
 
+    /// The box `at` (left, top, width, height) of a picture that's BGRA
+    /// ([`PixelBuffer::is_direct`]) as a texture of its own on the shared device, copied by the
+    /// GPU; `None` when it isn't, or the box isn't in it.
+    pub(crate) fn texture_of(&self, at: [u32; 4]) -> Option<wgpu::Texture> {
+        let [left, top, w, h] = at;
+        let gpu = crate::compose::shared_gpu().ok()?;
+        if !self.is_direct() {
+            return None;
+        }
+        let whole = plane_texture(
+            &gpu.device,
+            &self.buffer,
+            0,
+            false,
+            (MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm),
+            MTLTextureUsage::ShaderRead,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        )?;
+        if w == 0 || h == 0 || left.checked_add(w)? > whole.width() || top.checked_add(h)? > whole.height() {
+            return None;
+        }
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let own = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lightair-decoded part"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut from = whole.as_image_copy();
+        from.origin = wgpu::Origin3d { x: left, y: top, z: 0 };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(from, own.as_image_copy(), size);
+        gpu.queue.submit([encoder.finish()]);
+        // (the decoder's memory is read until the GPU is done with it)
+        let held = self.clone();
+        gpu.queue.on_submitted_work_done(move || drop(held));
+        Some(own)
+    }
+
     /// The pixels of the box `at` (left, top, width, height) of a picture that's BGRA
     /// ([`PixelBuffer::is_direct`]), as RGBA bytes; `None` when it isn't, or the box isn't in it.
     pub(crate) fn rgba_of(&self, at: [u32; 4]) -> Option<Vec<u8>> {
