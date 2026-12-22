@@ -418,6 +418,19 @@ impl crate::sequence::SeqRef<'_> {
     /// Where a point of the screen `clip` shows (`m`, its medium; shares of what it shows of it) is on
     /// the canvas at `t` (shares of that): through the card around it and where the clip is.
     pub fn point_of(&self, clip: &crate::sequence::Clip, m: &Media, p: (f32, f32), t: u64) -> (f32, f32) {
+        self.point_seen(clip, m, p, t, views::WHOLE)
+    }
+
+    /// [`crate::sequence::SeqRef::point_of`], for a screen that shows `view` of itself: one that follows its
+    /// pointer goes by where that is in it.
+    pub(crate) fn point_seen(
+        &self,
+        clip: &crate::sequence::Clip,
+        m: &Media,
+        p: (f32, f32),
+        t: u64,
+        view: views::Rect,
+    ) -> (f32, f32) {
         let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
         let inner = m.screen.as_ref().map_or(views::WHOLE, |s| crate::seqrender::inner_box(m, s));
         let (px, py) = (inner.0 + p.0 * inner.2, inner.1 + p.1 * inner.3);
@@ -426,9 +439,17 @@ impl crate::sequence::SeqRef<'_> {
         let aspect = m.width.max(1) as f32 / m.height.max(1) as f32;
         let (_, _, bw, bh) = crate::compose::fit(aspect, 0.0, 0.0, w, h);
         let tr = clip.transform_at(t);
-        let (dx, dy) = ((px - 0.5) * bw * tr.scale, (py - 0.5) * bh * tr.scale);
+        let mut placed = ((w / 2.0 + tr.x, h / 2.0 + tr.y), (bw * tr.scale, bh * tr.scale));
+        if m.screen.is_some()
+            && let Some((at, _)) =
+                clip.reframe.as_ref().and_then(|_| crate::reframe::follow_at(clip, m, clip.source_held(t)))
+        {
+            placed = crate::seqrender::followed((w, h), clip, m, placed, at, view);
+        }
+        let (center, draw) = placed;
+        let (dx, dy) = ((px - 0.5) * draw.0, (py - 0.5) * draw.1);
         let (s, c) = tr.rotation.to_radians().sin_cos();
-        ((w / 2.0 + tr.x + dx * c - dy * s) / w, (h / 2.0 + tr.y + dx * s + dy * c) / h)
+        ((center.0 + dx * c - dy * s) / w, (center.1 + dx * s + dy * c) / h)
     }
 
     /// The point of the screen `clip` shows (shares of what it shows of it) under a point of the canvas

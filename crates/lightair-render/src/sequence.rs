@@ -4549,10 +4549,35 @@ impl Project {
         let id = self.copy_canvas(from, size, Refit::Fill, name)?;
         let media = self.media.clone();
         let c = self.canvas_mut(id)?;
+        // a raw take's objects are where they were live: its largest screen fills the new frame, and what
+        // filled the old one; the cameras and the rest stay where they were beside it
+        let screens: Vec<(Id, PathBuf, f32)> = (c.sequence.tracks.iter().flat_map(|t| &t.clips))
+            .filter(|c| c.object.is_some())
+            .filter_map(|c| Some((c, media_of(&media, c.media).filter(|m| m.screen.is_some())?)))
+            .filter_map(|(c, m)| Some((m.id, m.studio_take.clone()?, c.transform.scale)))
+            .collect();
+        let main = |m: &Media| {
+            let of = screens.iter().filter(|(_, take, _)| m.studio_take.as_ref() == Some(take));
+            let largest = of.fold(None, |a: Option<&(Id, PathBuf, f32)>, b| match a {
+                Some(a) if a.2 >= b.2 => Some(a),
+                _ => Some(b),
+            });
+            largest.is_some_and(|l| l.0 == m.id)
+        };
         let mut followed = Vec::new();
         for t in c.sequence.tracks.iter_mut().filter(|t| t.kind == TrackKind::Video) {
             for clip in &mut t.clips {
-                if crate::reframe::followable(clip, media_of(&media, clip.media)) {
+                let medium = media_of(&media, clip.media);
+                let filled = clip.transform.scale >= 0.99 && clip.keyframes.is_empty();
+                let follows = clip.object.is_none() || filled || medium.is_some_and(&main);
+                if follows && crate::reframe::followable(clip, medium) {
+                    if clip.object.is_some() {
+                        let opacity = clip.transform.opacity;
+                        clip.transform = Transform { opacity, ..Default::default() };
+                        clip.keyframes.clear();
+                        ["x", "y", "scale", "rotation"].iter().for_each(|k| drop(clip.anim.remove(*k)));
+                        (clip.radius, clip.border) = (0.0, None);
+                    }
                     clip.reframe = Some(reframe);
                     followed.push(clip.id);
                 }

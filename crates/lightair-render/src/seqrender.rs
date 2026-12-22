@@ -379,6 +379,32 @@ fn out_size(size: (u32, u32), preview: Option<(u32, u32)>) -> (u32, u32) {
     }
 }
 
+/// Where a take's screen that follows its pointer is drawn (`placed`: its centre and size as its
+/// transform puts them): covering the frame, moved so that `at` (a share of the screen, of which it
+/// shows `view`) is in sight.
+pub(crate) fn followed(
+    frame: (f32, f32),
+    clip: &Clip,
+    m: &Media,
+    placed: ((f32, f32), (f32, f32)),
+    at: (f32, f32),
+    view: lightair_store::views::Rect,
+) -> ((f32, f32), (f32, f32)) {
+    let (Some(r), Some(s)) = (&clip.reframe, &m.screen) else { return placed };
+    // (where it is in what its zoom shows, inside the card around it)
+    let i = inner_box(m, s);
+    let at = (i.0 + (at.0 - view.0) / view.2 * i.2, i.1 + (at.1 - view.1) / view.3 * i.3);
+    let (center, mut draw) = placed;
+    if m.width > 0 && m.height > 0 {
+        let aspect = m.width as f32 / m.height as f32;
+        let (_, _, bw, bh) = crate::compose::fit(aspect, 0.0, 0.0, frame.0, frame.1);
+        let k = clip.transform.scale.max(crate::reframe::cover(aspect, frame));
+        draw = (bw * k, bh * k);
+    }
+    let o = crate::reframe::offset(at, center, draw, frame, r.headroom);
+    ((center.0 + o.0, center.1 + o.1), draw)
+}
+
 fn even(v: f32) -> u32 {
     ((v.round() as u32).max(2)) & !1
 }
@@ -1863,15 +1889,10 @@ impl SequenceRenderer {
         let (center, mut draw) = placed;
         let (Some(r), Some(m)) = (clip.reframe.as_ref(), media) else { return placed };
         let Some((at, screen)) = crate::reframe::follow_at(clip, m, clip.source_held(t)) else { return placed };
-        // (a take's screen: where its pointer is in what its zoom shows, inside the card around it)
-        let at = match (&m.screen, self.shown_view(clip)) {
-            (Some(s), Some(v)) => {
-                let i = inner_box(m, s);
-                (i.0 + (at.0 - v.0) / v.2 * i.2, i.1 + (at.1 - v.1) / v.3 * i.3)
-            }
-            _ => at,
-        };
         let frame = (self.seq.size.0 as f32, self.seq.size.1 as f32);
+        if m.screen.is_some() {
+            return followed(frame, clip, m, placed, at, self.shown_view(clip).unwrap_or(lightair_store::views::WHOLE));
+        }
         if screen && m.fills_frame() {
             // the pointer is on the take's screen: its card in the take's picture
             let ((l, top, right, bottom), _) = self.take_card(m).unwrap_or_else(|| {

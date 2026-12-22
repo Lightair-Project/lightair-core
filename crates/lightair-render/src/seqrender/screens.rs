@@ -382,7 +382,7 @@ impl SequenceRenderer {
         let v = self.screen_view(clip, m, ms).unwrap_or(WHOLE);
         let p = ((at.0 - v.0) / v.2, (at.1 - v.1) / v.3);
         let laid = self.laid_out(clip, t);
-        Some(self.seq().point_of(laid.as_ref().unwrap_or(clip), m, p, t))
+        Some(self.seq().point_seen(laid.as_ref().unwrap_or(clip), m, p, t, v))
     }
 
     /// The pointer of `clip`'s take on the frame, through the canvas's zooms that follow it: by the
