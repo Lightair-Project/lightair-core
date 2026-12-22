@@ -281,8 +281,10 @@ impl Writer {
 
     /// The show's frame shown at `at` (the files' clock).
     pub fn frame(&mut self, at: Duration, frame: &Frame) -> io::Result<()> {
+        // (looked up by the millisecond a frame begins in)
+        let begins = Duration::from_millis(at.as_millis() as u64);
         for (source, late) in &frame.late {
-            self.note(*source, at, What::Late(*late))?;
+            self.note(*source, begins, What::Late(*late))?;
         }
         for s in &frame.screens {
             self.note(s.object, at, What::View(s.view))?;
