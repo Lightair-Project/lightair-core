@@ -1,7 +1,8 @@
 //! The Editor's engine through its public surface: a project's canvases, marks and saved
 //! documents, keys and speed ramps, subtitles, compound clips, multicam, the sound (faders,
 //! effects, ducking, loudness) and the picture (blend modes, keys, masks, grading, adjustment
-//! layers, track effects, 3D tilt), and motion tracking. One test program, its media made up by a
+//! layers, track effects, 3D tilt), motion tracking, and raw recordings: opened as they went on
+//! air, with their privacy cuts and blurred faces hidden. One test program, its media made up by a
 //! backend of its own (`backend.rs`): no files. Picture tests skip themselves without a GPU.
 
 mod backend;
@@ -9,10 +10,12 @@ mod background;
 
 mod canvases;
 mod compounds;
+mod covers;
 mod documents;
 mod dubbing;
 mod ducking;
 mod envelope;
+mod face_blur;
 mod guests;
 mod keys;
 mod layouts;
@@ -21,6 +24,8 @@ mod loudness;
 mod marks;
 mod multicam;
 mod pictures;
+mod raw_takes;
+mod slots;
 mod sound;
 mod speed;
 mod strip;

@@ -20,6 +20,12 @@
 //! - `bands.grade`: three upright bands, black, mid-grey (128) and white.
 //! - `patch.track` (two seconds): a textured patch 40 pixels square moving right and down over a
 //!   textured background that drifts left. [`patch_centre`] says where the patch is.
+//! - `<name>.clock`: a grey that says the time, a level every 20 ms (0 at the start, 199 at the
+//!   end).
+//! - `<name>.faces`: fine upright grey stripes, with a face of fine red and cyan stripes over
+//!   [`FACE`]. From 1000 to 1500 ms the face is turned away (its stripes green and magenta), and
+//!   [`find_faces`] doesn't know it. By its name: `crowd…` has forty faces, `unfindable…` stops the
+//!   finder, `cutshort…` can only be read for its first second.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
@@ -54,6 +60,46 @@ enum Kind {
     BlackWhite,
     Bands,
     Patch,
+    Clock,
+    Faces(Trouble),
+}
+
+/// What's wrong with a `.faces` file.
+#[derive(Clone, Copy, PartialEq)]
+enum Trouble {
+    None,
+    Crowd,
+    Unfindable,
+    CutShort,
+}
+
+/// Where the face of a `.faces` picture is (pixels of 320×180): left, top, right, bottom.
+pub const FACE: [u32; 4] = [128, 56, 192, 120];
+
+const RED: [u8; 3] = [255, 0, 0];
+/// The top left pixel of a picture the finder stops on, or finds a crowd in.
+const STOPS: [u8; 3] = [1, 2, 3];
+const CROWD: [u8; 3] = [3, 2, 1];
+
+/// A face finder for `.faces` pictures (BGRA): the box round their pure red.
+pub fn find_faces(bgra: &mut [u8], w: usize, h: usize, stride: usize) -> Option<Vec<[f32; 4]>> {
+    let at = |x: usize, y: usize| {
+        let i = y * stride + x * 4;
+        [bgra[i + 2], bgra[i + 1], bgra[i]]
+    };
+    match at(0, 0) {
+        STOPS => return None,
+        CROWD => return Some((0..40).map(|i| [i as f32 / 40.0, 0.5, 0.01, 0.01]).collect()),
+        _ => {}
+    }
+    let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in (0..w).filter(|x| at(*x, y) == RED) {
+            (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+        }
+    }
+    let (w, h) = (w as f32, h as f32);
+    Some(if r > l { vec![[l as f32 / w, t as f32 / h, (r - l) as f32 / w, (b - t) as f32 / h]] } else { Vec::new() })
 }
 
 fn kind(path: &Path) -> Result<Kind, MediaError> {
@@ -82,6 +128,11 @@ fn kind(path: &Path) -> Result<Kind, MediaError> {
         ("key", "blackwhite") => Kind::BlackWhite,
         ("grade", "bands") => Kind::Bands,
         ("track", "patch") => Kind::Patch,
+        ("clock", _) => Kind::Clock,
+        ("faces", s) if s.starts_with("crowd") => Kind::Faces(Trouble::Crowd),
+        ("faces", s) if s.starts_with("unfindable") => Kind::Faces(Trouble::Unfindable),
+        ("faces", s) if s.starts_with("cutshort") => Kind::Faces(Trouble::CutShort),
+        ("faces", _) => Kind::Faces(Trouble::None),
         _ => return Err(bad()),
     })
 }
@@ -104,7 +155,17 @@ impl Kind {
     }
 
     fn is_picture(&self) -> bool {
-        matches!(self, Kind::Solid(_) | Kind::Cam(_) | Kind::GreenScreen | Kind::BlackWhite | Kind::Bands | Kind::Patch)
+        matches!(
+            self,
+            Kind::Solid(_)
+                | Kind::Cam(_)
+                | Kind::GreenScreen
+                | Kind::BlackWhite
+                | Kind::Bands
+                | Kind::Patch
+                | Kind::Clock
+                | Kind::Faces(_)
+        )
     }
 
     /// The sound at `t` seconds (both channels the same).
@@ -217,6 +278,23 @@ impl Kind {
                             [g, g, g]
                         }
                     }
+                    Kind::Clock => [(t_ms / 20) as u8; 3],
+                    Kind::Faces(Trouble::Unfindable) if (x, y) == (0, 0) => STOPS,
+                    Kind::Faces(Trouble::Crowd) if (x, y) == (0, 0) => CROWD,
+                    Kind::Faces(_) => {
+                        let (px, py) = ((u * native.0 as f32) as u32, (v * native.1 as f32) as u32);
+                        let [l, t, r, b] = FACE;
+                        let face = (l..r).contains(&px) && (t..b).contains(&py);
+                        let away = (1_000..1_500).contains(&t_ms);
+                        match (face, away, px / 2 % 2 == 0) {
+                            (false, _, true) => [40; 3],
+                            (false, _, false) => [200; 3],
+                            (true, false, true) => RED,
+                            (true, false, false) => [0, 255, 255],
+                            (true, true, true) => [0, 255, 0],
+                            (true, true, false) => [255, 0, 255],
+                        }
+                    }
                     _ => [0, 0, 0],
                 };
                 out.extend([rgb[0], rgb[1], rgb[2], 255]);
@@ -241,7 +319,8 @@ impl VideoReader for Frames {
 
     fn next(&mut self, buf: &mut Vec<u8>) -> bool {
         let t = self.next_ms();
-        if t >= self.kind.duration_ms() {
+        let end = if matches!(self.kind, Kind::Faces(Trouble::CutShort)) { 1_000 } else { self.kind.duration_ms() };
+        if t >= end {
             return false;
         }
         self.read += 1;
