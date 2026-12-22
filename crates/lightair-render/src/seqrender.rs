@@ -965,7 +965,7 @@ impl SequenceRenderer {
         let s = clip.source_held(t);
         let late =
             media_of(&self.media, clip.media).filter(|_| clip.object.is_some()).map(|m| crate::take_screen::late(m, s));
-        s.saturating_sub(late.unwrap_or(0))
+        s.saturating_add_signed(-(late.unwrap_or(0) as i64))
     }
 
     /// What Face blur hides of clip `clip`'s picture at `t` (`None`: it has none on).

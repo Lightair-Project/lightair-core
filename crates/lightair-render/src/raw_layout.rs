@@ -704,14 +704,13 @@ impl SeqMut<'_> {
             TrackKind::Video => self.tracks.insert(0, track),
             TrackKind::Audio => self.tracks.push(track),
         }
-        self.place_screen(&ids, part.zooms, part.zooms_on_canvas);
+        self.place_screen(&ids, part.zooms);
         ids
     }
 
     /// The zooms of a take's screen just placed as `clips`: on them (`zooms`, else those it did
-    /// live), or (`on_canvas`) on the canvas's zoom track, looking where they did, the cameras its
-    /// look names staying put.
-    pub(crate) fn place_screen(&mut self, clips: &[Id], zooms: Option<Vec<Zoom>>, on_canvas: bool) {
+    /// live).
+    pub(crate) fn place_screen(&mut self, clips: &[Id], zooms: Option<Vec<Zoom>>) {
         let Some(m) = clips.first().and_then(|c| self.clip(*c)).and_then(|c| self.media(c.media)) else { return };
         if m.screen.is_none() {
             return;
@@ -720,11 +719,6 @@ impl SeqMut<'_> {
         for c in clips {
             if let Some(c) = self.clip_mut(*c) {
                 c.zooms = zooms.clone();
-            }
-        }
-        if on_canvas {
-            for c in clips {
-                self.zooms_to_canvas(*c, None);
             }
         }
     }
@@ -737,12 +731,15 @@ impl SeqMut<'_> {
         let Some(c) = self.clip(clip).cloned() else { return 0 };
         let Some(m) = self.media(c.media).cloned() else { return 0 };
         let look = m.screen.as_ref().and_then(|s| s.look.clone());
-        // the cameras it shrinks, by their media here
-        let stay: Vec<Id> = look
-            .iter()
-            .flat_map(|l| &l.shrink)
-            .filter_map(|o| self.tracks.iter().flat_map(|t| &t.clips).find(|c| c.object == Some(*o)).map(|c| c.media))
-            .collect();
+        // the cameras it shrinks, by their media here, whichever tracks they're on
+        let mut stay: Vec<Id> = Vec::new();
+        for camera in look.iter().flat_map(|l| &l.shrink) {
+            for c in self.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.object == Some(*camera)) {
+                if !stay.contains(&c.media) {
+                    stay.push(c.media);
+                }
+            }
+        }
         let mut moved = Vec::new();
         for (i, z) in c.zooms.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)) {
             let (s0, s1) = (z.start_ms.max(c.in_ms), z.end_ms.min(c.out_ms));

@@ -871,14 +871,15 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "editor_zooms",
         title: "Editor zooms",
-        description: "The zoom track: zooms magnify the whole canvas for a while. add: one from `start_ms` (the playhead) to `end_ms` (3 s on), `scale` 1-8, looking at the pointer (`follow`) or at `x`, `y` (0-1); only over pictures, never over another zoom; set: changes zoom `zoom` (its number from 1; it's then no longer automatic); remove: takes it away; show: the zoom track drawn and played or not (`on`). editor_status zooms reads them.",
+        description: "The zoom track: zooms magnify the whole canvas for a while. add: one from `start_ms` (the playhead) to `end_ms` (3 s on), `scale` 1-8, looking at the pointer (`follow`) or at `x`, `y` (0-1); only over pictures, never over another zoom; set: changes zoom `zoom` (its number from 1; it's then no longer automatic); remove: takes it away; show: the zoom track drawn and played or not (`on`). It moves the cameras too, but those in `stay` (their media's ids), which stay put and get smaller, to `stay_to` (0.3-1) of their size. With `clip` (a raw recording's screen), add, set and remove are for that screen's own zooms, which move only the picture inside its box; to_canvas moves one of them (`zoom`) or all of them to the zoom track. editor_status zooms reads both.",
         actions: &[
             ("add", "editor.zooms.add", ""),
             ("set", "editor.zooms.set", ""),
             ("remove", "editor.zooms.remove", ""),
             ("show", "editor.zooms.show", ""),
+            ("to_canvas", "editor.zooms.set", r#"{"to": "canvas"}"#),
         ],
-        properties: r#"{"zoom": {"type": "integer"}, "start_ms": {"type": "number"}, "end_ms": {"type": "number"}, "scale": {"type": "number"}, "follow": {"type": "boolean"}, "x": {"type": "number"}, "y": {"type": "number"}, "on": {"type": "boolean"}, "canvas": {"type": "string"}}"#,
+        properties: r#"{"zoom": {"type": "integer"}, "clip": {"type": "string"}, "stay": {"type": "array", "items": {"type": "string"}}, "stay_to": {"type": "number"}, "start_ms": {"type": "number"}, "end_ms": {"type": "number"}, "scale": {"type": "number"}, "follow": {"type": "boolean"}, "x": {"type": "number"}, "y": {"type": "number"}, "on": {"type": "boolean"}, "canvas": {"type": "string"}}"#,
         ..BASE
     },
     Tool {

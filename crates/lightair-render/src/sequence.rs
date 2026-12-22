@@ -3334,6 +3334,8 @@ impl SeqMut<'_> {
         });
         let mut pictures = 0;
         let mut placed_all: Vec<Id> = Vec::new();
+        // the screens whose zooms go on the canvas, once the cameras they name are there too
+        let mut to_canvas: Vec<Id> = Vec::new();
         for mut part in parts {
             if let Some(m) = &mut part.media
                 && m.studio_take.is_some()
@@ -3352,7 +3354,12 @@ impl SeqMut<'_> {
             if !part.spans.is_empty()
                 && let Some(t) = start
             {
-                placed_all.extend(self.place_timed(part, t));
+                let on_canvas = part.zooms_on_canvas;
+                let placed = self.place_timed(part, t);
+                if on_canvas {
+                    to_canvas.extend(&placed);
+                }
+                placed_all.extend(placed);
                 continue;
             }
             let screen = part.media.as_ref().is_some_and(|m| m.screen.is_some()).then(|| part.zooms.take());
@@ -3387,7 +3394,10 @@ impl SeqMut<'_> {
             }
             placed_all.push(c);
             if let Some(zooms) = screen {
-                self.place_screen(&[c], zooms, part_canvas);
+                self.place_screen(&[c], zooms);
+                if part_canvas {
+                    to_canvas.push(c);
+                }
             }
             // a video's sound on an audio track of its own, linked (one per audio track of its file)
             let sounds = self.detach_sounds(c);
@@ -3441,6 +3451,9 @@ impl SeqMut<'_> {
         }
         // a studio_take's camera recordings are its camera (the layouts track arranges them)
         self.mark_take_cameras(&placed_all);
+        for screen in to_canvas {
+            self.zooms_to_canvas(screen, None);
+        }
         // an unbaked sound file's track plays it as its strip did live
         self.apply_take_strips(&placed_all);
         // a raw recording's bus, mix and master files: in the project, not on the timeline
@@ -4118,7 +4131,7 @@ impl Sequence {
     pub fn reframe_clip(&mut self, media: &[Media], clip: Id, how: ReframeHow) {
         let frame = (self.size.0 as f32, self.size.1 as f32);
         let Some(c) = self.clip_mut(clip) else { return };
-        let picture = media_of(media, c.media).filter(|m| m.studio_take.is_none() && m.height > 0);
+        let picture = media_of(media, c.media).filter(|m| !m.fills_frame() && m.height > 0);
         let fill = picture.map_or(1.0, |m| crate::reframe::cover(m.width as f32 / m.height as f32, frame));
         match how {
             ReframeHow::Fit => {

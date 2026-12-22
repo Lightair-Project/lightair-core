@@ -332,10 +332,36 @@ impl SequenceRenderer {
                 let at = |p: (f32, f32)| ((p.0 - view.0) / view.2, (p.1 - view.1) / view.3);
                 let ((x0, y0), (x1, y1)) = (at((x, y)), at((x + w, y + h)));
                 let (x0, y0, x1, y1) = (x0.max(0.0), y0.max(0.0), x1.min(1.0), y1.min(1.0));
-                (x1 > x0 && y1 > y0)
-                    .then(|| (inner.0 + x0 * inner.2, inner.1 + y0 * inner.3, (x1 - x0) * inner.2, (y1 - y0) * inner.3))
+                (x1 > x0 && y1 > y0).then_some((
+                    inner.0 + x0 * inner.2,
+                    inner.1 + y0 * inner.3,
+                    (x1 - x0) * inner.2,
+                    (y1 - y0) * inner.3,
+                ))
             })
             .collect()
+    }
+
+    /// What take's screen `clip` shows at `t`, as a picture of its own: through its zoom, with its
+    /// pointer, clicks and keys, its faces hidden as they are on it. Its RGBA bytes and size, and the
+    /// areas hidden on it, where they are in it. `None` for another clip, or one that can't be read.
+    #[allow(clippy::type_complexity)]
+    pub fn screen_still(&mut self, clip: Id, t: u64) -> Option<(Vec<u8>, (u32, u32), Vec<Rect>)> {
+        let clip = self.seq.clip(clip)?.clone();
+        media_of(&self.media, clip.media).filter(|m| m.screen.is_some())?;
+        let (picture, size, _) = self.picture(&clip, t)?;
+        let texture = self.compositor.as_texture(&picture, size)?;
+        let mut rgba = crate::compose::read_texture(&texture)?;
+        let see_through = media_of(&self.media, clip.media)
+            .and_then(|m| m.screen.as_ref())
+            .is_some_and(|s| s.framed() && s.backdrop.is_none());
+        if see_through {
+            for p in rgba.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] > 0 && p[3] < 255) {
+                let a = p[3] as u32;
+                (0..3).for_each(|i| p[i] = (p[i] as u32 * 255 / a).min(255) as u8);
+            }
+        }
+        Some((rgba, (texture.width(), texture.height()), self.hidden_areas(&clip, t)))
     }
 
     /// Where the pointer of the take `clip` shows is on the frame at `t` (shares of it).

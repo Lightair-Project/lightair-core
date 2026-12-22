@@ -374,19 +374,38 @@ fn log_on(log: &Log, frames: &views::Track<Rect>, start_ms: u64) -> Log {
     Log { listening: log.listening, records }
 }
 
-/// The latest a take's picture is shown after it was captured (ms): less than a privacy cut's cover
-/// runs past the cut ([`crate::covers`]), so no frame from inside one can come out from under it.
-const LATEST_MS: u64 = 40;
+/// The furthest a take's picture is shown from where its file has it (ms, either way): a show running
+/// far behind.
+const LATEST_MS: i32 = 250;
+/// And beside a privacy cut: less than its cover is longer than the cut at each end
+/// ([`crate::covers`]), so no frame from inside one can come out from under it.
+const LATEST_BY_A_CUT_MS: i32 = 40;
 
-/// How much later than its file says the picture of `m` was on air at `ms` of it (ms): the show's
-/// frame had one captured a little before.
-pub fn late(m: &Media, ms: u64) -> u64 {
+/// How much later than its file has it the picture of `m` was on air at `ms` of it (ms; before nought:
+/// sooner): the show's frame had one captured a little before.
+pub fn late(m: &Media, ms: u64) -> i32 {
+    let late = kept_late(m, ms);
+    if late.abs() <= LATEST_BY_A_CUT_MS {
+        return late;
+    }
+    // (every moment between the two: a cut can be shorter than the show was late)
+    let shown = ms.saturating_add_signed(-(late as i64));
+    let (a, b) = (ms.min(shown), ms.max(shown));
+    match crate::covers::covered(m).iter().any(|(x, y)| *x <= b && a <= *y) {
+        true => late.clamp(-LATEST_BY_A_CUT_MS, LATEST_BY_A_CUT_MS),
+        false => late,
+    }
+}
+
+/// [`late`], as the take has it.
+fn kept_late(m: &Media, ms: u64) -> i32 {
     let Some(folder) = m.take_folder() else { return 0 };
     let Some(name) = m.path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return 0 };
     with_take(&folder, |t| {
         let Some((source, start)) = t.files.get(&name) else { return 0 };
         let us = t.views.get(*source).and_then(|k| k.late.held((ms + start) * 1000)).unwrap_or(0);
-        ((us as u64 + 500) / 1000).min(LATEST_MS)
+        // (down to the millisecond, as the times of the files' pictures are)
+        us.div_euclid(1000).clamp(-LATEST_MS, LATEST_MS)
     })
 }
 

@@ -114,8 +114,9 @@ pub struct Frame {
     pub screens: Vec<Screen>,
     /// The objects drawn smaller (the others are as they're placed).
     pub shrunk: Vec<(Id, Shrunk)>,
-    /// How much later than it was captured each source's picture was shown (µs on the files' clock).
-    pub late: Vec<(Id, u32)>,
+    /// How much later than its file has it each source's picture was shown (µs; before nought: sooner,
+    /// as each file rounds to the frame grid by itself).
+    pub late: Vec<(Id, i32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,7 +126,7 @@ enum What {
     /// (none drawn: `None`)
     Pointer(Option<Pointer>),
     Shrunk(Shrunk),
-    Late(u32),
+    Late(i32),
     /// Where a source is on the desktop (display points).
     Frame(Rect),
 }
@@ -153,7 +154,7 @@ fn encode(index: u16, at: Duration, what: What) -> [u8; RECORD] {
             4
         }
         What::Late(us) => {
-            extra = us;
+            extra = us as u32;
             5
         }
         What::Frame(r) => {
@@ -190,7 +191,7 @@ fn decode(b: &[u8; RECORD]) -> Option<(u16, u64, What)> {
             picture: extra.checked_sub(2).map(|n| n as u16),
         })),
         4 => What::Shrunk(Shrunk { by: f(0), about: (f(1), f(2)) }),
-        5 => What::Late(extra),
+        5 => What::Late(extra as i32),
         6 => What::Frame((f(0), f(1), f(2), f(3))),
         _ => return None,
     };
@@ -258,22 +259,23 @@ impl Writer {
 
     fn note(&mut self, id: Id, at: Duration, what: What) -> io::Result<()> {
         // (never back in time: a reader looks them up by it)
-        self.at = self.at.max(at);
+        let at = self.at.max(at);
         let index = match self.index.get(&id) {
             Some(i) => *i,
             None => {
                 let i = self.index.len().min(u16::MAX as usize) as u16;
-                self.out.write_all(&encode(i, self.at, What::Name(id)))?;
+                self.out.write_all(&encode(i, at, What::Name(id)))?;
                 self.index.insert(id, i);
                 i
             }
         };
-        let record = encode(index, self.at, what);
+        let record = encode(index, at, what);
         let key = (index, record[0]);
         if self.last.get(&key).is_some_and(|was| same(was, &what)) {
             return Ok(());
         }
         self.last.insert(key, what);
+        self.at = at;
         self.out.write_all(&record)
     }
 
@@ -339,7 +341,7 @@ pub struct Kept {
     pub views: Track<Rect>,
     pub pointers: Track<Option<Pointer>>,
     pub shrunk: Track<Shrunk>,
-    pub late: Track<u32>,
+    pub late: Track<i32>,
     pub frames: Track<Rect>,
 }
 
