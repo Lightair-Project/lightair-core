@@ -451,6 +451,26 @@ impl SeqMut<'_> {
     }
 }
 
+/// The recording's sound under scene clip `scene` of `seq`, on the scene's own time: tracks to hear it by
+/// where the scene is open on its own (their ids `seq`'s).
+pub fn sound_under(seq: &Sequence, scene: &Clip, length_ms: u64) -> Vec<Track> {
+    let speed = scene.speed.max(0.05) as f64;
+    // the scene's own time `0..length` on the canvas
+    let from = scene.start_ms as f64 - scene.in_ms as f64 / speed;
+    let (a, b) = (from.max(0.0).round() as u64, (from + length_ms as f64 / speed).max(0.0).round() as u64);
+    let audio = seq.tracks.iter().filter(|t| t.kind == TrackKind::Audio);
+    audio
+        .map(|t| {
+            let own = |mut c: Clip| {
+                c.start_ms = ((c.start_ms as f64 - from) * speed).max(0.0).round() as u64;
+                sped(&mut c, 1.0 / speed);
+                c
+            };
+            Track { clips: t.clips.iter().filter_map(|c| part_of(c, a, b)).map(own).collect(), ..t.clone() }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- after an edit
 
 /// A scene clip as an edit found or left it.
@@ -598,7 +618,35 @@ impl Project {
     pub fn settle(&mut self, before: &Before) -> bool {
         let apart = self.scenes_apart();
         let followed = self.follow_scenes(before);
-        self.keep_covered(before) | apart | followed
+        let behind = self.one_background(before);
+        self.keep_covered(before) | apart | followed | behind
+    }
+
+    /// What's behind a canvas's pictures is behind its scenes' too, wherever it was changed.
+    fn one_background(&mut self, before: &Before) -> bool {
+        let mut did = false;
+        for i in 0..self.canvases.len() {
+            let clips = self.canvases[i].sequence.tracks.iter().flat_map(|t| &t.clips);
+            let scenes: Vec<Id> = clips.filter(|c| c.is_scene()).filter_map(|c| c.compound).collect();
+            let was = |id: Id| {
+                before.compounds.iter().chain(before.canvases).find(|c| c.id == id).map(|c| &c.sequence.background)
+            };
+            let changed = scenes.iter().find_map(|id| {
+                let now = &self.compound(*id)?.sequence.background;
+                was(*id).is_some_and(|w| w != now).then(|| now.clone())
+            });
+            if let Some(b) = changed {
+                self.canvases[i].sequence.background = b;
+            }
+            let own = self.canvases[i].sequence.background.clone();
+            for c in self.compounds.iter_mut().filter(|c| scenes.contains(&c.id)) {
+                if c.sequence.background != own {
+                    c.sequence.background = own.clone();
+                    did = true;
+                }
+            }
+        }
+        did
     }
 
     /// Every scene clip with a compound of its own: a split's right half, a copy.

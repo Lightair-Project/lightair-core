@@ -3880,6 +3880,14 @@ pub enum Compounds<'a> {
 }
 
 impl Compounds<'_> {
+    /// The project's, to change (none where they're hidden).
+    pub fn all_mut(&mut self) -> &mut [Canvas] {
+        match self {
+            Compounds::All(all) => all,
+            Compounds::Hidden => &mut [],
+        }
+    }
+
     /// Whether [`Compounds::push`] can.
     pub fn can_push(&self) -> bool {
         matches!(self, Compounds::All(_))
