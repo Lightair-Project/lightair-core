@@ -338,7 +338,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "zoom_to",
         title: "Zoom the screen capture to a point",
-        description: "Zooms every display capture that has zoom on (Screen zoom and pointer) in to a point on the screen for a few seconds, to show viewers something; then it goes back out on its own. `x` and `y` are in the display's points from its top-left (the main display unless `display` is given); `fx`/`fy` (0 to 1) name the point as a fraction of the display instead. release goes back out at once.",
+        description: "Zooms a screen capture in to a point on the screen for a few seconds, to show viewers something: the one that point is on, when it has zoom on (Zoom and clicks in its Inspector); then it goes back out on its own. `x` and `y` are in the display's points from its top-left (the main display unless `display` is given); `fx`/`fy` (0 to 1) name the point as a fraction of the display instead. release goes back out at once.",
         actions: &[("in", "screen.zoom_to", ""), ("release", "screen.zoom_release", "")],
         properties: r#"{"x": {"type": "number"}, "y": {"type": "number"}, "fx": {"type": "number", "description": "0 (left) to 1 (right)"}, "fy": {"type": "number", "description": "0 (top) to 1 (bottom)"}, "display": {"type": "string", "description": "A display value from list_capture_targets (default: the main display)"}, "scale": {"type": "number", "description": "How far in, 1.1 to 6 (default: the zoom's own)"}, "hold_s": {"type": "number", "description": "How long, 0.5 to 15 seconds (default 4)"}}"#,
         ..BASE
