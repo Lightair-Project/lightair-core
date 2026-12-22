@@ -21,6 +21,7 @@ pub mod import_obs;
 pub mod input_log;
 pub mod moved;
 pub mod portable;
+pub mod privacy_cuts;
 pub mod raw_guests;
 pub mod raw_timeline;
 pub mod recordings;

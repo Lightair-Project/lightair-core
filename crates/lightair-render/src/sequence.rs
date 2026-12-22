@@ -896,6 +896,9 @@ pub struct Clip {
     /// and sound, as a medium (`media` unused; `in_ms`/`out_ms` its stretch of the compound).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compound: Option<Id>,
+    /// It covers a raw take's privacy cut ([`crate::covers`]): drawn over solid black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<crate::covers::Cover>,
     /// Its picture tilted in 3D, with perspective (degrees): around the horizontal axis
     /// (positive: the bottom recedes), then the vertical (positive: the left side recedes); with
     /// `rotation` the turn in the picture's plane. Keyable: `tilt.x`, `tilt.y`.
@@ -1564,6 +1567,7 @@ impl Clip {
             key: None,
             masks: Vec::new(),
             compound: None,
+            cover: None,
             tilt: (0.0, 0.0),
             adjustment: false,
             grade: None,
@@ -2744,9 +2748,10 @@ impl Sequence {
         self.custom_layouts.iter().find(|c| c.id == id)
     }
 
-    /// The clips linked with `clip` (itself included).
+    /// The clips linked with `clip` (itself included). A privacy cut's cover goes with the take
+    /// it covers, but nothing goes with it: it's moved, trimmed and deleted on its own.
     pub fn linked(&self, clip: Id) -> Vec<Id> {
-        let Some(link) = self.clip(clip).and_then(|c| c.link) else { return vec![clip] };
+        let Some(link) = self.clip(clip).filter(|c| c.cover.is_none()).and_then(|c| c.link) else { return vec![clip] };
         self.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.link == Some(link)).map(|c| c.id).collect()
     }
 
@@ -3303,6 +3308,21 @@ impl SeqMut<'_> {
             placed_all.extend(theirs);
         }
         self.tracks.retain(|t| !(unused.contains(&t.id) && t.clips.is_empty()));
+        // a raw recording's privacy cuts, over everything: what viewers saw instead
+        if let Some(folder) = &take_folder {
+            let from = start.unwrap_or(at.unwrap_or(0));
+            let pictured = |c: &&Clip| placed_all.contains(&c.id);
+            let end = self
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Video)
+                .flat_map(|t| t.clips.iter().filter(pictured))
+                .map(Clip::end_ms)
+                .max();
+            if let Some(end) = end.filter(|e| *e > from) {
+                placed_all.extend(self.cover_take(folder, from, end - from));
+            }
+        }
         // a studio_take's camera recordings are its camera (the layouts track arranges them)
         self.mark_take_cameras(&placed_all);
         // an unbaked sound file's track plays it as its strip did live
@@ -3374,7 +3394,7 @@ impl SeqMut<'_> {
 
     /// Of `clips`, those playing a studio_take's camera recording (its `take.json` says
     /// `"kind": "camera"`) when a studio_take is among them: given [`TakeRole::Camera`].
-    fn mark_take_cameras(&mut self, clips: &[Id]) {
+    pub(crate) fn mark_take_cameras(&mut self, clips: &[Id]) {
         let folder = clips.iter().find_map(|c| self.media(self.clip(*c)?.media)?.take_folder());
         let Some(folder) = folder else { return };
         let take: serde_json::Value = std::fs::read(folder.join("take.json"))
@@ -3673,6 +3693,46 @@ impl std::ops::Deref for SeqRef<'_> {
     }
 }
 
+/// The project's compounds as a sequence being changed sees them.
+#[derive(Debug)]
+pub enum Compounds<'a> {
+    /// All of them, and it can add one (a canvas's).
+    All(&'a mut Vec<Canvas>),
+    /// None (a compound's own sequence, or one of no project).
+    Hidden,
+}
+
+impl Compounds<'_> {
+    /// Adds `compound`; false where it can't.
+    pub fn push(&mut self, compound: Canvas) -> bool {
+        match self {
+            Compounds::All(all) => {
+                all.push(compound);
+                true
+            }
+            Compounds::Hidden => false,
+        }
+    }
+
+    fn again(&mut self) -> Compounds<'_> {
+        match self {
+            Compounds::All(all) => Compounds::All(all),
+            Compounds::Hidden => Compounds::Hidden,
+        }
+    }
+}
+
+impl std::ops::Deref for Compounds<'_> {
+    type Target = [Canvas];
+
+    fn deref(&self) -> &[Canvas] {
+        match self {
+            Compounds::All(all) => all,
+            Compounds::Hidden => &[],
+        }
+    }
+}
+
 /// A canvas's sequence being changed, with the project's media (adding a medium adds it for
 /// every canvas). It derefs to the sequence; what places media or needs to know them is here.
 #[derive(Debug)]
@@ -3680,7 +3740,7 @@ pub struct SeqMut<'a> {
     pub media: &'a mut Vec<Media>,
     pub seq: &'a mut Sequence,
     /// The project's compounds (not the one being changed, when it's a compound's).
-    pub compounds: &'a [Canvas],
+    pub compounds: Compounds<'a>,
     /// The project's multicams.
     pub multicams: &'a [crate::multicam::Multicam],
     /// The project's variables and values (as [`SeqRef`]'s).
@@ -3690,7 +3750,7 @@ pub struct SeqMut<'a> {
 
 impl<'a> SeqMut<'a> {
     pub fn new(media: &'a mut Vec<Media>, seq: &'a mut Sequence) -> SeqMut<'a> {
-        SeqMut { media, seq, compounds: &[], multicams: &[], variables: &[], values: &NO_VALUES }
+        SeqMut { media, seq, compounds: Compounds::Hidden, multicams: &[], variables: &[], values: &NO_VALUES }
     }
 
     pub fn media(&self, id: Id) -> Option<&Media> {
@@ -3711,7 +3771,7 @@ impl<'a> SeqMut<'a> {
         SeqRef {
             media: self.media,
             seq: self.seq,
-            compounds: self.compounds,
+            compounds: &self.compounds,
             multicams: self.multicams,
             variables: self.variables,
             values: self.values,
@@ -3723,7 +3783,7 @@ impl<'a> SeqMut<'a> {
         SeqMut {
             media: self.media,
             seq: self.seq,
-            compounds: self.compounds,
+            compounds: self.compounds.again(),
             multicams: self.multicams,
             variables: self.variables,
             values: self.values,
@@ -4107,7 +4167,7 @@ impl Project {
             return Some(SeqMut {
                 media: &mut self.media,
                 seq: &mut c.sequence,
-                compounds: &self.compounds,
+                compounds: Compounds::All(&mut self.compounds),
                 multicams: &self.multicams,
                 variables: &self.variables,
                 values: &self.values,
@@ -4117,7 +4177,7 @@ impl Project {
         Some(SeqMut {
             media: &mut self.media,
             seq: &mut c.sequence,
-            compounds: &[],
+            compounds: Compounds::Hidden,
             multicams: &self.multicams,
             variables: &self.variables,
             values: &self.values,
@@ -4141,7 +4201,7 @@ impl Project {
         SeqMut {
             media: &mut self.media,
             seq: &mut c.sequence,
-            compounds: &self.compounds,
+            compounds: Compounds::All(&mut self.compounds),
             multicams: &self.multicams,
             variables: &self.variables,
             values: &self.values,

@@ -1745,6 +1745,11 @@ impl SequenceRenderer {
         if clip.adjustment {
             return self.adjustment_of(clip, track.as_ref(), t, sh, out);
         }
+        // a privacy cut's cover: over solid black, whatever becomes of its own picture
+        if clip.cover.is_some() {
+            let floor = crate::covers::floor(clip, self.seq.size);
+            self.layer_of(&floor, t, sh, out);
+        }
         let Some((picture, size, premultiplied)) = self.picture(clip, t) else { return };
         let media = match clip.compound.and_then(|id| self.compounds.iter().find(|c| c.id == id)) {
             Some(c) => Some(Media::sized(c.sequence.size)),

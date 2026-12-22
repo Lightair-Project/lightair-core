@@ -208,7 +208,11 @@ impl Timeline {
     }
 
     pub fn write(&self, folder: &Path) -> std::io::Result<()> {
-        std::fs::write(folder.join(FILE), serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
+        self.write_as(folder, FILE)
+    }
+
+    fn write_as(&self, folder: &Path, file: &str) -> std::io::Result<()> {
+        std::fs::write(folder.join(file), serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 }
 
@@ -287,6 +291,9 @@ fn on_air(ws: &Workspace) -> (Vec<Now>, HashMap<Id, std::sync::Arc<Source>>) {
 /// document, then [`TimelineRecorder::finish`].
 pub struct TimelineRecorder {
     folder: PathBuf,
+    /// Its file and the folder its pictures are copied into, in the take's folder.
+    file: &'static str,
+    layers: &'static str,
     timeline: Timeline,
     /// Each object's index in the timeline.
     index: HashMap<Id, usize>,
@@ -311,9 +318,17 @@ impl TimelineRecorder {
     /// [`TimelineRecorder::start`] before anything is noted: say which widgets are kept as data,
     /// then note the document at 0.
     pub fn new(ws: &Workspace, folder: &Path) -> TimelineRecorder {
+        TimelineRecorder::beside(ws, folder, FILE, "layers")
+    }
+
+    /// [`TimelineRecorder::new`] written to `file`, its pictures copied into `layers` (both in
+    /// the take's folder): a timeline beside the show's.
+    pub fn beside(ws: &Workspace, folder: &Path, file: &'static str, layers: &'static str) -> TimelineRecorder {
         let canvas = ws.primary_canvas();
         TimelineRecorder {
             folder: folder.to_path_buf(),
+            file,
+            layers,
             timeline: Timeline {
                 canvas: (canvas.width, canvas.height),
                 duration_ms: 0,
@@ -496,8 +511,8 @@ impl TimelineRecorder {
                         self.copied.len(),
                         from.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into())
                     );
-                    let rel = format!("layers/{name}");
-                    std::fs::create_dir_all(self.folder.join("layers"))
+                    let rel = format!("{}/{name}", self.layers);
+                    std::fs::create_dir_all(self.folder.join(self.layers))
                         .and_then(|_| std::fs::copy(&from, self.folder.join(&rel)))
                         .ok()?;
                     self.copied.insert(from, rel.clone());
@@ -529,7 +544,7 @@ impl TimelineRecorder {
             o.shown.retain(|s| s.to_ms > s.from_ms);
         }
         self.timeline.duration_ms = end_ms;
-        let _ = self.timeline.write(&self.folder);
+        let _ = self.timeline.write_as(&self.folder, self.file);
         self.timeline
     }
 }

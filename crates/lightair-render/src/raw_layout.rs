@@ -231,11 +231,24 @@ fn look_of(look: &Look, size: (u32, u32)) -> PartLook {
 /// A raw recording's parts from its timeline: each object (bottom first) with its spans, then
 /// each recorded mixer track's sound.
 pub fn layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
+    let mut out = objects(folder, timeline, false);
+    out.extend(Media::studio_take_parts(folder).into_iter().filter(|m| m.kind == MediaKind::Audio).map(Part::of));
+    out
+}
+
+/// A slate's objects (bottom first) with their spans, from the timeline kept of the slates sent
+/// during a take's privacy cuts: each in its place as it was sent (a screen isn't across the
+/// frame, a guest is as on air).
+pub(crate) fn slate_layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
+    objects(folder, timeline, true).into_iter().filter(|p| !p.hidden).collect()
+}
+
+fn objects(folder: &Path, timeline: &Timeline, slate: bool) -> Vec<Part> {
     let take = read_take(folder);
     let videos: Vec<&serde_json::Value> = take["video"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
     let screen = crate::export::studio_take_screen(&videos);
     let parts = Media::studio_take_parts(folder);
-    let main = parts.first().filter(|m| m.studio_take.is_some());
+    let main = parts.first().filter(|m| m.studio_take.is_some() && !slate);
     let canvas = timeline.canvas;
     let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
     let content_of = |what: &What, place: &Place| -> Option<Content> {
@@ -266,13 +279,12 @@ pub fn layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
     let mut out = Vec::new();
     let by_file = |o: TimedObject| by_file(&o, &videos);
     for (o, videos) in timeline.objects.iter().flat_map(by_kept).flat_map(by_file) {
-        let Some(part) = object_part(folder, &o, &videos, screen, main, canvas, timeline.duration_ms, &content_of)
+        let Some(part) = object_part(folder, &o, &videos, screen, main, canvas, timeline.duration_ms, slate, &content_of)
         else {
             continue;
         };
         out.push(part);
     }
-    out.extend(parts.into_iter().filter(|m| m.kind == MediaKind::Audio).map(Part::of));
     out
 }
 
@@ -339,6 +351,7 @@ fn object_part(
     main: Option<&Media>,
     canvas: (u32, u32),
     duration_ms: u64,
+    slate: bool,
     content_of: &dyn Fn(&What, &Place) -> Option<Content>,
 ) -> Option<Part> {
     let first = o.shown.first().and_then(|s| s.places.first()).map_or(o.place, |(_, p)| *p);
@@ -349,7 +362,7 @@ fn object_part(
             let id = source.to_string();
             let entry = videos.iter().find(|v| v["input"].as_str() == Some(id.as_str()))?;
             // a guest's own recording takes their place: what was on air is kept aside
-            if entry["kind"] == "guest" && entry["guest"].as_str().is_some_and(|k| has_own_picture(folder, k)) {
+            if !slate && entry["kind"] == "guest" && entry["guest"].as_str().is_some_and(|k| has_own_picture(folder, k)) {
                 return None;
             }
             let start = entry["start_ms"].as_u64().unwrap_or(0);
@@ -530,6 +543,7 @@ impl SeqMut<'_> {
                         Content::Shape(sh) => (sh.width, sh.height),
                     };
                     clip.content = Some(c);
+                    clip.extra.insert("raw_take".into(), true.into());
                     // (on the take's clock, as its files are: linked clips stay in step)
                     clip.in_ms = span.at_ms;
                     clip.out_ms = span.at_ms + len;
