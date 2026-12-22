@@ -70,6 +70,37 @@ pub struct Record {
     pub entry: Entry,
 }
 
+/// Says where the pointer rested until just before it moved again: a reader draws a straight line from
+/// one place to the next, however long it was still between them (or a pause hid it going there).
+#[derive(Debug, Clone, Default)]
+pub struct Rests {
+    last: Option<(Duration, Entry)>,
+}
+
+impl Rests {
+    /// This long without a move, it was resting (a moving one is looked at every 8 ms).
+    const STILL: Duration = Duration::from_millis(25);
+    /// How long before the next place it's said to have left.
+    const LEFT: Duration = Duration::from_millis(8);
+
+    /// `records`, which go on from the ones before, with those places.
+    pub fn told(&mut self, records: Vec<Record>) -> Vec<Record> {
+        let mut out = Vec::with_capacity(records.len());
+        for r in records {
+            if let Entry::Move { .. } = r.entry {
+                if let Some((at, entry)) = self.last
+                    && r.at > at + Self::STILL
+                {
+                    out.push(Record { at: r.at - Self::LEFT, entry });
+                }
+                self.last = Some((r.at, r.entry));
+            }
+            out.push(r);
+        }
+        out
+    }
+}
+
 fn encode(r: &Record) -> [u8; RECORD] {
     let mut b = [0u8; RECORD];
     let (kind, small, code, a, c) = match r.entry {
