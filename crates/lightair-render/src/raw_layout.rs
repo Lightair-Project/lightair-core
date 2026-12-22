@@ -8,6 +8,9 @@
 //! - A widget kept as data is a web composition ([`Media::recorded_widget`]): its page run again
 //!   with what it was handed on air. One whose data stopped being kept during the take is that,
 //!   then its recorded picture.
+//! - An overlay recorded in a video shared with others is its own `.slot` file
+//!   ([`crate::slots`]): a video like any other here. One that lost its place in it and came back
+//!   has a file for each time.
 //! - Pictures, colours and text are made again from their definitions: text with Live's look
 //!   (font, size, colour, alignment, outline, box), so it stays editable.
 //! - An object that never showed is kept, all along, on a hidden track.
@@ -104,8 +107,7 @@ impl Media {
 /// (and each kept as data that can't be read), in plain words.
 pub fn widget_notes(folder: &Path) -> Vec<String> {
     let Some(t) = Timeline::read(folder) else { return Vec::new() };
-    let mut out: Vec<String> =
-        t.pictures.iter().map(|(_, name, why)| format!("“{name}” is a video: {why}.")).collect();
+    let mut out: Vec<String> = t.pictures.iter().map(|(_, name, why)| format!("“{name}” is a video: {why}.")).collect();
     for o in &t.objects {
         let whats = std::iter::once(&o.what).chain(o.shown.iter().filter_map(|s| s.what.as_ref()));
         for w in whats {
@@ -262,7 +264,8 @@ pub fn layout(folder: &Path, timeline: &Timeline) -> Vec<Part> {
         })
     };
     let mut out = Vec::new();
-    for o in timeline.objects.iter().flat_map(by_kept) {
+    let by_file = |o: TimedObject| by_file(&o, &videos);
+    for (o, videos) in timeline.objects.iter().flat_map(by_kept).flat_map(by_file) {
         let Some(part) = object_part(folder, &o, &videos, screen, main, canvas, timeline.duration_ms, &content_of)
         else {
             continue;
@@ -291,6 +294,26 @@ fn by_kept(o: &TimedObject) -> Vec<TimedObject> {
             }
         };
         out[at].shown.push(Stretch { what: None, ..s.clone() });
+    }
+    out
+}
+
+/// A recorded object with each of its files and the stretches it was in it (most have one file).
+fn by_file<'a>(o: &TimedObject, videos: &[&'a serde_json::Value]) -> Vec<(TimedObject, Vec<&'a serde_json::Value>)> {
+    let What::Recorded { source } = &o.what else { return vec![(o.clone(), videos.to_vec())] };
+    let id = source.to_string();
+    let mine: Vec<&serde_json::Value> = videos.iter().filter(|v| v["input"].as_str() == Some(&id)).copied().collect();
+    if mine.len() < 2 {
+        return vec![(o.clone(), videos.to_vec())];
+    }
+    let mut out = Vec::new();
+    for v in mine {
+        let (from, to) = (v["start_ms"].as_u64().unwrap_or(0), v["until_ms"].as_u64().unwrap_or(u64::MAX));
+        let shown = o.shown.iter().filter(|s| s.to_ms > from && s.from_ms < to);
+        let shown: Vec<Stretch> = shown.map(|s| Stretch { to_ms: s.to_ms.min(to), ..s.clone() }).collect();
+        if !shown.is_empty() {
+            out.push((TimedObject { shown, ..o.clone() }, vec![v]));
+        }
     }
     out
 }

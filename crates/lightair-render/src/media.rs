@@ -139,12 +139,11 @@ pub fn set_backend(backend: Arc<dyn Backend>) {
     *BACKEND.write().unwrap_or_else(|e| e.into_inner()) = Some(backend);
 }
 
-/// The backend media are read through: the one set, else Lightair's own reader.
+/// The backend media are read through: the one set, else Lightair's own reader; with the objects
+/// of a shared video ([`crate::slots`]) read as videos of their own.
 pub fn backend() -> Arc<dyn Backend> {
-    if let Some(b) = BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone() {
-        return b;
-    }
-    Arc::new(crate::native::NativeBackend)
+    let set = BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone();
+    Arc::new(crate::slots::Slots(set.unwrap_or_else(|| Arc::new(crate::native::NativeBackend))))
 }
 
 /// A video's size, frame rate and length.

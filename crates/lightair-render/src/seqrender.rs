@@ -956,8 +956,12 @@ impl SequenceRenderer {
             .map(|k| k.transform.scale)
             .chain(clip.keys_of("scale").iter().map(|k| k.v))
             .fold(clip.transform.scale, f32::max);
-        let k =
-            (draw.0 * self.k() / clip.transform_at(t).scale.max(0.01) * biggest / media.width.max(1) as f32).min(1.0);
+        // (one object of a shared video is read as it is: it's cut from a decode at full size)
+        let k = if crate::slots::is_slot(&media.path) {
+            1.0
+        } else {
+            (draw.0 * self.k() / clip.transform_at(t).scale.max(0.01) * biggest / media.width.max(1) as f32).min(1.0)
+        };
         let size = (even(media.width as f32 * k), even(media.height as f32 * k));
         // a preview reads the proxy when there is one
         let proxy = if self.preview.is_some() && self.use_proxies {

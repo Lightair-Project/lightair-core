@@ -335,6 +335,17 @@ impl PixelBuffer {
             return crate::compose::read_texture(&t);
         }
         let (w, h) = self.coded_size();
+        self.rgba_of([0, 0, w, h])
+    }
+
+    /// The pixels of the box `at` (left, top, width, height) of a picture that's BGRA
+    /// ([`PixelBuffer::is_direct`]), as RGBA bytes; `None` when it isn't, or the box isn't in it.
+    pub(crate) fn rgba_of(&self, at: [u32; 4]) -> Option<Vec<u8>> {
+        let (sw, sh) = self.coded_size();
+        let [left, top, w, h] = at;
+        if !self.is_direct() || left.checked_add(w)? > sw || top.checked_add(h)? > sh {
+            return None;
+        }
         if unsafe { CVPixelBufferLockBaseAddress(&self.buffer, CVPixelBufferLockFlags::ReadOnly) } != 0 {
             return None;
         }
@@ -342,8 +353,11 @@ impl PixelBuffer {
         let stride = CVPixelBufferGetBytesPerRow(&self.buffer);
         let out = (!base.is_null()).then(|| {
             let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-            for y in 0..h as usize {
-                let row = unsafe { std::slice::from_raw_parts(base.add(y * stride), w as usize * 4) };
+            for y in top as usize..(top + h) as usize {
+                // SAFETY: the box is inside the picture (checked above), locked for reading
+                let row = unsafe {
+                    std::slice::from_raw_parts(base.add(y * stride + left as usize * 4), w as usize * 4)
+                };
                 for p in row.as_chunks::<4>().0 {
                     out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
                 }
