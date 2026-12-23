@@ -1,7 +1,7 @@
 //! What the media engine keeps up with: several encoders at once, each fed 60 pictures a second.
 //! `encode_load <seconds> <spec>...`, a spec being `codec:WxH:input:flags`, e.g. `hevc:3840x2160:nv12:off`
 //! with `share` in front, encoders share the engine as Lightair's do (flags: l live, v a video, else a part)
-//! (codec h264|hevc|alpha, input bgra|nv12, flags: rt|off (realtime), r (reordering), c (constant bitrate), n (a new buffer for each picture)).
+//! (codec h264|hevc|alpha, input bgra|nv12, flags: rt|off (realtime), r (reordering), c (constant bitrate), n (a new buffer for each picture), 2 to 4 (one picture in so many)).
 //! Prints, for each, the pictures left out because `encode` was still busy, and how long it took.
 #[cfg(target_os = "macos")]
 fn main() {
@@ -86,7 +86,12 @@ fn main() {
                 let (mut out, mut total, mut worst, mut fed) = (0u64, 0f64, 0f64, 0u64);
                 std::thread::sleep(begin.saturating_duration_since(Instant::now()));
                 let mut slot = 0u64;
+                let every = p[3].chars().find_map(|c| c.to_digit(10)).unwrap_or(1).max(1) as u64;
                 while slot < seconds * 60 {
+                    if !slot.is_multiple_of(every) {
+                        slot += 1;
+                        continue;
+                    }
                     let due = begin + Duration::from_nanos(slot * 16_666_667);
                     let now = Instant::now();
                     if p[3].starts_with('m') {

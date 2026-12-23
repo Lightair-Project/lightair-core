@@ -11,7 +11,7 @@
 //!   (every second picture, every third…) rather than losing some here and some there. Now and then
 //!   the higher rate is tried again: a screen that moved may stand still.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Who goes first: the smaller, the earlier.
@@ -83,6 +83,8 @@ pub struct Seat {
     holds: u64,
     /// Which of the pictures a lower rate keeps, so the parts take turns.
     turn: u32,
+    /// It has only one picture in this many of the program's anyway.
+    every: AtomicU32,
     /// How large its pictures are.
     pixels: u64,
     left: AtomicBool,
@@ -110,6 +112,12 @@ impl Seat {
     /// Used by something that goes earlier too (an encoder shared by a recording and a stream).
     pub fn raise(&self, rank: Rank) {
         self.rank.fetch_min(rank as u8, Ordering::AcqRel);
+    }
+
+    /// Its pictures come once in `n` of the program's (one every 33 ms beside a program of 60 a second:
+    /// 2). A lower rate for the parts counts that: at every second picture it keeps all of its own.
+    pub fn comes_every(&self, n: u32) {
+        self.every.store(n.max(1), Ordering::Release);
     }
 
     pub fn rank(&self) -> Rank {
@@ -156,6 +164,7 @@ impl Share {
             came: AtomicU64::new(0),
             holds,
             turn,
+            every: AtomicU32::new(1),
             pixels,
             left: AtomicBool::new(false),
             began: AtomicI64::new(0),
@@ -177,7 +186,7 @@ impl Share {
         lock(&self.pace).step
     }
 
-    /// Whether `seat` encodes its picture number `slot` (on the program's clock) at `now_ns`.
+    /// Whether `seat` encodes its picture number `slot` (counted at its own rate) at `now_ns`.
     pub fn goes(&self, seat: &Seat, slot: i64, now_ns: i64) -> bool {
         let rank = seat.rank();
         if rank == Rank::Live || seat.left.load(Ordering::Acquire) {
@@ -202,7 +211,8 @@ impl Share {
             *pace = Pace { step: pace.step - 1, since: now_ns, window: now_ns, ..*pace };
         }
         let step = pace.step;
-        if (slot + i64::from(seat.turn)).rem_euclid(i64::from(step)) != 0 {
+        let keeps = step.div_ceil(seat.every.load(Ordering::Acquire));
+        if (slot + i64::from(seat.turn)).rem_euclid(i64::from(keeps)) != 0 {
             return false;
         }
         drop(pace);
